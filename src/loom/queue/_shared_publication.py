@@ -508,17 +508,16 @@ def resolve_input(item: _RemoteArtifact, roots: Mapping[str, PlainData]) -> Path
         raise QueueConflictError(str(exc)) from exc
 
 
-def verify_outputs(outputs: Mapping[str, ArtifactRef]) -> None:
-    """Check each output association and hash each exact closure once per call.
+class PublicationVerification:
+    """Verify each producer port against its receipt within a single IO operation."""
 
-    No verified state survives this operation. First commit and later consumers
-    independently verify the filesystem at their respective trust boundaries.
-    """
-    verified = {}
-    for name, ref in outputs.items():
+    def __init__(self) -> None:
+        self._verified: dict[tuple[str, bytes], tuple[Mapping[str, PlainData], dict[str, Mapping[str, PlainData]]]] = {}
+
+    def verify(self, name: str, ref: ArtifactRef) -> bool:
         reference = binding(ref.metadata)
         if reference is None:
-            continue
+            return False
         primary = uri_to_path(ref.uri)
         tree = primary
         for _ in PurePosixPath(str(reference["primary"])).parts:
@@ -526,19 +525,27 @@ def verify_outputs(outputs: Mapping[str, ArtifactRef]) -> None:
         if contained(tree, str(reference["primary"])) != primary:
             raise ArtifactStoreError("shared artifact primary binding conflicts")
         key = (str(tree.resolve()), encoded({k: v for k, v in reference.items() if k != "primary"}))
-        if key not in verified:
+        if key not in self._verified:
             with phase("publication_inventory_hash") as evidence:
                 evidence["publication_id"] = reference["publication_id"]
                 receipt = read_receipt(tree, reference)
                 audited_members = cast(list[Mapping[str, PlainData]], receipt["members"])
                 evidence["member_count"] = len(audited_members)
                 evidence["payload_bytes"] = sum(cast(int, item["size_bytes"]) for item in audited_members)
-            verified[key] = (
+            self._verified[key] = (
                 cast(Mapping[str, PlainData], receipt["outputs"]),
-                {str(item["path"]): item for item in cast(list[Mapping[str, PlainData]], receipt["members"])},
+                {str(item["path"]): item for item in audited_members},
             )
-        associations, members = verified[key]
+        associations, members = self._verified[key]
         member = members.get(str(reference["primary"]))
         if (associations.get(name) != reference["primary"] or member is None
             or ref.checksum != "sha256:" + str(member["digest"])):
             raise ArtifactStoreError("shared output ownership or association conflicts")
+        return True
+
+
+def verify_outputs(outputs: Mapping[str, ArtifactRef]) -> None:
+    """Check every output association and hash each exact closure once per call."""
+    publications = PublicationVerification()
+    for name, ref in outputs.items():
+        publications.verify(name, ref)

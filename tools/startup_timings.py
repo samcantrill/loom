@@ -34,6 +34,8 @@ _HANDOFF = {
     "child_return_to_prepared_target_commit": ("stage_run_returned", "prepared_target_committed"),
     "child_return_to_admission_succeeded": ("stage_run_returned", "admission_succeeded"),
     "child_admission_succeeded_to_prepared_target_commit": ("admission_succeeded", "prepared_target_committed"),
+    "child_admission_succeeded_to_publication": ("admission_succeeded", "prepared_target_published"),
+    "publication_to_prepared_target_commit": ("prepared_target_published", "prepared_target_committed"),
     "prepared_target_commit_to_target_admission": ("prepared_target_committed", "admission_committed"),
 }
 _REQUEST = ("request_preparation_queued", "request_preparation_worker_started", "worker_request_available")
@@ -47,8 +49,9 @@ _CONTEXT_ACTIONS = {action for pair in _CONTEXT_PHASES.values() for action in pa
     "context_validation", "context_discarded", "context_cache_evicted", "context_resume_offered", "context_resume_examined",
 }
 _CONTEXT_ID = ("admission_id", "admission_revision", "coordinator_epoch", "scheduling_epoch", "context_request_id")
-_BULK_PHASES = {"preparation_report_hydration", "preparation_target_publication", "preparation_annotation_initialization"}
-_ACTIONS = {"submission_sent", "submission_acknowledged", "admission_committed", "admission_succeeded", "prepared_target_committed",
+_BULK_PHASES = {"preparation_child_authority_read", "preparation_report_hydration", "preparation_target_publication",
+                "preparation_annotation_initialization", "preparation_target_admission"}
+_ACTIONS = {"submission_sent", "submission_acknowledged", "admission_committed", "admission_succeeded", "prepared_target_published", "prepared_target_committed",
             "attempt_ready", "attempt_scheduling_summary", "reservation_committed", *_REQUEST, *_AGENT, *_CONTEXT_ACTIONS}
 
 
@@ -114,7 +117,7 @@ class Trace:
         self.admitted = {}
         self.succeeded = defaultdict(list)
         self.bulk = defaultdict(dict)
-        self.prepared = defaultdict(list)
+        self.prepared = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
         self.assignments = defaultdict(lambda: defaultdict(list))
         self.work = defaultdict(lambda: defaultdict(list))
         self.contexts = defaultdict(lambda: defaultdict(list))
@@ -124,11 +127,12 @@ class Trace:
         for record in records:
             if record.get("diagnostic") != "loom.phase_timings":
                 continue
-            # Only the worker's own record contains the FIFO capacity span and
+            # Only the worker's own record contains the capacity span and
             # the timed operation. Nested caller spans do not establish queue time.
             spans = record.get("spans", ())
             operation = record.get("operation_id")
             waits = [s for s in spans if s.get("action") == "bulk_capacity_wait"]
+            dispatch = next((s for s in spans if s.get("action") == "bulk_worker_dispatch"), {})
             for span in spans:
                 if span.get("action") in _BULK_PHASES and operation and span.get("operation_id") == operation:
                     child = (record.get("related") or {}).get("child_admission_id")
@@ -137,7 +141,9 @@ class Trace:
                     wait = waits[0]["elapsed_nanoseconds"] / 1e9 if len(waits) == 1 else None
                     row = {"action": span["action"], "child_admission_id": child, "started_at": span["started_at"],
                            "worker_seconds": span["elapsed_nanoseconds"] / 1e9, "outcome": span["outcome"],
-                           "capacity_wait_seconds": wait}
+                           "capacity_wait_seconds": wait,
+                           "first_offered_at": waits[0].get("started_at") if len(waits) == 1 else None,
+                           "dispatched_at": dispatch.get("started_at")}
                     self.bulk[operation][tuple(row.values())] = row
             for span in spans:
                 if span.get("action") not in _ACTIONS:
@@ -170,15 +176,17 @@ class Trace:
                             self.prepare_only.add(operation)
                 elif e.action == "admission_succeeded":
                     self.succeeded[admission].append(e)
+                    if operation:
+                        self.admissions[admission] = operation, "preparation"
                 elif e.action == "admission_committed":
                     self.admitted[admission] = e
                     if operation:
                         self.admissions[admission] = operation, a["role"]
                     elif a.get("queue_item_id"):
                         self.admissions[admission] = ("direct", a["queue_item_id"]), "target"
-                elif e.action == "prepared_target_committed":
-                    self.prepared[operation].append(e)
+                elif e.action in {"prepared_target_published", "prepared_target_committed"}:
                     child = a.get("child_admission_id")
+                    self.prepared[operation][(child, a.get("run_uri"))][e.action].append(e)
                     if child and operation:
                         self.admissions[child] = operation, "preparation"
                 elif a.get("assignment_id"):
@@ -351,19 +359,17 @@ def _attempts(trace, error_ms):
 
 def _handoff(trace, op, attempts, targets, error_ms):
     rows = []
-    commits = defaultdict(list)
-    for event in trace.prepared.get(op, ()):
-        commits[(event.attrs.get("child_admission_id"), event.attrs.get("run_uri"))].append(event)
-    # Multiple verification children may belong to one operation. The durable
-    # prepared-target observation identifies the child that produced this result.
-    for (child, uri), observations in commits.items():
-        commit = min(observations, key=lambda e: e.utc)
+    # Multiple verification children may belong to the same operation.
+    for (child, uri), events in trace.prepared.get(op, {}).items():
+        commit = min(events.get("prepared_target_committed", ()), key=lambda e: e.utc, default=None)
+        published = _unique(events.get("prepared_target_published", ()))
         returns = [e for a in attempts["preparation"] if a["admission_id"] == child
                    for e in trace.assignments.get(a["assignment_id"], {}).get("stage_run_returned", ())]
         admitted = _unique(trace.admitted[ad] for ad in targets if ad in trace.admitted
                            and trace.admitted[ad].attrs.get("run_uri") == uri)
         row = {"child_admission_id": child, "target_admission_id": admitted.attrs["admission_id"] if admitted else None,
                "intervals": _measure({"prepared_target_committed": commit, "stage_run_returned": _unique(returns),
+                                      "prepared_target_published": published,
                                       "admission_succeeded": _unique(trace.succeeded.get(child, ())),
                                       "admission_committed": admitted}, _HANDOFF, error_ms)}
         rows.append(row)
