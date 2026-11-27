@@ -142,6 +142,22 @@ class SubmittedContainerPolicy:
                 del available[alias]
         return replace(capability, shared_roots=available)
 
+    def with_allocation_tmpdir(self, directory: str | None) -> SubmittedContainerPolicy:
+        """Bind declared temporary targets below the scheduler-owned job directory."""
+        if not directory:
+            raise QueueServiceError("SLURM allocation TMPDIR is missing")
+        root = Path(directory)
+        if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
+                or root.stat().st_uid != os.getuid() or not os.access(root, os.W_OK | os.X_OK)
+                or root in (Path("/"), Path("/tmp"), Path("/var/tmp"))):
+            raise QueueServiceError("SLURM allocation TMPDIR must be an owned writable job directory")
+        mounts = tuple(
+            replace(mount, source=str(root / f"loom-temp-{index}"))
+            if mount.target in self.temporary_mounts else mount
+            for index, mount in enumerate(self.mounts)
+        )
+        return replace(self, mounts=mounts)
+
     def launch_profile(
         self, execution: SubmittedContainerExecution, *, workspace: Path,
         selected_capability: SubmittedContainerCapability | None = None,

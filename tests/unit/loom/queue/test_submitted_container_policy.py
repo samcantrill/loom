@@ -148,6 +148,23 @@ def test_portable_policy_excludes_host_prefix_but_retains_environment(tmp_path):
     assert replace(policy, environment={"MODEL_BACKEND": "other"}).capability != policy.capability
 
 
+def test_job_tmpdir_rebinds_only_temporary_mounts_and_preserves_capability(tmp_path):
+    from loom.pipeline.executors.containers import ContainerMount
+
+    policy, *_ = _submitted(tmp_path)
+    shared = ContainerMount(str(tmp_path / "data"), "/data", "ro")
+    policy = replace(policy, mounts=(shared, ContainerMount(str(tmp_path / "legacy"), "/work-tmp", "rw")),
+                     temporary_mounts=("/work-tmp",))
+    job = tmp_path / "allocation"
+    job.mkdir(mode=0o700)
+    actual = policy.with_allocation_tmpdir(str(job))
+    assert actual.capability == policy.capability
+    assert actual.mounts[0] == shared
+    assert Path(actual.mounts[1].source).parent == job
+    with pytest.raises(QueueServiceError, match="TMPDIR"):
+        policy.with_allocation_tmpdir(None)
+
+
 def test_submitted_bundle_path_guard_only_admits_typed_contained_python(tmp_path):
     policy, execution, request, _ = _submitted(tmp_path)
     assert _ResidentAssignmentBundle.from_remote_dict(request.to_dict()) == request
