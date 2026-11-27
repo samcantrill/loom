@@ -42,7 +42,6 @@ from loom.serialization import PlainData
 
 from ._action_results import ActionResults
 from ._run_observations import ObservationSteps
-from ._result_verification import PendingResult
 from ._phase_timing import PhaseTimings, phase
 from ._preparation_operations import _PendingActionVerification
 from .errors import QueueConflictError
@@ -555,6 +554,28 @@ class ActionResultResolution:
         contract = _worker_contract_metadata(report, spec)[
             CONTRACT
         ]
+        inputs = self._verified_inputs(stage_plan, snapshot, timings)
+        if inputs is None:
+            return None
+        identity = action_execution_identity(
+            spec,
+            plain_mapping(contract),
+            implementation=implementation,
+            inputs=inputs,
+            generation=cast(
+                str, plain_mapping(report.get("generations", {})).get(node, "default")
+            ),
+        )
+        if identity is None:
+            return None
+        return _ReuseContext(
+            cast(str, report["operation_id"]), implementation, plain_mapping(contract), identity,
+        )
+
+    def _verified_inputs(self, stage_plan: Any, snapshot: Any, timings: PhaseTimings) -> dict[str, PlainData] | None:
+        from ._shared_publication import PublicationVerification
+
+        publications = PublicationVerification()
         stages = {stage.stage_name: stage for stage in snapshot.stages}
         inputs = {}
         for input_ in (*stage_plan.bound_inputs.values(), *stage_plan.pending_inputs):
@@ -572,7 +593,9 @@ class ActionResultResolution:
             if fact is None:
                 raise QueueConflictError("action input has no original output fact")
             try:
-                timings.call("reuse_artifact_verification", self._verify_artifact, fact.artifact)
+                with timings.measure("reuse_artifact_verification"):
+                    if not publications.verify(input_.source_output, fact.artifact):
+                        self._verify_artifact(fact.artifact)
             except (ArtifactStoreError, OSError, QueueConflictError):
                 raise _InputUnavailable(input_.input_name, fact.artifact) from None
             inputs[input_.input_name] = {
@@ -580,20 +603,7 @@ class ActionResultResolution:
                 "output_port": input_.source_output,
                 "artifact": fact.artifact.to_dict(),
             }
-        identity = action_execution_identity(
-            spec,
-            plain_mapping(contract),
-            implementation=implementation,
-            inputs=inputs,
-            generation=cast(
-                str, plain_mapping(report.get("generations", {})).get(node, "default")
-            ),
-        )
-        if identity is None:
-            return None
-        return _ReuseContext(
-            cast(str, report["operation_id"]), implementation, plain_mapping(contract), identity,
-        )
+        return inputs
 
     def _observe(self, claim: Mapping[str, Any], authority: Any, snapshot: AuthoritativeRunSnapshot | None) -> None:
         if snapshot is not None:
@@ -634,16 +644,9 @@ class ActionResultResolution:
             )
             return
         if stage.status is StageStatus.SUCCEEDED and stage.latest_commit is not None:
-            result = {
-                "commit": stage.latest_commit.to_dict(),
-                "artifact_facts": [fact.to_dict() for fact in stage.artifact_facts],
-            }
-            def verify():
-                outputs = self._checked_result_outputs(claim, result, snapshot=snapshot)
-                self._verify_artifacts(outputs)
-
             self.daemon._result_verifications.submit(
-                claim, (self.daemon._epoch, self.daemon._scheduling_epoch), result, verify,
+                claim["claim_id"], claim["owner_run_uri"], self._settle_producer,
+                claim, stage, snapshot, (self.daemon._epoch, self.daemon._scheduling_epoch),
             )
         elif stage.status in {StageStatus.FAILED, StageStatus.CANCELLED}:
             self.store.fail(
@@ -692,34 +695,51 @@ class ActionResultResolution:
         self._reuse_proofs[key] = _PendingReuseProof(token, context, claim_token, future, worker_timings)
         return False
 
-    def complete_verifications(self) -> None:
-        self.daemon._result_verifications.advance(self._apply_verified_producer)
-
-    def _apply_verified_producer(self, completed: PendingResult) -> None:
+    def _settle_producer(
+        self, claim: Mapping[str, Any], stage: Any, snapshot: AuthoritativeRunSnapshot,
+        epochs: tuple[str | None, str | None],
+    ) -> None:
         from ._coordinator_transactions import short_write
 
-        claim, result = completed.claim, completed.result
-        def current_owner():
+        def current_owner() -> bool:
             return (self.daemon._execution is self.execution and not self.daemon._stop.is_set()
-                    and completed.epochs == (self.daemon._epoch, self.daemon._scheduling_epoch))
+                    and epochs == (self.daemon._epoch, self.daemon._scheduling_epoch))
 
-        with phase("action_result_completion_apply", operation_id=str(claim["claim_id"])):
-            if not current_owner() or self.store.claim(claim["claim_id"])["revision"] != claim["revision"]:
+        def current_claim() -> bool:
+            return current_owner() and self.store.claim(claim["claim_id"])["revision"] == claim["revision"]
+
+        if not current_claim():
+            return
+        result = {
+            "commit": stage.latest_commit.to_dict(),
+            "artifact_facts": [fact.to_dict() for fact in stage.artifact_facts],
+        }
+        failure = None
+        try:
+            with phase("action_result_byte_verification"):
+                outputs = self._checked_result_outputs(claim, result, snapshot=snapshot)
+                self._verify_artifacts(outputs)
+        except (ArtifactStoreError, OSError, QueueConflictError):
+            failure = {"code": "candidate_unavailable", "original_result": result}
+
+        with phase("action_result_completion_apply", operation_id=claim["claim_id"]):
+            if not current_claim():
                 return
-            try:
-                completed.future.result()
-                self._checked_result_outputs(claim, result)
-                failure = None
-            except (ArtifactStoreError, OSError, QueueConflictError):
-                failure = {"code": "candidate_unavailable", "original_result": result}
+            if failure is None:
+                try:
+                    self._checked_result_outputs(claim, result)
+                except (ArtifactStoreError, OSError, QueueConflictError):
+                    failure = {"code": "candidate_unavailable", "original_result": result}
 
             def commit(conn):
-                # Reload, shutdown, demand detachment, or retry can win during
-                # verification. No filesystem or authority read runs in this guard.
+                # IO is complete. Reload, shutdown, detach and retry still fence
+                # this exact attempt and assignment inside the short transaction.
                 if current_owner():
                     self.store.settle_verified_in(conn, claim, result, failure)
 
-            short_write(self.daemon, commit)
+            with phase("action_result_settlement_commit"):
+                short_write(self.daemon, commit)
+        self.daemon._result_verifications.bulk.resume(("run", claim["owner_run_uri"]))
 
     def _checked_result_outputs(
         self, claim: Mapping[str, Any], result: Mapping[str, PlainData],
@@ -761,11 +781,11 @@ class ActionResultResolution:
             return {fact.artifact_name: fact.artifact for fact in stage.artifact_facts}
 
     def _verify_artifacts(self, outputs: Mapping[str, ArtifactRef]) -> None:
-        from ._shared_publication import verify_outputs
+        from ._shared_publication import PublicationVerification
 
-        verify_outputs(outputs)
-        for ref in outputs.values():
-            if shared_binding(ref.metadata) is None:
+        publications = PublicationVerification()
+        for name, ref in outputs.items():
+            if not publications.verify(name, ref):
                 self._verify_artifact(ref)
 
     def _verify_artifact(self, ref: ArtifactRef) -> None:

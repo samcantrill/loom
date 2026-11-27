@@ -1735,7 +1735,9 @@ class LocalDaemon:
         self._contexts = ContextPreparations(self._wake.set)
         from ._result_verification import ResultVerifications
 
-        self._result_verifications = ResultVerifications(self._wake.set)
+        self._result_verifications = ResultVerifications(
+            self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+        )
         from ._agent_poll_waiters import _PollWaiters
 
         self._poll_waiters = _PollWaiters()
@@ -2161,7 +2163,9 @@ class LocalDaemon:
         self._contexts = ContextPreparations(self._wake.set)
         from ._result_verification import ResultVerifications
 
-        self._result_verifications = ResultVerifications(self._wake.set)
+        self._result_verifications = ResultVerifications(
+            self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+        )
         self._preparations._verification_reports.clear()
         self._preparations._reports.clear()
         self._preparations._authority_jobs.clear()
@@ -4360,9 +4364,21 @@ class LocalDaemon:
                  observed is None, None if observed is None else observed.cancellation_operation_id),
             )
             conn.commit()
-        if state is LocalDaemonAdmissionState.SUCCEEDED and changed.rowcount:
-            from ._phase_timing import milestone
-            milestone("admission_succeeded", admission_id=admission_id)
+            if state is not LocalDaemonAdmissionState.SUCCEEDED or not changed.rowcount:
+                return
+            # The admission PK and unique child name also cover a fast child
+            # whose parent has yet to record its child_admission_id.
+            parent = conn.execute(
+                "SELECT p.operation_id FROM managed_admissions a JOIN preparation_operations p "
+                "ON p.child_name=a.queue_item_id WHERE a.admission_id=? AND p.state IN ('pending','applying') "
+                "AND (p.child_admission_id IS NULL OR p.child_admission_id=a.admission_id)",
+                (admission_id,),
+            ).fetchone()
+        from ._phase_timing import milestone
+        operation_id = str(parent[0]) if parent is not None else None
+        if operation_id is not None:
+            self._result_verifications.bulk.resume(("preparation", operation_id))
+        milestone("admission_succeeded", operation_id=operation_id, admission_id=admission_id)
 
     def _record_admission_health(self, admission_id: str, health: str) -> None:
         if health not in {"healthy", "failed", "unavailable"}:

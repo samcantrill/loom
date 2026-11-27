@@ -117,12 +117,13 @@ and GPU budget before preparation. A restart rebuilds this work from the
 durable admission and attempt.
 
 Workers notify the scheduling thread of completed run observations and READY
-prerequisites. When a bulk IO slot opens, the scheduler revisits the oldest
-offered operation by identity, including operations outside the current
-discovery page. Up to 256 waiting bulk offers retain their FIFO position and
-additional demand stays in the durable backlog. Withdrawal releases the
-waiting position. Cancelled IO that is already running occupies its worker
-until it returns.
+prerequisites. When a bulk IO slot opens, the scheduler revisits eligible
+owners by identity, even outside the current discovery page. The waiting
+window holds up to 256 operation identities and their first observed offer
+times. At saturation a competing class or producer can displace a hint from
+an overrepresented group. Durable discovery recovers displaced and overflow
+work. Withdrawal releases the waiting position. A cancelled operation that
+is already executing occupies its worker until it returns.
 
 A demanded authority snapshot retains its interested READY attempts until each
 hands off to request preparation or dispatch. Admission revisions, epoch changes
@@ -286,15 +287,21 @@ different successful build after a retry has no attributable partition from
 the earlier queue event. Per-reason distributions use only matched, observed
 placements, counting absent reasons as zero within that population.
 
-Each child handoff includes the interval from guest return to its committed
-successful admission and from that commit to the prepared target.
-`observed_preparation_work` lists the worker spans for reading the report,
-publishing the target and initializing annotations. Each row gives its UTC
-start, monotonic worker duration, outcome and any observed bulk capacity wait.
-Retries appear separately. The child admission ID identifies the child used by
-each worker. Older operators can emit sampled spans with only an operation
-ID. Missing rows then leave the work unobserved. These worker durations can
-overlap other observations and should not be added to the enclosing handoff.
+Each child handoff joins the guest return, successful child admission, target
+publication, committed preparation result and target admission by operation,
+child admission and target URI. The publication timestamp records the publisher
+returning the installed target. Existing targets verified for reuse can proceed
+directly to the committed preparation result. Missing or ambiguous milestones
+leave their intervals unknown.
+
+`observed_preparation_work` includes report hydration, target publication,
+annotation initialization, target admission and sampled child authority reads.
+Each worker record carries the first retained offer time, dispatch time, UTC
+worker start, monotonic worker duration and outcome. Capacity wait runs from
+the first retained offer to worker entry and includes time waiting for a
+report credit. A displaced offer or coordinator restart starts a new local
+observation. Retries appear separately. Older logs can lack offer, dispatch
+or child identity. Worker durations can overlap the enclosing handoff.
 
 All dependency-ready unassigned `PENDING` attempts in the bounded window may be
 projected; they consume no `max_parallel_stages` slot. The coordinator
@@ -1251,14 +1258,23 @@ new scheduling cycle.
 
 Coordinator artifact audits, preparation capture/publication, contract/report
 hydration, worker-request construction and remote input preflight share two
-actual bulk IO slots outside reconciliation. Child construction, report hydration
-and target publication can occupy one of those slots collectively. The oldest
-eligible waiting operation goes first. A waiting publisher keeps its position
-while an image-retention operation uses the other slot. Waiting owners retain
-small identity hints. A hint is retired when its
-owner is reconsidered and no longer offers that work, or authoritative admission
-state retires the owner; merely missing an asynchronous context result does not
-erase its position. A running operation retains capacity until it actually ends.
+actual bulk IO slots outside reconciliation. When producer settlement and
+forward work both have runnable demand, each can use one worker. Either can
+borrow both workers while its peer has no runnable demand. Running IO finishes
+before the slot is reassigned. Settlement rotates among producer runs and
+preserves offered claim order within each run. Forward turns alternate between
+parent continuations after child admission and other work when both are waiting.
+A successful child admission wakes its parent by operation ID. Parents waiting
+for a report credit keep only their identity and cannot block a publisher that
+can release a credit.
+
+A producer uses one worker to check its captured authority and artifact bytes,
+reread current authority and retention, and commit the exact claim, attempt
+and fence under the current coordinator and scheduling epochs. The worker
+then wakes the run for release and terminal reconciliation. Within one
+consumer stage's reuse check, ports from the same exact shared publication
+use one verified inventory. Each input still checks its producer port, primary
+path and checksum. Later stage checks independently verify the files.
 
 A preparation that has validated its child report and selected its publication
 retains the report while the publisher waits for capacity. Validation in progress
