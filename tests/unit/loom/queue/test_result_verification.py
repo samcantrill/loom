@@ -63,28 +63,29 @@ def test_audits_have_no_backlog_and_close_retains_running_capacity():
 
     try:
         for identity in ("first", "second", "excess", "first"):
-            pool.submit({"claim_id": identity}, ("epoch", "schedule"), {}, verify)
+            pool.submit(identity, "run", verify)
         entered.wait(timeout=10)
         assert len(calls) == 2
-        assert pool.completed() == ()
+        assert not any(f.done() for f in pool._pending.values())
         pool.close()
         assert pool.running()
-        pool.submit({"claim_id": "after-close"}, (None, None), {}, verify)
+        pool.submit("after-close", "run", verify)
         release.set()
         # Wait for both actual workers, without manufacturing capacity on close.
-        for item in tuple(pool._pending.values()):
-            item.future.result(timeout=10)
+        for job in tuple(pool._pending.values()):
+            job.result(timeout=10)
         assert woke.wait(timeout=10)
         assert not pool.running()
-        assert {item.claim["claim_id"] for item in pool.completed()} == {"first", "second"}
-        assert pool.completed() == ()
+        assert set(pool._pending) == {"first", "second"}
+        pool.reap()
+        assert not pool._pending
         assert len(calls) == 2
     finally:
         release.set()
         pool.close()
 
 
-def test_worker_failure_is_returned_to_owner_without_mutating_parent_timings():
+def test_worker_failure_is_reported_for_its_claim_without_mutating_parent_timings(caplog):
     woke = Event()
     parent_spans = []
     pool = ResultVerifications(woke.set)
@@ -95,11 +96,11 @@ def test_worker_failure_is_returned_to_owner_without_mutating_parent_timings():
 
     try:
         with observe_phases(parent_spans.append):
-            pool.submit({"claim_id": "failed"}, ("epoch", "schedule"), {}, verify)
+            pool.submit("failed", "run", verify)
         assert woke.wait(timeout=10)
-        completed, = pool.completed()
-        with pytest.raises(OSError, match="unreadable companion"):
-            completed.future.result()
+        pool.reap()
+        assert "Producer settlement failed for failed" in caplog.text
+        assert "unreadable companion" in caplog.text
         assert parent_spans == []
         assert not pool.running()
     finally:
@@ -178,7 +179,9 @@ def test_delayed_proof_rechecks_demand_epochs_and_authority(tmp_path, monkeypatc
     monkeypatch.setattr(_phase_timing, "log_phases", diagnostics.append)
     checked = []
 
-    def check_authority(claim, result):
+    def check_authority(claim, result, *, snapshot=None):
+        if snapshot is not None:
+            return {}
         checked.append(claim["claim_id"])
         if change == "final_cancel":
             store.detach_graph("run-a", "cancel-a")
@@ -190,14 +193,20 @@ def test_delayed_proof_rechecks_demand_epochs_and_authority(tmp_path, monkeypatc
 
     monkeypatch.setattr(resolver, "_checked_result_outputs", check_authority)
 
-    def verify():
+    def verify(outputs):
         entered.set()
         assert release.wait(timeout=10)
         if change == "corrupt":
             raise OSError("companion became unreadable")
 
     try:
-        pool.submit(captured, ("epoch", "schedule"), {"commit": "original"}, verify)
+        from loom.pipeline.status import StageStatus
+        monkeypatch.setattr(resolver, "_verify_artifacts", verify)
+        stage = SimpleNamespace(stage_name="generate", status=StageStatus.SUCCEEDED, artifact_facts=[],
+                                latest_commit=SimpleNamespace(to_dict=lambda: {"attempt_id": "attempt-a"}))
+        snapshot: Any = SimpleNamespace(stages=[stage], status=None)
+        resolver._observe_result(captured, None, snapshot)
+        worker = pool._pending[identity]
         assert entered.wait(timeout=10)
         if change in {"cancel", "shared_cancel"}:
             store.detach_graph("run-a", "cancel-a")
@@ -219,8 +228,15 @@ def test_delayed_proof_rechecks_demand_epochs_and_authority(tmp_path, monkeypatc
             )
         release.set()
         assert woke.wait(timeout=10)
-        resolver.complete_verifications()
-        pool._applying[identity].result(timeout=10)
+        # Commit happens on this original worker before another scheduling turn.
+        worker.result(timeout=10)
+        record, = [item for item in diagnostics if item["operation_id"] == identity]
+        assert record["related"]["producer_run_uri"] == "run-a"
+        assert sum(span["action"] == "bulk_capacity_wait" for span in record["spans"]) == 1
+        assert sum(span["action"] == "action_result_settlement" for span in record["spans"]) == 1
+        assert ("run", "run-a") in pool.bulk.ready_scopes() or change in {
+            "cancel", "epoch", "scheduling_epoch", "retry",
+        }
         completion, = [span for item in diagnostics if item["operation_id"] == identity
                        for span in item["spans"] if span["action"] == "action_result_completion_apply"]
         assert completion["outcome"] == "complete"
@@ -241,7 +257,7 @@ def test_delayed_proof_rechecks_demand_epochs_and_authority(tmp_path, monkeypatc
             assert checked == ([identity] if change in {"authority", "final_cancel", "final_epoch"} else [])
         # Completion consumption cannot publish a second time.
         observed = len(diagnostics)
-        resolver.complete_verifications()
+        pool.reap()
         assert len(diagnostics) == observed
         assert store.claim(identity) == current
     finally:
@@ -265,15 +281,16 @@ def test_report_and_result_consumers_share_actual_io_capacity():
     try:
         report = pool.bulk.submit("preparation", "report_hydration", blocked)
         assert report is not None
-        pool.submit({"claim_id": "producer"}, (None, None), {}, verify)
+        pool.submit("producer", "run", verify)
         entered.wait(timeout=10)
         assert pool.bulk.submit("excess-report", "report_hydration", blocked) is None
-        pool.submit({"claim_id": "excess-producer"}, (None, None), {}, verify)
+        pool.submit("excess-producer", "run", verify)
         release.set()
         assert report.result(timeout=10) == "hydrated"
-        for item in tuple(pool._pending.values()):
-            item.future.result(timeout=10)
-        assert [item.claim["claim_id"] for item in pool.completed()] == ["producer"]
+        for job in tuple(pool._pending.values()):
+            job.result(timeout=10)
+        assert set(pool._pending) == {"producer"}
+        pool.reap()
         assert not pool.running()
     finally:
         release.set()
@@ -504,4 +521,147 @@ def test_bulk_backlog_retains_one_window_of_fifo_positions():
         assert ("preparation", "256") in pool.scopes(("preparation",))
     finally:
         release.set()
+        pool.close()
+
+def test_mixed_backlog_gives_each_class_a_worker_and_rotates_forward_work():
+    from loom.queue._bulk_operations import BulkOperations
+
+    pool = BulkOperations(lambda: None)
+    gates = [Event() for _ in range(5)]
+
+    def offer(name, action, gate, *, producer=None, handoff=False):
+        with pool.offering(("preparation" if handoff else "run", name), handoff=handoff):
+            return pool.submit(name, action, gate.wait, 10, settlement_run=producer)
+
+    try:
+        first = offer("one", "reuse", gates[0])
+        second = offer("two", "reuse", gates[1])
+        assert first is not None and second is not None
+        assert offer("three", "reuse", gates[2]) is None
+        # The parent's durable child link becomes visible on its next visit.
+        with pool.offering(("preparation", "parent")):
+            assert pool.submit("parent", "publish", gates[2].wait, 10) is None
+        assert offer("parent", "publish", gates[2], handoff=True) is None
+        assert offer("a", "settle", gates[3], producer="a") is None
+        assert offer("b", "settle", gates[4], producer="b") is None
+
+        gates[0].set()
+        assert first.result(timeout=10)
+        assert offer("three", "reuse", gates[2]) is None
+        assert offer("parent", "publish", gates[2], handoff=True) is None
+        settlement = offer("a", "settle", gates[3], producer="a")
+        assert settlement is not None
+        gates[1].set()
+        assert second.result(timeout=10)
+        assert offer("b", "settle", gates[4], producer="b") is None
+        assert offer("three", "reuse", gates[2]) is None
+        parent = offer("parent", "publish", gates[2], handoff=True)
+        assert parent is not None
+        gates[2].set()
+        assert parent.result(timeout=10)
+        assert offer("next-parent", "publish", gates[2], handoff=True) is None
+        reuse = offer("three", "reuse", gates[2])
+        assert reuse is not None and reuse.result(timeout=10)
+        with pool.offering(("preparation", "next-parent")):
+            pass
+        # The remaining settlement borrows the second slot immediately.
+        peer = offer("b", "settle", gates[4], producer="b")
+        assert peer is not None
+    finally:
+        for gate in gates:
+            gate.set()
+        pool.close()
+
+
+def test_settlement_rotates_by_producer_and_keeps_each_runs_claim_order():
+    from loom.queue._bulk_operations import BulkOperations
+
+    pool = BulkOperations(lambda: None)
+    held, first = Event(), Event()
+    calls = []
+    claims = {"a": ["a1", "a2", "a3"], "b": ["b1", "b2"], "c": ["c1"]}
+
+    def visit(run):
+        with pool.offering(("run", run)):
+            for identity in tuple(claims[run]):
+                future = pool.submit(identity, "settle", calls.append, identity, settlement_run=run)
+                if future is not None:
+                    future.result(timeout=10)
+                    claims[run].remove(identity)
+
+    try:
+        assert pool.submit("other", "reuse", held.wait, 10) is not None
+        initial = pool.submit("first", "reuse", first.wait, 10)
+        assert initial is not None
+        for run in claims:
+            visit(run)
+        first.set()
+        initial.result(timeout=10)
+        for _ in range(3):
+            for run in claims:
+                visit(run)
+        assert calls == ["a1", "b1", "c1", "a2", "b2", "a3"]
+    finally:
+        held.set()
+        first.set()
+        pool.close()
+
+
+def test_full_window_admits_competing_class_and_another_producer():
+    from loom.queue._bulk_operations import BulkOperations
+
+    pool = BulkOperations(lambda: None)
+    release = Event()
+    try:
+        jobs = [pool.submit(str(i), "held", release.wait, 10) for i in range(2)]
+        with pool.offering(("run", "many")):
+            for n in range(256):
+                assert pool.submit(str(n), "settle", lambda: None, settlement_run="many") is None
+        for owner, producer in [("peer", "peer"), ("forward", None)]:
+            with pool.offering(("run", owner)):
+                assert pool.submit(owner, "work", lambda: None, settlement_run=producer) is None
+        release.set()
+        for job in jobs:
+            assert job is not None and job.result(timeout=10)
+        assert set(pool.ready_scopes()) == {("run", "many"), ("run", "forward")}
+        with pool.offering(("run", "many"), across_turns=set()):
+            start = pool.submit("0", "settle", lambda: None, settlement_run="many")
+            assert start is not None
+            start.result(timeout=10)
+        assert ("run", "peer") in pool.ready_scopes()
+    finally:
+        release.set()
+        pool.close()
+
+
+def test_report_wait_before_memory_credit_is_visible_and_does_not_block_publisher(monkeypatch):
+    from loom.queue import _bulk_operations as bulk_module, _phase_timing as timing
+
+    clock = [1.0]
+    records = []
+    monkeypatch.setattr(bulk_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(timing, "log_phases", records.append)
+    pool = bulk_module.BulkOperations(lambda: None, report_capacity=lambda: clock[0] >= 8.0)
+    scope = ("preparation", "parent")
+
+    def report():
+        with pool.offering(scope, handoff=True):
+            return pool.submit("parent", "preparation_report_hydration", lambda: "report", child_admission_id="child")
+
+    try:
+        assert report() is None and scope in pool.scopes(("preparation",))
+        assert scope not in pool.ready_scopes()
+        with pool.offering(("preparation", "publisher"), handoff=True):
+            job = pool.submit("publisher", "preparation_target_publication", lambda: "published")
+            assert job is not None and job.result(timeout=10) == "published"
+        clock[0] = 8.0
+        assert scope in pool.ready_scopes()
+        hydration = report()
+        assert hydration is not None and hydration.result(timeout=10) == "report"
+        measured, = [record for record in records if record["operation_id"] == "parent"]
+        waits = {s["action"]: s["elapsed_nanoseconds"] for s in measured["spans"]}
+        assert waits["bulk_capacity_wait"] == 7_000_000_000
+        assert waits["bulk_worker_dispatch"] == 0
+        assert measured["related"]["child_admission_id"] == "child"
+    finally:
         pool.close()

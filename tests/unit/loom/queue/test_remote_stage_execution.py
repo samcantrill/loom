@@ -1839,6 +1839,58 @@ def test_shared_commit_verifies_one_closure_and_every_output_association(tmp_pat
         verify(outputs)
 
 
+def test_reuse_inputs_hash_each_tree_once_and_verify_the_producer_ports(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loom.queue import _shared_publication as publication
+    from loom.queue._action_result_resolution import ActionResultResolution, _InputUnavailable
+    from loom.queue._phase_timing import PhaseTimings
+
+    stages, outputs = {}, {}
+    for name in ("a", "b"):
+        root = tmp_path / name
+        root.mkdir()
+        workspace, profile, _, _ = _shared_publication_workspace(root, second_output=True)
+        outputs[name] = publication.publish(workspace.request(), workspace.retain_outputs(), profile.shared_roots,
+                                            agent_id="agent-1", fence="fence-1")
+        stages[name] = SimpleNamespace(
+            stage_name=name, latest_commit=SimpleNamespace(to_dict=lambda node=name: {"node": node}),
+            artifact_facts=[SimpleNamespace(artifact_name=k, artifact=v) for k, v in outputs[name].items()],
+        )
+    def port(alias, stage, output):
+        return SimpleNamespace(input_name=alias, source_stage=stage, source_output=output)
+
+    plan = SimpleNamespace(bound_inputs={"left": port("left", "a", "result")},
+                           pending_inputs=[port("extra", "a", "companion"), port("alias", "a", "result"),
+                                           port("right", "b", "result")])
+    resolver = object.__new__(ActionResultResolution)
+    snapshot = SimpleNamespace(stages=tuple(stages.values()))
+    reads = []
+    read = publication.read_receipt
+
+    def measure(tree, reference):
+        reads.append(tree)
+        return read(tree, reference)
+
+    monkeypatch.setattr(publication, "read_receipt", measure)
+    verified = resolver._verified_inputs(plan, snapshot, PhaseTimings())
+    assert verified is not None
+    inputs = {k: (v["commit"]["node"], v["output_port"]) for k, v in cast(dict[str, Any], verified).items()}
+    assert inputs == {"left": ("a", "result"), "extra": ("a", "companion"),
+                                          "alias": ("a", "result"), "right": ("b", "result")}
+    assert len(reads) == len(set(reads)) == 2
+    companion = next(fact for fact in stages["a"].artifact_facts if fact.artifact_name == "companion")
+    for invalid in (outputs["a"]["result"], replace(outputs["a"]["companion"], checksum="sha256:" + "0" * 64)):
+        companion.artifact = invalid
+        with pytest.raises(_InputUnavailable) as wrong:
+            resolver._verified_inputs(plan, snapshot, PhaseTimings())
+        assert wrong.value.detail["input_port"] == "extra"
+    companion.artifact = outputs["a"]["companion"]
+    Path(companion.artifact.uri.removeprefix("file://")).write_bytes(b"changed after verification")
+    with pytest.raises(_InputUnavailable) as changed:
+        resolver._verified_inputs(plan, snapshot, PhaseTimings())
+    assert changed.value.detail["input_port"] == "left"
+
+
 def test_publication_rechecks_inventory_binding_before_acceptance(tmp_path):
     from loom.queue import _shared_publication as publication
     from loom.pipeline.stores.atomic import atomic_write_bytes

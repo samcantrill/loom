@@ -1,70 +1,47 @@
-"""Bounded producer byte proofs and their exact completion transactions."""
+"""Bounded execution of complete producer settlement operations."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
+import logging
 from typing import Any
-
-from loom.serialization import PlainData
 
 from ._bulk_operations import BulkOperations
 
 
-@dataclass(frozen=True)
-class PendingResult:
-    claim: Mapping[str, Any]
-    epochs: tuple[str | None, str | None]
-    result: Mapping[str, PlainData]
-    future: Future[None]
+_LOGGER = logging.getLogger(__name__)
 
 
 class ResultVerifications:
-    """At most two actual audits, no queued backlog or durable authority."""
+    """One physical worker owns a claim from the first byte check through commit."""
 
-    def __init__(self, wake: Callable[[], None]) -> None:
-        self.bulk = BulkOperations(wake)
-        self._pending: dict[str, PendingResult] = {}
-        self._applying: dict[str, Future[None]] = {}
-        self._closed = False
+    def __init__(self, wake: Callable[[], None], *,
+                 report_capacity: Callable[[], bool] = lambda: True) -> None:
+        self.bulk = BulkOperations(wake, report_capacity=report_capacity)
+        self._pending: dict[str, Future[None]] = {}
 
-    def submit(self, claim: Mapping[str, Any], epochs: tuple[str | None, str | None],
-               result: Mapping[str, PlainData], verify: Callable[[], None]) -> None:
-        identity = claim["claim_id"]
-        if (self._closed or identity in self._pending or identity in self._applying
-                or len(self._pending) + len(self._applying) >= 2):
+    def submit(self, identity: str, run_uri: str, settle: Callable[..., None], *args: Any) -> None:
+        self.reap()
+        if identity in self._pending:
             return
-        future = self.bulk.submit(
-            identity, "action_result_byte_verification", verify
-        )
-        if future is None:
-            return
-        self._pending[identity] = PendingResult(dict(claim), epochs, dict(result), future)
+        future = self.bulk.submit(identity, "action_result_settlement", settle, *args,
+                                  settlement_run=run_uri)
+        if future is not None:
+            self._pending[identity] = future
 
-    def completed(self) -> tuple[PendingResult, ...]:
-        completed = tuple(item for item in self._pending.values() if item.future.done())
-        for item in completed:
-            del self._pending[item.claim["claim_id"]]
-        return completed
-
-    def advance(self, apply: Callable[[PendingResult], None]) -> None:
-        """Offer completed proofs without waiting for final authority or commit."""
-        for identity, future in tuple(self._applying.items()):
+    def reap(self) -> None:
+        for identity, future in tuple(self._pending.items()):
             if future.done():
-                del self._applying[identity]
-                future.result()
-        for identity, proof in tuple(self._pending.items()):
-            if not proof.future.done():
-                continue
-            with self.bulk.offering(("producer-proof", identity)):
-                future = self.bulk.submit(identity, "action_result_completion", apply, proof)
-            if future is not None:
-                self._applying[identity] = future
                 del self._pending[identity]
+                try:
+                    future.result()
+                except Exception:
+                    # One worker fault must not be attributed to the next run
+                    # that offers work. Its durable claim is still discoverable.
+                    _LOGGER.exception("Producer settlement failed for %.80s", identity)
 
     def running(self) -> bool:
         return self.bulk.running()
 
     def close(self) -> None:
-        self._closed = True
         self.bulk.close()

@@ -1636,7 +1636,7 @@ class LocalDaemonExecution:
             # Live requests detach demands in their acceptance transaction.
             # Startup repairs retained cancellations before workers resume.
             self._action_resolution.discard_terminal_contexts()
-            self._action_resolution.complete_verifications()
+            self._daemon_owner()._result_verifications.reap()
 
         self.reconcile_slurm_storage()
         if self._slurm_agent is not None:

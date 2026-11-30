@@ -69,6 +69,7 @@ def test_selected_timeline_links_the_publishing_child_and_both_clock_domains():
         _event("admission_committed", 3, op="operation", role="preparation", admission_id="earlier-child"),
         _event("reservation_committed", 4, assignment_id="old", admission_id="earlier-child"),
         _event("stage_run_returned", 5, assignment_id="old", pid=8),
+        _event("prepared_target_published", 10, pid=9, op="operation", child_admission_id="child", run_uri="uri"),
         _event("prepared_target_committed", 10, op="operation", child_admission_id="child", run_uri="uri"),
         _event("admission_committed", 11, ns=1_000_000_000, op="operation", role="target",
                admission_id="target", run_uri="uri"),
@@ -103,6 +104,8 @@ def test_selected_timeline_links_the_publishing_child_and_both_clock_domains():
         "intervals": {"child_return_to_prepared_target_commit": {"seconds": 3, "clock": "utc", "uncertainty_seconds": .006},
                       "child_return_to_admission_succeeded": {"seconds": 2, "clock": "utc", "uncertainty_seconds": .006},
                       "child_admission_succeeded_to_prepared_target_commit": {"seconds": 1, "clock": "utc", "uncertainty_seconds": .006},
+                      "child_admission_succeeded_to_publication": {"seconds": 1, "clock": "utc", "uncertainty_seconds": .006},
+                      "publication_to_prepared_target_commit": {"seconds": 0, "clock": "utc", "uncertainty_seconds": .006},
                       "prepared_target_commit_to_target_admission": {"seconds": 1, "clock": "monotonic", "uncertainty_seconds": 0}},
     }]
     assert r["phase_distributions"]["target"]["request_worker_io"]["samples"] == 1
@@ -121,6 +124,7 @@ def test_selected_timeline_links_the_publishing_child_and_both_clock_domains():
     partial, = summarize(no_commit)["submissions"]
     assert partial["handoffs"][0]["intervals"]["child_return_to_admission_succeeded"]["seconds"] == 2
     assert partial["handoffs"][0]["intervals"]["child_admission_succeeded_to_prepared_target_commit"] is None
+    assert partial["handoffs"][0]["intervals"]["child_admission_succeeded_to_publication"]["seconds"] == 1
 
 
 def test_reopened_attempt_reuses_only_its_exact_request_and_missing_evidence_stays_unknown():
@@ -244,6 +248,8 @@ def test_prequeue_observations_belong_to_the_selected_build_and_bulk_keeps_retri
                           {"action": "preparation_report_hydration", "operation_id": "r", "outcome": outcome,
                            "started_at": f"2026-01-01T00:00:{sec:02d}+00:00", "elapsed_nanoseconds": 250_000_000}]}
     failed, good = bulk("error", 1, "earlier"), bulk("complete", 9, "chosen")
+    good["spans"][0]["started_at"] = "2026-01-01T00:00:06+00:00"
+    good["spans"].append({"action": "bulk_worker_dispatch", "started_at": "2026-01-01T00:00:08+00:00"})
     records.extend([good, failed, good])
     result = summarize(records)
     report, = result["submissions"]
@@ -253,6 +259,10 @@ def test_prequeue_observations_belong_to_the_selected_build_and_bulk_keeps_retri
     assert result["prequeue_distributions"]["target"]["coverage"] == {"observed": 1}
     assert [(r["outcome"], r["child_admission_id"], r["capacity_wait_seconds"], r["worker_seconds"])
             for r in report["observed_preparation_work"]] == [("error", "earlier", 3, .25), ("complete", "chosen", 3, .25)]
+    older, measured = report["observed_preparation_work"]
+    assert older["first_offered_at"] is None and older["dispatched_at"] is None
+    assert measured["first_offered_at"] == "2026-01-01T00:00:06+00:00"
+    assert measured["dispatched_at"] == "2026-01-01T00:00:08+00:00"
     # A failed first build and a subsequent successful build share the same work ID.
     records[3]["spans"][0]["attributes"]["prequeue_queued_ns"] = 3
     changed, = summarize(records)["submissions"]

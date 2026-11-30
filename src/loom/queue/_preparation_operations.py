@@ -1144,7 +1144,7 @@ class CoordinatorPreparations:
         scope = ("preparation", operation_id)
         bulk = self.daemon._result_verifications.bulk
         try:
-            with bulk.offering(scope):
+            with bulk.offering(scope, handoff=row["child_admission_id"] is not None):
                 self._advance_owned(row)
         except _AuthorityJobPending:
             # A second observation may depend on the first. Retain both until
@@ -1392,6 +1392,19 @@ class CoordinatorPreparations:
             return
         if admission.state is not LocalDaemonAdmissionState.SUCCEEDED:
             return
+        reconciliation = selected.get("reconciliation")
+        if isinstance(reconciliation, dict):
+            publisher = reconciliation.get("publication_owner")
+            if isinstance(publisher, str) and publisher != operation_id:
+                # A dependent cannot use its report until this publisher settles.
+                # Waiting requires only the indexed owner ID and two scalar fields.
+                with self.daemon._connection() as conn:
+                    awaiting_publisher = conn.execute(
+                        "SELECT 1 FROM preparation_operations WHERE operation_id=? "
+                        "AND state IN ('pending','applying') AND cancellation_requested=0", (publisher,),
+                    ).fetchone()
+                if awaiting_publisher is not None:
+                    return
         try:
             report_job = self._reports.get(operation_id)
             candidate_job = self._candidates.get(operation_id)
@@ -1576,6 +1589,7 @@ class CoordinatorPreparations:
             self._fail(row, "candidate_publication_failed", conflict=True)
             return
         if owner["operation_id"] != operation_id and owner["state"] != "applied":
+            self._reports.pop(operation_id, None)
             return
         try:
             admission = self.daemon.admission_for_run_uri(uri)
@@ -1749,7 +1763,7 @@ class CoordinatorPreparations:
                 del jobs[action]
                 raise
         future = self.daemon._result_verifications.bulk.submit(
-            operation_id, action, work,
+            operation_id, action, work, child_admission_id=row["child_admission_id"],
         )
         if future is not None:
             jobs[action] = key, future
@@ -1969,7 +1983,10 @@ class CoordinatorPreparations:
                 admission.admission_id, admission.intent_digest, admission.revision, revision, status.value,
             ):
                 raise _PublicationChildChanged
-            return self.callbacks.publish_target(ready.config, ready.request, ready.report)
+            prepared = self.callbacks.publish_target(ready.config, ready.request, ready.report)
+        milestone("prepared_target_published", operation_id=operation_id,
+                  child_admission_id=ready.child.admission_id, run_uri=prepared.run_uri)
+        return prepared
 
     def _advance_ready_publication(self, row: sqlite3.Row) -> bool:
         operation_id = str(row["operation_id"])
@@ -2070,6 +2087,10 @@ class CoordinatorPreparations:
                 self._continue_run(self._read(operation_id))
             return True
 
+    def report_capacity(self) -> bool:
+        """Only the reconciler admits another retained report or changes its owner."""
+        return len(self._reports) + len(self._ready_publications) + len(self._publications) < 2
+
     def _read_report_async(
         self, row: sqlite3.Row, config: LocalDaemonConfig,
         admission: LocalDaemonAdmission, request: PrepareRunRequest,
@@ -2097,8 +2118,6 @@ class CoordinatorPreparations:
                     raise
             del self._reports[operation_id]
         if not self._target_retry_ready(operation_id):
-            return None
-        if len(self._reports) + len(self._ready_publications) + len(self._publications) >= 2:
             return None
         future = self.daemon._result_verifications.bulk.submit(
             operation_id, "preparation_report_hydration", self.callbacks.read_report,
@@ -2278,7 +2297,10 @@ class CoordinatorPreparations:
         submit = partial(self.daemon._submit, request, preparation_claim=claim,
                          preparation_operation_id=operation_id if child else None,
                          run_operation_id=None if child else operation_id)
-        job = self.daemon._result_verifications.bulk.submit(operation_id, "preparation_admission", submit)
+        job = self.daemon._result_verifications.bulk.submit(
+            operation_id, "preparation_admission" if child else "preparation_target_admission",
+            submit, child_admission_id=None if child else row["child_admission_id"],
+        )
         if job is not None:
             self._admitting[operation_id] = token, job
         return None
