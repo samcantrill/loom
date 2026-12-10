@@ -430,7 +430,7 @@ def test_allocation_storage_is_private_to_each_launch_and_cleans_after_failure(t
                 assert other != child
                 (other / "window.zip").touch()
                 raise RuntimeError("fit failed")
-        assert child.exists() and not other.exists()
+        assert list(memdir.iterdir()) == [child]
     assert not child.exists()
     with pytest.raises(QueueServiceError, match="missing"):
         with policy.allocation_storage("/cache", None):

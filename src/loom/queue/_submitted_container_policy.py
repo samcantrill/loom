@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from loom.fingerprints import hash_mapping
 from loom.pipeline.executors.apptainer.commands import ApptainerExecOptions
-from loom.pipeline.executors.containers import ContainerMount, ContainerOptions
+from loom.pipeline.executors.containers import ContainerMount, ContainerMountMode, ContainerOptions
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 
 from ._container_worker import portable_container_settings
@@ -170,7 +170,7 @@ class SubmittedContainerPolicy:
                 or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
                 or not os.access(root, os.W_OK | os.X_OK)):
             raise QueueServiceError("allocation storage must be an owner-private writable job directory")
-        if not any(mount.target == target and mount.mode.value == "rw" for mount in self.mounts):
+        if not any(mount.target == target and mount.mode is ContainerMountMode.READ_WRITE for mount in self.mounts):
             raise QueueServiceError("allocation storage requires a writable container mount")
         with tempfile.TemporaryDirectory(prefix="loom-assignment-", dir=root) as child:
             yield replace(self, mounts=tuple(

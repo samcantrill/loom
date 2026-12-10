@@ -238,9 +238,9 @@ def test_submitted_slurm_runs_worker_process_and_publishes_complete_output_tree(
         )
         policy = replace(policy, shared_roots=roots, runtime_options=runtime["options"])
         storage = {}
+        memdir = tmp_path / "memdir"
         if use_memdir:
             from loom.pipeline.executors.containers import ContainerMount
-            memdir = tmp_path / "memdir"
             memdir.mkdir(mode=0o700)
             policy = replace(policy, mounts=(*policy.mounts, ContainerMount(str(tmp_path / "persistent-cache"), "/cache", "rw")))
             storage = {"allocation_target": "/cache", "allocation_directory": str(memdir)}
@@ -303,8 +303,11 @@ def test_submitted_slurm_runs_worker_process_and_publishes_complete_output_tree(
         if use_memdir:
             from loom.queue._agent_process_supervisor import _profile_from_value
             binding = _profile_from_value(workspace.publication_binding()["profile"])
-            cache = next(m for m in binding.container["container"]["mounts"] if m["target"] == "/cache")
-            assert Path(cache["source"]).parent == memdir
+            from loom.pipeline.executors.containers import ContainerMount, parse_container_options
+            assert binding.container is not None
+            mounts = cast(tuple[ContainerMount, ...], parse_container_options(binding.container["container"]).mounts)
+            cache = next(mount for mount in mounts if mount.target == "/cache")
+            assert Path(cache.source).parent == memdir
             assert list(memdir.iterdir()) == []
     assert result.status is StageStatus.SUCCEEDED
     assert result.executor_metadata["container_runtime"] == "apptainer"
