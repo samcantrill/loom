@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 from types import MappingProxyType
@@ -443,6 +444,7 @@ class SlurmReadyStageProfile:
     batch_shell: str | None = None
     batch_working_directory: str | None = None
     batch_output_path: str | None = None
+    allocation_storage: Mapping[str, PlainData] | None = None
 
     def __post_init__(self) -> None:
         for name in ("batch_shell", "batch_working_directory", "batch_output_path"):
@@ -544,6 +546,23 @@ class SlurmReadyStageProfile:
                 _plain_mapping(submitted_policy, "submitted container policy")
             ))
             object.__setattr__(self, "submitted_container_policy", submitted_policy)
+        if self.allocation_storage is not None:
+            storage = _plain_mapping(self.allocation_storage, "allocation_storage")
+            if set(storage) != {"gres", "count", "environment", "target"}:
+                raise SlurmPlanningError("allocation_storage requires gres, count, environment and target")
+            gres, count = storage["gres"], storage["count"]
+            variable, target = storage["environment"], storage["target"]
+            if (not isinstance(gres, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", gres)
+                    or gres == "gpu" or type(count) is not int or count < 1
+                    or not isinstance(variable, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", variable)):
+                raise SlurmPlanningError("invalid allocation_storage GRES, count or environment variable")
+            mounts = (submitted_policy or {}).get("mounts", ())
+            if (not isinstance(target, str) or target == "/" or not Path(target).is_absolute()
+                    or not isinstance(mounts, (list, tuple)) or not any(
+                        isinstance(mount, Mapping) and mount.get("target") == target
+                        and mount.get("mode") == "rw" for mount in mounts)):
+                raise SlurmPlanningError("allocation_storage must select a writable submitted container mount")
+            object.__setattr__(self, "allocation_storage", freeze_plain_data(storage))
         argv = tuple(self.bootstrap_argv)
         if (len(argv) not in {2, 4}
             or any(not isinstance(item, str) or not item or "\x00" in item for item in argv)
@@ -587,6 +606,7 @@ class SlurmReadyStageProfile:
                 if getattr(self, name) is not None
             },
             "cluster": self.cluster,
+            **({"allocation_storage": dict(self.allocation_storage)} if self.allocation_storage else {}),
             "max_outstanding": self.max_outstanding,
             "bootstrap_argv": list(argv),
             "command_adapter_fingerprint": self.command_adapter_fingerprint,
@@ -898,6 +918,18 @@ def map_ready_stage(
     ):
         if value is not None:
             directives.append(SlurmSbatchDirective(name, value, "profile"))
+    storage_argument = ""
+    if profile.allocation_storage is not None:
+        storage = profile.allocation_storage
+        extra = f"{storage['gres']}:{storage['count']}"
+        gpu = next((item for item in resources if item.name == "gres"), None)
+        if gpu is not None:
+            resources = tuple(item for item in resources if item.name != "gres")
+            extra = f"{gpu.value},{extra}"
+        directives.append(SlurmSbatchDirective("gres", extra, "profile"))
+        # Expand on the compute node. A site bootstrap may scrub the environment.
+        variable = storage["environment"]
+        storage_argument = f' --allocation-directory "${{{variable}:?missing allocation storage}}"'
     directives.extend(resources)
     directives.append(SlurmSbatchDirective("comment", marker, "operation"))
     if profile.accounting_history is not None:
@@ -969,7 +1001,7 @@ def map_ready_stage(
         ),
         (
             f"exec {argv} --operation-id {_shell_quote(operation_id)} "
-            f"--request-digest {_shell_quote(request_digest)}"
+            f"--request-digest {_shell_quote(request_digest)}{storage_argument}"
         ),
         "",
     ]

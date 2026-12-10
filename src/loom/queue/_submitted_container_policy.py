@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import TYPE_CHECKING, cast
 
 from loom.fingerprints import hash_mapping
@@ -157,6 +159,24 @@ class SubmittedContainerPolicy:
             for index, mount in enumerate(self.mounts)
         )
         return replace(self, mounts=mounts)
+
+    @contextmanager
+    def allocation_storage(self, target: str, directory: str | None) -> Iterator[SubmittedContainerPolicy]:
+        """Bind a fresh child of the job-private directory for the duration of one launch."""
+        if not directory:
+            raise QueueServiceError("missing scheduler allocation storage directory")
+        root = Path(directory)
+        if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
+                or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
+                or not os.access(root, os.W_OK | os.X_OK)):
+            raise QueueServiceError("allocation storage must be an owner-private writable job directory")
+        if not any(mount.target == target and mount.mode.value == "rw" for mount in self.mounts):
+            raise QueueServiceError("allocation storage requires a writable container mount")
+        with tempfile.TemporaryDirectory(prefix="loom-assignment-", dir=root) as child:
+            yield replace(self, mounts=tuple(
+                replace(mount, source=child) if mount.target == target else mount
+                for mount in self.mounts
+            ))
 
     def launch_profile(
         self, execution: SubmittedContainerExecution, *, workspace: Path,

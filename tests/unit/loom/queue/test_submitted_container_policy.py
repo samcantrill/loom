@@ -405,3 +405,33 @@ def test_guest_writable_supervisor_parent_disables_retention(tmp_path):
     assert physical.VerifiedImageCache.for_supervisor(owner, protected).directory == owner
     exposed = replace(policy, mounts=(ContainerMount(str(owner.parent), "/scratch", "rw"),))
     assert physical.VerifiedImageCache.for_supervisor(owner, replace(protected, container_policies=(exposed,))).directory is None
+
+
+def test_allocation_storage_is_private_to_each_launch_and_cleans_after_failure(tmp_path):
+    from loom.pipeline.executors.containers import ContainerMount
+
+    policy, *_ = _submitted(tmp_path)
+    cache = ContainerMount(str(tmp_path / "cache"), "/cache", "rw")
+    ordinary = ContainerMount(str(tmp_path / "ordinary"), "/tmp", "rw")
+    policy = replace(policy, mounts=(cache, ordinary), temporary_mounts=("/tmp",))
+    scratch = tmp_path / "scratch"
+    memdir = tmp_path / "memdir"
+    scratch.mkdir(mode=0o700)
+    memdir.mkdir(mode=0o700)
+    policy = policy.with_allocation_tmpdir(str(scratch))
+    with policy.allocation_storage("/cache", str(memdir)) as first:
+        child = Path(first.mounts[0].source)
+        assert child.parent == memdir and child.stat().st_mode & 0o077 == 0
+        assert first.mounts[1] == policy.mounts[1]
+        assert first.capability == policy.capability
+        with pytest.raises(RuntimeError, match="fit failed"):
+            with policy.allocation_storage("/cache", str(memdir)) as second:
+                other = Path(second.mounts[0].source)
+                assert other != child
+                (other / "window.zip").touch()
+                raise RuntimeError("fit failed")
+        assert child.exists() and not other.exists()
+    assert not child.exists()
+    with pytest.raises(QueueServiceError, match="missing"):
+        with policy.allocation_storage("/cache", None):
+            pytest.fail("cache must not fall back to the persistent store")

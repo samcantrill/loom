@@ -4406,6 +4406,8 @@ class LocalDaemonSlurmBootstrapView:
                 "delivery": record.delivery.to_dict(),
                 "result_identity": self._execution().slurm_result_identity(record),
                 "result_storage": dict(profile.result_storage or {}),
+                **({"allocation_storage_target": profile.allocation_storage["target"]}
+                   if profile.allocation_storage is not None else {}),
                 **({"submitted_container_policy": thaw_plain_data(profile.submitted_container_policy)}
                    if record.delivery.submitted_execution is not None else {}),
             },

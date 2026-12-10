@@ -244,6 +244,7 @@ def run_slurm_bootstrap(
     operation_id: str,
     request_digest: str,
     config: SlurmBootstrapClientConfig | None = None,
+    allocation_directory: str | None = None,
 ) -> None:
     """Execute one granted attempt and publish its durable result before exit."""
 
@@ -507,6 +508,8 @@ def run_slurm_bootstrap(
                     assignment = cast(Mapping[str, PlainData], result_identity["assignment"])
                     result = run_submitted_stage(
                         workspace, container_policy, agent_id=cast(str, assignment["agent_id"]), fence=fence,
+                        allocation_target=cast(str | None, registration.get("allocation_storage_target")),
+                        allocation_directory=allocation_directory,
                     )
                 else:
                     os.chdir(selected.project_root)

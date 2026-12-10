@@ -2104,6 +2104,7 @@ def _slurm_profile_declarations(value: object) -> tuple[Mapping[str, object], ..
         "batch_shell",
         "batch_working_directory",
         "batch_output_path",
+        "allocation_storage",
     }
     declarations = []
     for index, item in enumerate(value):
