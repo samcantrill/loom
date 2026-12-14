@@ -122,7 +122,7 @@ owners by identity, even outside the current discovery page. The waiting
 window holds up to 256 operation identities and their first observed offer
 times. At saturation a competing class or producer can displace a hint from
 an overrepresented group. Durable discovery recovers displaced and overflow
-work. Withdrawal releases the waiting position. A cancelled operation that
+work. A run waiting for an action contract keeps its place in this window while two contract reads or their results are held. Once an owner consumes a result, the scheduler can revisit the next waiting run. Withdrawal releases the waiting position. A cancelled operation that
 is already executing occupies its worker until it returns.
 
 A demanded authority snapshot retains its interested READY attempts until each
@@ -302,6 +302,8 @@ the first retained offer to worker entry and includes time waiting for a
 report credit. A displaced offer or coordinator restart starts a new local
 observation. Retries appear separately. Older logs can lack offer, dispatch
 or child identity. Worker durations can overlap the enclosing handoff.
+
+When a prepared target is first admitted, the coordinator offers its run to the bounded reconciliation queue. A successful authority binding offers the new active revision again. A target can therefore request its first stage during an existing admission sweep. The durable scan remains available after a restart or a burst of notifications. When a preparation report slot opens, an inspected child can read its report alongside parents already publishing, alternating with first-time child inspections. Report retention and producer settlement use the existing capacity limits.
 
 All dependency-ready unassigned `PENDING` attempts in the bounded window may be
 projected; they consume no `max_parallel_stages` slot. The coordinator
@@ -1264,9 +1266,20 @@ borrow both workers while its peer has no runnable demand. Running IO finishes
 before the slot is reassigned. Settlement rotates among producer runs and
 preserves offered claim order within each run. Forward turns alternate between
 parent continuations after child admission and other work when both are waiting.
-A successful child admission wakes its parent by operation ID. Parents waiting
-for a report credit keep only their identity and cannot block a publisher that
-can release a credit.
+A successful child admission wakes its parent by operation ID. The waiting
+queue records the parent's identity while both report credits are in use.
+If the 256-position queue fills and drops a report request, the preparation
+owner can retain the completed child revision within that same numerical
+bound on observed parents. It checks the child again after the report reader
+starts and before accepting its result. Publishers can still release credits.
+
+During a backlog, one forward worker turn can inspect up to four adjacent
+preparation-child statuses. Each parent supplies its current operation and
+child binding during that turn and receives its own revision, status or
+read failure. Settlement and other ready work keep their worker turns.
+Restart discards these observations and reads the current authorities again.
+
+When reconciling a cancelled admission, the scheduler reads the set of producer stages that still serve a live consumer in one database query. A consumer in another graph can keep its producer eligible. Ready-input continuations with a current admission context share one advisory cancellation snapshot per page. The provider checks the current attempt again at reservation and bootstrap. The coordinator indexes claims by producer run and attempt, and admissions by run URI. New stores receive the indexes during initialization. The serving owner adds missing indexes to retained stores during startup under its root lock.
 
 A producer uses one worker to check its captured authority and artifact bytes,
 reread current authority and retention, and commit the exact claim, attempt
@@ -1481,6 +1494,15 @@ permission to reuse such a retained claim.
 After a guarded failure close with no authorized retry, the run and admission
 become `FAILED` even while that exact recovered assignment retains its capacity.
 Pending recovery or unrelated unsettled assignments still delay terminal failure.
+
+If the run authority fails before a cancellation takes effect, the admission
+retains the failure and the coordinator cancellation identity. A direct client
+can acknowledge both using `resume_cancelled_revision` with the settled
+admission revision. The coordinator checks that the authority has no receipt
+for this cancellation and applies the ordinary failed-run continuation under
+the original authority revision and release checks. Replay of the acknowledged
+revision returns the same continuation. Earlier attempts and committed outputs
+remain available.
 
 The [local starter](../../examples/operations/managed-local-basic/README.md)
 demonstrates controlled cancellation followed by reuse of its sole CPU slot.

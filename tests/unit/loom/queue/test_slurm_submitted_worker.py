@@ -171,8 +171,9 @@ def test_submitted_slurm_requires_protected_policy_and_clean_environment(tmp_pat
         )
 
 
+@pytest.mark.parametrize("use_memdir", [False, True])
 def test_submitted_slurm_runs_worker_process_and_publishes_complete_output_tree(
-    tmp_path,
+    tmp_path, use_memdir,
 ):
     """Exercise a real worker with fake mount translation, not physical isolation."""
     from examples.execution.containers.apptainer_fixture import fake_apptainer
@@ -236,6 +237,13 @@ def test_submitted_slurm_runs_worker_process_and_publishes_complete_output_tree(
             )
         )
         policy = replace(policy, shared_roots=roots, runtime_options=runtime["options"])
+        storage = {}
+        memdir = tmp_path / "memdir"
+        if use_memdir:
+            from loom.pipeline.executors.containers import ContainerMount
+            memdir.mkdir(mode=0o700)
+            policy = replace(policy, mounts=(*policy.mounts, ContainerMount(str(tmp_path / "persistent-cache"), "/cache", "rw")))
+            storage = {"allocation_target": "/cache", "allocation_directory": str(memdir)}
         execution = replace(execution, python_executable=sys.executable)
         old = StageFingerprintRecord.from_dict(delivery.fingerprint)
         scope = stage_scope(
@@ -290,8 +298,17 @@ def test_submitted_slurm_runs_worker_process_and_publishes_complete_output_tree(
         workspace.persist_delivery(delivery)
         workspace.stage_input_chunk("input-1", 0, b"input", final=True)
         result = run_submitted_stage(
-            workspace, policy, agent_id="submit-agent", fence="grant"
+            workspace, policy, agent_id="submit-agent", fence="grant", **storage
         )
+        if use_memdir:
+            from loom.queue._agent_process_supervisor import _profile_from_value
+            binding = _profile_from_value(workspace.publication_binding()["profile"])
+            from loom.pipeline.executors.containers import ContainerMount, parse_container_options
+            assert binding.container is not None
+            mounts = cast(tuple[ContainerMount, ...], parse_container_options(binding.container["container"]).mounts)
+            cache = next(mount for mount in mounts if mount.target == "/cache")
+            assert Path(cache.source).parent == memdir
+            assert list(memdir.iterdir()) == []
     assert result.status is StageStatus.SUCCEEDED
     assert result.executor_metadata["container_runtime"] == "apptainer"
     report = workspace.retain_result(result)

@@ -515,6 +515,7 @@ def _exercise_mixed_route_run(
     lose_output_ack_at: int | None = None,
     guarded_recovery: bool = False,
     automatic_recovery: bool = False,
+    check_released_admission=None,
     late_terminal_result: bool = False,
     provider_retry_state: str | None = None,
     provider_retry_winner: str | None = None,
@@ -1292,14 +1293,20 @@ def _exercise_mixed_route_run(
             monkeypatch.setattr(agent_module, "resolve_slurm_containment", lambda *_: SlurmContainmentReceipt("UNKNOWN"))
             with daemon._cycle_lock:
                 history_state[0] = recovery_terminal_state
+                now[0] = (parse_timestamp(now[0]) + timedelta(seconds=10)).isoformat()
                 _agent_observation(
                     execution, record.assignment.operation_id,
                     expected_job_id="1200", scheduler_state=recovery_terminal_state,
                     scheduler_source="sacct", observed_at=now[0],
                 )
-                diagnostic = execution._reconcile_terminal_without_report(
-                    execution.slurm_assignments.read(assignment_id), cast(Any, authority),
-                )
+                # A busy campaign may take many minutes to revisit this run.
+                # The trusted receipt must already have started the grace period.
+                annotated = execution.slurm_assignments.read(assignment_id)
+                assert annotated.terminal_observation is not None
+                assert annotated.terminal_observation["probe"] is None
+                assert parse_timestamp(annotated.terminal_observation["first_observed_at"]) == parse_timestamp(now[0])
+                assert annotated.terminal_observation["identity"]["scheduler_state"] == recovery_terminal_state
+                diagnostic = execution._reconcile_terminal_without_report(annotated, cast(Any, authority))
                 assert diagnostic == "slurm_terminal_result_grace"
                 observation = execution.slurm_assignments.read(assignment_id).terminal_observation
                 assert execution._slurm_task(execution.slurm_assignments.read(assignment_id))["terminal_result_probe"] is None
@@ -1356,6 +1363,8 @@ def _exercise_mixed_route_run(
             assert recovered[0][1] in ({"unknown", "superseded"} if late_terminal_result else {"closed"})
             assert json.loads(recovered[0][2])["consider_retry"] is False
             assert len([call for call in runner.calls if call[0] == "sbatch"]) == 1
+            if check_released_admission is not None:
+                check_released_admission(daemon, run_uri)
             return
         if provider_retry_state is not None:
             from loom.pipeline.executors.slurm.ready_stage import SlurmContainmentReceipt
@@ -3384,3 +3393,110 @@ def test_failed_registered_job_before_grant(tmp_path, monkeypatch, boundary):
 @pytest.mark.parametrize("boundary", ["paused", "lost", "blocked_read"])
 def test_grant_allows_peer_cancellation_and_recovers_without_worker(tmp_path, monkeypatch, boundary):
     _exercise_mixed_route_run(tmp_path, monkeypatch, grant_boundary=boundary)
+
+
+@pytest.mark.parametrize("late_result", [False, True])
+def test_slurm_release_revisits_its_owner_once_after_commit(tmp_path, monkeypatch, late_result):
+    from contextvars import ContextVar
+    from loom.queue._completion_inbox import CompletionInbox
+    from loom.queue.local_daemon_execution import LocalDaemonExecution
+
+    acknowledge = LocalDaemonExecution.acknowledge_slurm_agent
+    post = CompletionInbox.post
+    observing = ContextVar('provider_release', default=None)
+    transitions = []
+
+    def record_post(inbox, uri):
+        active = observing.get()
+        if active is not None:
+            owner, assignment_id, hints = active
+            if inbox is owner._completed_local_runs:
+                hints.append((uri, owner.slurm_assignments.read(assignment_id).state))
+        post(inbox, uri)
+
+    def receive(owner, agent_id, agent_root_id, evidence, **options):
+        if evidence.get('provider_released') is not True:
+            return acknowledge(owner, agent_id, agent_root_id, evidence, **options)
+        identity = evidence['assignment']['assignment_id']
+        before = owner.slurm_assignments.read(identity)
+        hints = []
+        token = observing.set((owner, identity, hints))
+        try:
+            reply = acknowledge(owner, agent_id, agent_root_id, evidence, **options)
+            after = owner.slurm_assignments.read(identity)
+            if before.state != 'released' and after.state == 'released':
+                transitions.append((after.assignment.run_uri, list(hints)))
+                hints.clear()
+                acknowledge(owner, agent_id, agent_root_id, evidence, **options)
+                assert hints == []
+            return reply
+        finally:
+            observing.reset(token)
+
+    monkeypatch.setattr(CompletionInbox, 'post', record_post)
+    monkeypatch.setattr(LocalDaemonExecution, 'acknowledge_slurm_agent', receive)
+    _exercise_mixed_route_run(tmp_path, monkeypatch, accounting_history=True,
+                              automatic_recovery=True, recovery_terminal_state='TIMEOUT',
+                              late_terminal_result=late_result)
+    assert transitions
+    for uri, hints in transitions:
+        assert hints == [(uri, 'released')]
+
+
+def test_released_timeout_reaches_failed_admission_while_history_scan_is_elsewhere(tmp_path, monkeypatch):
+    from loom.queue._admission_scan import AdmissionScan
+    from loom.queue._completion_inbox import CompletionInbox
+    from loom.queue._context_preparation import ContextPreparations
+    from loom.queue.local_daemon_execution import LocalDaemonExecution
+    from contextvars import ContextVar
+
+    release = ContextVar("releasing", default=None)
+    released_runs = set()
+    resumed = Event()
+    acknowledge = LocalDaemonExecution.acknowledge_slurm_agent
+    post = CompletionInbox.post
+    take = AdmissionScan.take
+    submit = ContextPreparations.try_submit
+
+    def receive(owner, agent_id, agent_root_id, evidence, **options):
+        if evidence.get("provider_released") is not True:
+            return acknowledge(owner, agent_id, agent_root_id, evidence, **options)
+        record = owner.slurm_assignments.read(evidence["assignment"]["assignment_id"])
+        token = release.set((owner, record.assignment.run_uri))
+        try:
+            return acknowledge(owner, agent_id, agent_root_id, evidence, **options)
+        finally:
+            release.reset(token)
+
+    def released(inbox, uri):
+        scope = release.get()
+        if scope and scope[0]._completed_local_runs is inbox and scope[1] == uri:
+            released_runs.add(uri)
+        post(inbox, uri)
+
+    def scan_other_page(scan, admissions, visit, **options):
+        return take(scan, tuple(a for a in admissions if a.run_uri not in released_runs), visit, **options)
+
+    def observe_resume(owner, admission, *args, **options):
+        accepted = submit(owner, admission, *args, **options)
+        if accepted and options.get("resume") and admission.run_uri in released_runs:
+            resumed.set()
+        return accepted
+
+    def verify(daemon, uri):
+        assert uri in released_runs
+        until = time.monotonic() + 8
+        while True:
+            with daemon._connection() as connection:
+                state, = connection.execute("SELECT state FROM managed_admissions WHERE run_uri=?", (uri,)).fetchone()
+            if state == "FAILED":
+                return
+            assert time.monotonic() < until, (state, resumed.is_set())
+            time.sleep(.05)
+
+    monkeypatch.setattr(CompletionInbox, "post", released)
+    monkeypatch.setattr(AdmissionScan, "take", scan_other_page)
+    monkeypatch.setattr(ContextPreparations, "try_submit", observe_resume)
+    monkeypatch.setattr(LocalDaemonExecution, "acknowledge_slurm_agent", receive)
+    _exercise_mixed_route_run(tmp_path, monkeypatch, automatic_recovery=True, accounting_history=True,
+                              recovery_terminal_state="TIMEOUT", check_released_admission=verify)

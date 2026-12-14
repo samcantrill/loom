@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import TYPE_CHECKING, cast
 
 from loom.fingerprints import hash_mapping
 from loom.pipeline.executors.apptainer.commands import ApptainerExecOptions
-from loom.pipeline.executors.containers import ContainerMount, ContainerOptions
+from loom.pipeline.executors.containers import ContainerMount, ContainerMountMode, ContainerOptions
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 
 from ._container_worker import portable_container_settings
@@ -141,6 +143,40 @@ class SubmittedContainerPolicy:
             except (OSError, QueueServiceError):
                 del available[alias]
         return replace(capability, shared_roots=available)
+
+    def with_allocation_tmpdir(self, directory: str | None) -> SubmittedContainerPolicy:
+        """Bind declared temporary targets below the scheduler-owned job directory."""
+        if not directory:
+            raise QueueServiceError("SLURM allocation TMPDIR is missing")
+        root = Path(directory)
+        if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
+                or root.stat().st_uid != os.getuid() or not os.access(root, os.W_OK | os.X_OK)
+                or root in (Path("/"), Path("/tmp"), Path("/var/tmp"))):
+            raise QueueServiceError("SLURM allocation TMPDIR must be an owned writable job directory")
+        mounts = tuple(
+            replace(mount, source=str(root / f"loom-temp-{index}"))
+            if mount.target in self.temporary_mounts else mount
+            for index, mount in enumerate(self.mounts)
+        )
+        return replace(self, mounts=mounts)
+
+    @contextmanager
+    def allocation_storage(self, target: str, directory: str | None) -> Iterator[SubmittedContainerPolicy]:
+        """Bind a fresh child of the job-private directory for the duration of one launch."""
+        if not directory:
+            raise QueueServiceError("missing scheduler allocation storage directory")
+        root = Path(directory)
+        if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
+                or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
+                or not os.access(root, os.W_OK | os.X_OK)):
+            raise QueueServiceError("allocation storage must be an owner-private writable job directory")
+        if not any(mount.target == target and mount.mode is ContainerMountMode.READ_WRITE for mount in self.mounts):
+            raise QueueServiceError("allocation storage requires a writable container mount")
+        with tempfile.TemporaryDirectory(prefix="loom-assignment-", dir=root) as child:
+            yield replace(self, mounts=tuple(
+                replace(mount, source=child) if mount.target == target else mount
+                for mount in self.mounts
+            ))
 
     def launch_profile(
         self, execution: SubmittedContainerExecution, *, workspace: Path,

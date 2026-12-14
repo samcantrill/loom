@@ -4,7 +4,7 @@ from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 from loom._preparation_report import _decoded_mapping, _regular_bytes
 from loom.queue.errors import QueueConflictError
@@ -17,6 +17,7 @@ class WorkerContractCache:
     def __init__(self, max_entries=32, max_bytes=8 * 1024 * 1024):
         self._lock = Lock()
         self._entries = OrderedDict()
+        self._loading = {}
         self._size = 0
         self.max_entries = max_entries
         self.max_bytes = max_bytes
@@ -47,28 +48,39 @@ class WorkerContractCache:
                 None if resolved is None else hashlib.sha256(resolved.encode()).digest())
 
     def load(self, key, fingerprint, loader):
-        before = fingerprint()
-        with self._lock:
-            cached = self._entries.pop(key, None)
-            if cached is not None:
-                self._size -= len(cached[1])
-                if cached[0] == before:
-                    self._entries[key] = cached
-                    self._size += len(cached[1])
-                    # Every caller owns a fresh mutable projection.
-                    return json.loads(cached[1])
-        projection = loader()
-        if fingerprint() != before:
-            raise QueueConflictError("retained worker contract evidence changed while loading")
-        encoded = stable_json_bytes(projection)
-        if len(encoded) <= self.max_bytes:
+        while True:
+            before = fingerprint()
             with self._lock:
-                prior = self._entries.pop(key, None)
-                if prior is not None:
-                    self._size -= len(prior[1])
-                self._entries[key] = (before, encoded)
-                self._size += len(encoded)
-                while len(self._entries) > self.max_entries or self._size > self.max_bytes:
-                    _, (_, removed) = self._entries.popitem(last=False)
-                    self._size -= len(removed)
-        return projection
+                cached = self._entries.pop(key, None)
+                if cached is not None:
+                    self._size -= len(cached[1])
+                    if cached[0] == before:
+                        self._entries[key] = cached
+                        self._size += len(cached[1])
+                        # Every caller owns a fresh mutable projection.
+                        return json.loads(cached[1])
+                pending = self._loading.get(key)
+                if pending is None:
+                    self._loading[key] = Event()
+                    break
+            # Recheck this caller's own evidence after the other stage finishes.
+            pending.wait()
+        try:
+            projection = loader()
+            if fingerprint() != before:
+                raise QueueConflictError("retained worker contract evidence changed while loading")
+            encoded = stable_json_bytes(projection)
+            if len(encoded) <= self.max_bytes:
+                with self._lock:
+                    prior = self._entries.pop(key, None)
+                    if prior is not None:
+                        self._size -= len(prior[1])
+                    self._entries[key] = (before, encoded)
+                    self._size += len(encoded)
+                    while len(self._entries) > self.max_entries or self._size > self.max_bytes:
+                        _, (_, removed) = self._entries.popitem(last=False)
+                        self._size -= len(removed)
+            return projection
+        finally:
+            with self._lock:
+                self._loading.pop(key).set()

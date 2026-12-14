@@ -27,6 +27,7 @@ from loom.pipeline.cleanup.preparation_pins import retain_preparation_path
 from loom.serialization import PlainData, stable_json_bytes, thaw_plain_data
 from loom.runs.context import SubmissionContext
 
+from ._bulk_operations import _MAX_WAITING
 from ._service_signals import write_status
 from ._coordinator_transactions import short_write
 from ._continuation import ContinuationConflict, ContinuationPending
@@ -861,6 +862,35 @@ class CoordinatorPreparations:
         )
         if created:
             self.daemon._wake.set()
+        elif operation.state in {"pending", "applying"}:
+            # An exact replay can revisit its accepted work outside the current scan page.
+            self.daemon._result_verifications.bulk.resume(("preparation", operation.operation_id))
+            if operation.state == "pending" and isinstance(operation.result, Mapping):
+                child_id = operation.result.get("preparation_admission_id")
+                if isinstance(child_id, str):
+                    with self.daemon._connection() as conn:
+                        child = conn.execute(
+                            "SELECT a.run_uri FROM preparation_operations p "
+                            "JOIN managed_admissions a ON a.admission_id=p.child_admission_id "
+                            "WHERE p.operation_id=? AND p.state='pending' AND p.cancellation_requested=0 "
+                            "AND a.admission_id=? AND a.state='PENDING_AUTHORITY' "
+                            "AND a.cancellation_operation_id IS NULL",
+                            (operation.operation_id, child_id),
+                        ).fetchone()
+                    if child is not None:
+                        self.daemon._result_verifications.bulk.resume(("run", child["run_uri"]))
+        elif kind == "run" and operation.state == "applied" and isinstance(operation.result, Mapping):
+            # The preparation receipt outlives the scheduling notification for its target.
+            admission = operation.result.get("admission")
+            if isinstance(admission, Mapping):
+                with self.daemon._connection() as conn:
+                    target = conn.execute(
+                        "SELECT run_uri FROM managed_admissions WHERE admission_id = ? "
+                        "AND cancellation_operation_id IS NULL AND state IN ('PENDING_AUTHORITY','ACTIVE','WAITING')",
+                        (admission["admission_id"],),
+                    ).fetchone()
+                if target is not None:
+                    self.daemon._result_verifications.bulk.resume(("run", target["run_uri"]))
         return operation
 
     def cancel(self, operation_id: str, principal_id: str) -> LocalDaemonOperation:
@@ -1144,7 +1174,13 @@ class CoordinatorPreparations:
         scope = ("preparation", operation_id)
         bulk = self.daemon._result_verifications.bulk
         try:
-            with bulk.offering(scope, handoff=row["child_admission_id"] is not None):
+            retaining_report = (
+                operation_id in self._reports or operation_id in self._ready_publications
+                or operation_id in self._publications or operation_id in self._candidates
+                or row["state"] == "applying" and row["target_name"] is not None
+            )
+            with bulk.offering(scope, handoff=row["child_admission_id"] is not None,
+                               retaining_report=retaining_report):
                 self._advance_owned(row)
         except _AuthorityJobPending:
             # A second observation may depend on the first. Retain both until
@@ -2125,6 +2161,10 @@ class CoordinatorPreparations:
         )
         if future is not None:
             self._reports[operation_id] = (token, future)
+        elif len(self._authority_jobs) <= _MAX_WAITING:
+            # A full scheduling window may drop the report's waiting position.
+            # Keep the checked child until admission; completion then checks it again.
+            raise _AuthorityJobPending
         return None
 
     def _initialize_owned_context(self, row: sqlite3.Row, run_uri: str, config: LocalDaemonConfig) -> None:

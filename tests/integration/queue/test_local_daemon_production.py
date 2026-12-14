@@ -4502,3 +4502,67 @@ def test_blocked_resident_input_inspection_allows_peer_dispatch_and_cancellation
         release.set()
         controls.shutdown(wait=True)
         daemon.stop()
+
+
+def test_due_admission_recovery_reaches_owner_outside_current_discovery_page(tmp_path, monkeypatch):
+    from loom.queue import _recovery_retry
+
+    clock = [100.0]
+    monkeypatch.setattr(_recovery_retry, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_recovery_retry, "uniform", lambda low, high: high)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    run_root = tmp_path / "runs"
+    uri = _persist_sleep_run(run_root, run_name="retry", stage_name="retry")
+    peer = _persist_sleep_run(run_root, run_name="peer", stage_name="peer")
+    config = LocalDaemonConfig(tmp_path / "coordinator", None, run_root, None, cpu_capacity=0)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        reconcile = execution.reconcile_admission
+        attempts = []
+
+        def transient(admission, **options):
+            if admission.run_uri == uri and admission.state is not LocalDaemonAdmissionState.PENDING_AUTHORITY:
+                attempts.append(clock[0])
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+            return reconcile(admission, **options)
+
+        def drive_until(predicate, message):
+            deadline = time.monotonic() + 6
+            while not predicate():
+                observed = daemon._wake.snapshot()
+                daemon.reconcile_once()
+                assert time.monotonic() < deadline, message
+                if not predicate():
+                    daemon._wake.wait_for_change(observed, .05)
+
+        monkeypatch.setattr(execution, "reconcile_admission", transient)
+        client = daemon.client_view(LocalDaemonPrincipal("test", LocalDaemonRole.CLIENT))
+        admission = client.submit(LocalDaemonAdmissionRequest("retry", uri))
+        client.submit(LocalDaemonAdmissionRequest("peer", peer))
+        drive_until(lambda: uri in daemon._admission_retries, "transient error was not recorded")
+        page = daemon._admission_scan.page
+        monkeypatch.setattr(daemon._admission_scan, "page", lambda *a: tuple(
+            item for item in page(*a) if item["run_uri"] != uri
+        ))
+        due = daemon._admission_retries[uri].retry_at
+        assert due > clock[0]
+        for _ in range(5):
+            daemon.reconcile_once()
+        assert attempts == [100.0]
+        clock[0] = due
+        drive_until(lambda: uri not in daemon._admission_retries,
+                    "retry deadline passed while discovery visited other runs")
+        assert len(attempts) >= 2 and attempts[1] == due
+        with daemon._connection() as connection:
+            health = connection.execute(
+                "SELECT health FROM admission_reconciliation_health WHERE admission_id=?",
+                (admission.admission_id,),
+            ).fetchone()
+        assert health and health[0] == "healthy"
+    finally:
+        daemon.stop()

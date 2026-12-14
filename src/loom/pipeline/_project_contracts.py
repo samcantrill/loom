@@ -238,20 +238,20 @@ def load_contract_report(
     return report
 
 
-def worker_contract_metadata(
-    prepared_runs: RunPreparedRunStore, run_uri: str, stage: Any, *,
+def load_contract_projection(
+    prepared_runs: RunPreparedRunStore, run_uri: str, *,
     config: RunConfigStore, local_paths: LocalRunStorePaths,
-) -> dict[str, PlainData]:
+) -> tuple[dict[str, PlainData], PlainData] | None:
+    """Recheck the retained evidence for stage declarations and action identity."""
+    from loom.pipeline.stores import LocalArtifactStore
+
     prepared = prepared_runs.read_prepared_run(run_uri)
     if prepared is None:
-        return {}
+        return None
     prepared_metadata = _plain_mapping_view(prepared["metadata"])
     if CONTRACTS not in prepared_metadata:
-        return {}
+        return None
     entry = report_entry(prepared_metadata[CONTRACTS])
-    from loom.pipeline.stores import LocalArtifactStore
-    from loom.pipeline.stores.shared_artifacts import binding
-
     reference = ArtifactRef.from_dict(entry["report_ref"])
     path = LocalArtifactStore(local_paths.local_artifact_root(run_uri)).local_path(reference)
 
@@ -268,12 +268,35 @@ def worker_contract_metadata(
         report = load_contract_report(prepared_runs, run_uri, config=config, local_paths=local_paths)
         if report is None:
             raise ValueError("retained prepared run is missing")
-        return {"project_contracts": report["project_contracts"], "capture": capture_digest(report)}
+        projection = {
+            key: report[key]
+            for key in ("operation_id", "project_contracts", "generations", "execution",
+                        "container_capability", "profile_descriptor")
+            if key in report
+        }
+        projection["capture"] = capture_digest(report)
+        projection["project_preparation"] = {
+            "processor": _plain_mapping_view(report["project_preparation"])["processor"],
+        }
+        return projection
 
     projection = _worker_contract_cache.load((run_uri, str(path)), fingerprint, load_projection)
+    return projection, entry["report_ref"]
+
+
+def worker_contract_metadata(
+    prepared_runs: RunPreparedRunStore, run_uri: str, stage: Any, *,
+    config: RunConfigStore, local_paths: LocalRunStorePaths,
+) -> dict[str, PlainData]:
+    from loom.pipeline.stores.shared_artifacts import binding
+
+    loaded = load_contract_projection(prepared_runs, run_uri, config=config, local_paths=local_paths)
+    if loaded is None:
+        return {}
+    projection, report_ref = loaded
     metadata = _worker_contract_metadata(projection, stage, capture=cast(str, projection["capture"]))
-    if binding(reference.metadata) is not None:
-        metadata[REPORT] = entry["report_ref"]
+    if binding(ArtifactRef.from_dict(report_ref).metadata) is not None:
+        metadata[REPORT] = report_ref
     return metadata
 
 

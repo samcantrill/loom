@@ -65,6 +65,12 @@ class SlurmCommandProgress:
     ) -> None:
         if operation_id in self._pending:
             raise QueueConflictError("SLURM command already has an owner")
+        if lane == "submit":
+            # A returned sbatch needs only its original journal continuation.
+            # Its assignment may be on a later coordinator page.
+            for previous_id, command in tuple(self._pending.items()):
+                if command.kind == "submit" and command.future is not None and command.future.done():
+                    self.resume(previous_id)
         occupied = sum(item.lane == lane for item in self._pending.values())
         if lane == "control":
             self._retiring_observations = {f for f in self._retiring_observations if not f.done()}

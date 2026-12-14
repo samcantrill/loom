@@ -583,3 +583,82 @@ def test_waiting_admission_reads_before_a_long_run_takes_its_next_slice():
             unblock.set()
         readers.close()
         bulk.close()
+
+@pytest.mark.parametrize(("stage_count", "direct"), [(32, False), (43, False), (48, False), (320, False), (48, True), (320, True)])
+def test_queued_root_keeps_its_turn_across_stage_pages(stage_count, direct):
+    from types import SimpleNamespace
+    from loom.queue._bulk_operations import BulkOperations
+    from loom.queue._coordinator_run_progress import _reconcile_admission_steps, reconcile_admission
+    from loom.queue._run_observations import RunObservationPending, RunObservations
+    from loom.queue.local_daemon import LocalDaemonAdmission
+    from loom.pipeline.orchestration import InMemoryStageWorkStore
+    from tests.unit.loom.pipeline.test_orchestration import _authority, _plan, _placement, _requirements, _stage
+
+    uri = "file:///paged-root"
+    scope = ("run", uri)
+    peer = ("run", "file:///peer")
+    credit = Event()
+    wake = Event()
+    readers = RunObservations(wake.set)
+    bulk = BulkOperations(wake.set, reuse_context_capacity=credit.is_set)
+    plan = _plan(uri, _stage("fit"), *(_stage(f"score-{i}", upstream=("fit",)) for i in range(stage_count - 1)))
+    intent = SimpleNamespace(plan=plan, placements={k: _placement() for k in plan.stage_order},
+                             execution_requirements=_requirements(plan), continue_independent=True)
+    adm = LocalDaemonAdmission("admission", "queue", "coordinator", uri, "intent", "owner",
+                               LocalDaemonAdmissionState.WAITING, "2026-01-01T00:00:00Z", "bound")
+    authority = _authority(uri)
+    def empty(*args, **kwargs):
+        yield from ()
+    def slurm(*args):
+        yield from ()
+        return False, None
+    requested = []
+    needed = True
+    def resolve(admission, intent, auth, stage, readiness, revision, snapshot):
+        assert stage.stage_name == "fit"
+        requested.append(stage.stage_name)
+        if needed:
+            bulk.submit(uri + ":fit", "reuse_context_preparation", lambda: None)
+        yield from ()
+        return revision
+    selector = SimpleNamespace(producer_steps=empty, resolve_steps=resolve)
+    hints = SimpleNamespace(retain_run=lambda *args: None, retain=lambda *args: None)
+    daemon = SimpleNamespace(_epoch="epoch", _scheduling_epoch="policy", _accepted_snapshot=lambda: (1, 1), _wake=wake,
+                             _result_verifications=SimpleNamespace(bulk=bulk))
+    owner = SimpleNamespace(_daemon_owner=lambda: daemon, _recover_remote_reservations=empty,
+        _action_resolution=selector, cancellation_operation=lambda *args: None,
+        _reconcile_slurm_steps=slurm, _failure_policy_allows_new_work=lambda *args: True,
+        _ready_preparations=hints, _scheduling_waits=hints, _terminal_steps=empty,
+        stage_work_store=InMemoryStageWorkStore(), coordinator_id="coordinator",
+        _orchestration_after={}, daemon=daemon, config=SimpleNamespace(remote_profiles=(), container_capabilities=()))
+    owner._cycle_contexts, owner._cycle_context_epochs, owner._cycle_context_revisions = {}, {}, {}
+    owner._admission_context = lambda *a, **kw: (intent, authority)
+
+    def reconcile():
+        if direct:
+            return reconcile_admission(owner, adm)
+        while True:
+            readers.completed()
+            try:
+                return readers.advance(adm, ("epoch", "policy"), (intent, authority),
+                    lambda: _reconcile_admission_steps(owner, adm, intent, authority), bulk)
+            except RunObservationPending:
+                wake.wait(5)
+                wake.clear()
+    try:
+        reconcile()
+        assert requested and scope in bulk.scopes(("run",))
+        with bulk.offering(peer):
+            assert bulk.submit("peer:fit", "reuse_context_preparation", lambda: None) is None
+        reconcile()
+        credit.set()
+        assert bulk.ready_scopes()[0] == scope
+        credit.clear()
+        needed = False
+        reconcile()
+        reconcile()
+        credit.set()
+        assert bulk.ready_scopes() == (peer,)
+    finally:
+        readers.close()
+        bulk.close()
