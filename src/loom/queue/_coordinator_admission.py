@@ -206,7 +206,11 @@ def _submit(
                 )
 
         _commit_reference(self, execution, insert)
-    self._wake.set()
+    if preparation_operation_id is not None or run_operation_id is not None:
+        # Both a preparation child and its eventual target can fall outside the current sweep.
+        self._result_verifications.bulk.resume(("run", request.run_uri))
+    else:
+        self._wake.set()
     from ._phase_timing import milestone
 
     milestone("admission_committed", operation_id=preparation_operation_id or run_operation_id,
@@ -227,19 +231,34 @@ def _retry_failed_admission(
     revision = request.continuation_revision
     resume_cancelled = request.resume_cancelled_revision is not None
     key = f"admission-retry:{admission.admission_id}:{revision}"
-    expected_state = LocalDaemonAdmissionState.CANCELLED if resume_cancelled else LocalDaemonAdmissionState.FAILED
     with self._connection() as conn:
         row = conn.execute(
             "SELECT value FROM daemon_metadata WHERE key = ?", (key,)
         ).fetchone()
     if row is None:
+        # An authority can fail before the coordinator's cancel request reaches
+        # it. The control still fences ordinary failed-revision retries.
+        late_cancel = (
+            resume_cancelled and admission.state is LocalDaemonAdmissionState.FAILED
+            and admission.cancellation_operation_id is not None
+            and admission.blocked_reason == "authority_terminal_before_cancellation"
+        )
+        expected_state = (
+            LocalDaemonAdmissionState.CANCELLED if resume_cancelled and not late_cancel
+            else LocalDaemonAdmissionState.FAILED
+        )
         if (
             admission.state is not expected_state
             or admission.revision != revision
             or (not resume_cancelled and admission.cancellation_operation_id is not None)
         ):
             raise QueueConflictError("retry failed admission revision is stale")
-        snapshot = execution.validate_admission_retry(admission, resume_cancelled=resume_cancelled)
+        if (late_cancel and admission.cancellation_operation_id is not None
+                and execution.cancellation_epoch_receipt(admission.run_uri, admission.cancellation_operation_id) is not None):
+            raise QueueConflictError("failed admission has an installed cancellation epoch")
+        snapshot = execution.validate_admission_retry(
+            admission, resume_cancelled=expected_state is LocalDaemonAdmissionState.CANCELLED,
+        )
         record = {
             "admission_id": admission.admission_id,
             "failed_revision": admission.revision,
@@ -296,7 +315,7 @@ def _retry_failed_admission(
         _commit_reference(self, execution, retain)
     else:
         record = json.loads(str(row["value"]))
-    if record.get("terminal_state", "FAILED") != expected_state.value:
+    if _record_resumes_cancellation(record) != resume_cancelled:
         raise QueueConflictError("retry terminal status conflicts")
     if record["state"] == "pending":
         _apply_admission_retry(self, key, record, execution)
@@ -307,6 +326,10 @@ def _retry_failed_admission(
         from .local_daemon import LocalDaemonAdmission
         return LocalDaemonAdmission.from_dict(record["accepted_admission"])
     return self._admission(admission.admission_id)
+
+
+def _record_resumes_cancellation(record: dict[str, Any]) -> bool:
+    return record.get("terminal_state") == "CANCELLED" or record.get("cancellation_operation_id") is not None
 
 
 def _apply_admission_retry(
@@ -343,7 +366,7 @@ def _apply_admission_retry(
         )
         if updated.rowcount != 1:
             raise QueueConflictError("continuation revision changed during settlement")
-        if record.get("terminal_state") == "CANCELLED":
+        if _record_resumes_cancellation(record):
             for assignment_id, identity in record["cancelled_assignments"].items():
                 conn.execute(
                     "INSERT INTO daemon_metadata(key, value) VALUES (?, ?)",

@@ -63,9 +63,12 @@ class SlurmBootstrapClientConfig:
     transport_policy: AgentTransportPolicy | None = None
     durable_files: Literal["best_effort", "strict"] = "best_effort"
     credential_delivery: Mapping[str, str] | None = None
+    use_allocation_tmpdir: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "transport_policy", parse_transport_policy(self.transport_policy))
+        if not isinstance(self.use_allocation_tmpdir, bool):
+            raise QueueServiceError("SLURM use_allocation_tmpdir must be boolean")
         if not isinstance(self.durable_files, str) or self.durable_files not in {"best_effort", "strict"}:
             raise QueueServiceError("SLURM bootstrap durable_files is invalid")
         if any(
@@ -168,7 +171,7 @@ class SlurmBootstrapClientConfig:
         string_fields = expected - {"schema_version", "credential_delivery"}
         if (
             not isinstance(value, Mapping)
-            or set(value) - {"bootstrap_deadline_seconds", "reconnect_seconds", "durable_files", "transport_policy"}
+            or set(value) - {"bootstrap_deadline_seconds", "reconnect_seconds", "durable_files", "transport_policy", "use_allocation_tmpdir"}
             != expected
             or any(
                 not isinstance(value[key], str) or not value[key] for key in string_fields
@@ -199,6 +202,7 @@ class SlurmBootstrapClientConfig:
             transport_policy=parse_transport_policy(value.get("transport_policy")),
             durable_files=cast(Literal["best_effort", "strict"], value.get("durable_files", "strict" if tagged else "best_effort")),
             credential_delivery=cast(Mapping[str, str] | None, value.get("credential_delivery")),
+            use_allocation_tmpdir=cast(bool, value.get("use_allocation_tmpdir", False)),
         )
 
 
@@ -240,6 +244,7 @@ def run_slurm_bootstrap(
     operation_id: str,
     request_digest: str,
     config: SlurmBootstrapClientConfig | None = None,
+    allocation_directory: str | None = None,
 ) -> None:
     """Execute one granted attempt and publish its durable result before exit."""
 
@@ -398,6 +403,8 @@ def run_slurm_bootstrap(
             from .submitted_execution import assignment_binding
 
             container_policy = SubmittedContainerPolicy.from_dict(registration.get("submitted_container_policy"))
+            if selected.use_allocation_tmpdir:
+                container_policy = container_policy.with_allocation_tmpdir(os.environ.get("TMPDIR"))
             binding = assignment_binding(delivery.fingerprint)
             assert binding is not None
             launch_profile = container_policy.launch_profile(
@@ -501,6 +508,8 @@ def run_slurm_bootstrap(
                     assignment = cast(Mapping[str, PlainData], result_identity["assignment"])
                     result = run_submitted_stage(
                         workspace, container_policy, agent_id=cast(str, assignment["agent_id"]), fence=fence,
+                        allocation_target=cast(str | None, registration.get("allocation_storage_target")),
+                        allocation_directory=allocation_directory,
                     )
                 else:
                     os.chdir(selected.project_root)

@@ -28,14 +28,14 @@ def test_pending_verifier_waits_cheaply_then_revalidates(tmp_path, monkeypatch, 
     hashes = []
     clock = [0.0]
     monkeypatch.setattr(resolution, "monotonic", lambda: clock[0])
-    load = resolution.load_contract_report
+    load = resolution.load_contract_projection
     verify = resolution.ActionResultResolution._verify_artifact
 
     def load_contract(*args, **kwargs):
         loads.append(args[1])
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(resolution, "load_contract_report", load_contract)
+    monkeypatch.setattr(resolution, "load_contract_projection", load_contract)
 
     def verify_artifact(owner, ref):
         hashes.append(ref.uri)

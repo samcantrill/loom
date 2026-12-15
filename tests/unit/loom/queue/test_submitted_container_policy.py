@@ -148,6 +148,23 @@ def test_portable_policy_excludes_host_prefix_but_retains_environment(tmp_path):
     assert replace(policy, environment={"MODEL_BACKEND": "other"}).capability != policy.capability
 
 
+def test_job_tmpdir_rebinds_only_temporary_mounts_and_preserves_capability(tmp_path):
+    from loom.pipeline.executors.containers import ContainerMount
+
+    policy, *_ = _submitted(tmp_path)
+    shared = ContainerMount(str(tmp_path / "data"), "/data", "ro")
+    policy = replace(policy, mounts=(shared, ContainerMount(str(tmp_path / "legacy"), "/work-tmp", "rw")),
+                     temporary_mounts=("/work-tmp",))
+    job = tmp_path / "allocation"
+    job.mkdir(mode=0o700)
+    actual = policy.with_allocation_tmpdir(str(job))
+    assert actual.capability == policy.capability
+    assert actual.mounts[0] == shared
+    assert Path(actual.mounts[1].source).parent == job
+    with pytest.raises(QueueServiceError, match="TMPDIR"):
+        policy.with_allocation_tmpdir(None)
+
+
 def test_submitted_bundle_path_guard_only_admits_typed_contained_python(tmp_path):
     policy, execution, request, _ = _submitted(tmp_path)
     assert _ResidentAssignmentBundle.from_remote_dict(request.to_dict()) == request
@@ -388,3 +405,40 @@ def test_guest_writable_supervisor_parent_disables_retention(tmp_path):
     assert physical.VerifiedImageCache.for_supervisor(owner, protected).directory == owner
     exposed = replace(policy, mounts=(ContainerMount(str(owner.parent), "/scratch", "rw"),))
     assert physical.VerifiedImageCache.for_supervisor(owner, replace(protected, container_policies=(exposed,))).directory is None
+
+
+def test_allocation_storage_is_private_to_each_launch_and_cleans_after_failure(tmp_path):
+    from loom.pipeline.executors.containers import ContainerMount
+
+    policy, *_ = _submitted(tmp_path)
+    cache = ContainerMount(str(tmp_path / "cache"), "/cache", "rw")
+    ordinary = ContainerMount(str(tmp_path / "ordinary"), "/tmp", "rw")
+    policy = replace(policy, mounts=(cache, ordinary), temporary_mounts=("/tmp",))
+    scratch = tmp_path / "scratch"
+    memdir = tmp_path / "memdir"
+    scratch.mkdir(mode=0o700)
+    memdir.mkdir(mode=0o700)
+    policy = policy.with_allocation_tmpdir(str(scratch))
+    with policy.allocation_storage("/cache", str(memdir)) as first:
+        child = Path(first.mounts[0].source)
+        assert child.parent == memdir and child.stat().st_mode & 0o077 == 0
+        assert first.mounts[1] == policy.mounts[1]
+        assert first.capability == policy.capability
+        with pytest.raises(RuntimeError, match="fit failed"):
+            with policy.allocation_storage("/cache", str(memdir)) as second:
+                other = Path(second.mounts[0].source)
+                assert other != child
+                (other / "window.zip").touch()
+                raise RuntimeError("fit failed")
+        assert list(memdir.iterdir()) == [child]
+    assert not child.exists()
+    with pytest.raises(QueueServiceError, match="missing"):
+        with policy.allocation_storage("/cache", None):
+            pytest.fail("cache must not fall back to the persistent store")
+    memdir.chmod(0o755)
+    with pytest.raises(QueueServiceError, match="owner-private"):
+        with policy.allocation_storage("/cache", str(memdir)):
+            pytest.fail("a shared directory cannot back the assignment cache")
+    with pytest.raises(QueueServiceError, match="writable container mount"):
+        with policy.allocation_storage("/other", str(scratch)):
+            pytest.fail("the requested target must be a declared writable mount")

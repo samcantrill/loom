@@ -304,7 +304,8 @@ def test_installed_context_hints_exact_stage_even_when_run_observation_yields():
 
 
 def test_consuming_ready_hint_rechecks_admission_changed_during_run_read(monkeypatch):
-    from loom.queue import _coordinator_run_progress as progress
+    from contextlib import nullcontext
+    from loom.queue import _action_results, _coordinator_run_progress as progress
     from loom.queue._admission_scan import SchedulingAdmissions
     from loom.queue._completion_inbox import CompletionInbox
     from loom.queue._run_observations import RunObservationPending
@@ -331,8 +332,10 @@ def test_consuming_ready_hint_rechecks_admission_changed_during_run_read(monkeyp
         dispatch_observations=SimpleNamespace(snapshot_for_preparation=lambda *a: object(), selected=lambda *a: True),
         stage_work_store=SimpleNamespace(find_stage_work=lambda work: record), _scheduling_waits=SchedulingWaits(),
         _ready_preparations=SimpleNamespace(context_resume_step=lambda key: "snapshot", request_queued_ns=lambda *a: None),
-        continuation_context=lambda *a: ctx, _attempt_cancel_requested=lambda *a: False,
+        continuation_context=lambda *a: ctx,
+        config=SimpleNamespace(control_database=None, connect_database=lambda _: nullcontext(None)),
     )
+    monkeypatch.setattr(_action_results, "launchable_page", lambda _, page: page)
     monkeypatch.setattr(progress, "_advance_ready_inputs",
                         lambda owner, record, *a, **kw: advanced.append(record.stage_work_id))
     for still_eligible in (True, False):
@@ -344,9 +347,46 @@ def test_consuming_ready_hint_rechecks_admission_changed_during_run_read(monkeyp
         progress.resume_ready_inputs(owner, owner._ready_continuations.take(), admissions, ("c", "s"))
     assert advanced == ["work"]
 
+def test_ready_input_page_advances_only_current_launchable_attempts(monkeypatch):
+    from contextlib import nullcontext
+    from loom.queue import _action_results, _coordinator_run_progress as progress
+    from loom.queue._admission_scan import SchedulingAdmissions
+    from loom.queue._scheduling_waits import SchedulingWaits
+
+    rows = {key: _row(key) for key in ("first", "second")}
+    admissions = SchedulingAdmissions(4, lambda ids: {key: rows[key] for key in ids if key in rows})
+    records = {
+        key: SimpleNamespace(run_uri=key, stage_name="predict", attempt_id="predict-1", stage_work_id=key,
+                             ready_at=1, projection_revision=1, scheduling_state=SchedulingProjectionState.READY,
+                             admission_id=key)
+        for key in ("first", "second", "finished")
+    }
+    captured, retired, advanced = [], [], []
+
+    def launchable(connection, page):
+        captured.append([r.stage_work_id for r in page])
+        return (page[1],)
+
+    owner = SimpleNamespace(
+        stage_work_store=SimpleNamespace(find_stage_work=records.get),
+        _scheduling_waits=SchedulingWaits(), continuation_context=lambda *args: (object(), object()),
+        config=SimpleNamespace(control_database=None, connect_database=lambda _: nullcontext(None)),
+        dispatch_observations=SimpleNamespace(
+            retire_work=lambda admission, work: retired.append((admission, work)), selected=lambda *args: True),
+        _ready_preparations=SimpleNamespace(context_resume_step=lambda key: "snapshot", request_queued_ns=lambda *args: None),
+    )
+    monkeypatch.setattr(_action_results, "launchable_page", launchable)
+    monkeypatch.setattr(progress, "_advance_ready_inputs", lambda owner, record, *a, **kw: advanced.append(record.stage_work_id))
+    progress.resume_ready_inputs(owner, tuple(records), admissions, ("epoch", "policy"))
+    assert captured == [["first", "second"]]
+    assert retired == [("first", "first")]
+    assert advanced == ["second"]
+
+
 def test_context_return_after_request_completion_continues_descriptor_preparation(monkeypatch):
     import pytest
-    from loom.queue import _coordinator_run_progress as progress
+    from contextlib import nullcontext
+    from loom.queue import _action_results, _coordinator_run_progress as progress
     from loom.queue._admission_scan import SchedulingAdmissions
     from loom.queue._completion_inbox import CompletionInbox
     from loom.queue._ready_preparation import ReadyPreparationPool
@@ -379,11 +419,13 @@ def test_context_return_after_request_completion_continues_descriptor_preparatio
         dispatch_observations=SimpleNamespace(snapshot_for_preparation=lambda *a: None, selected=lambda *a: True,
                                               transferred=lambda *a: None),
         stage_work_store=SimpleNamespace(find_stage_work=lambda work: record), _scheduling_waits=SchedulingWaits(),
-        _ready_preparations=pool, config=SimpleNamespace(remote_profiles=(object(),), container_capabilities=()),
-        continuation_context=lambda *a: ctx, _attempt_cancel_requested=lambda *a: False,
+        _ready_preparations=pool, config=SimpleNamespace(remote_profiles=(object(),), container_capabilities=(),
+            control_database=None, connect_database=lambda _: nullcontext(None)),
+        continuation_context=lambda *a: ctx,
         _prepared_input_descriptors=lambda *a: pool.poll(key, "descriptor", descriptor_started.set,
                                                           phase="input-descriptors", work_id=work_id),
     )
+    monkeypatch.setattr(_action_results, "launchable_page", lambda _, page: page)
     monkeypatch.setattr(progress, "_profile_satisfies_requirement", lambda *a: True)
     admissions = SchedulingAdmissions(1, lambda ids: {row.admission_id: row})
     try:

@@ -100,6 +100,40 @@ def _reconciled_request(operation_id: str, *, retry: bool = False):
     )
 
 
+def test_exact_pending_replay_revisits_original_outside_scan_page(tmp_path):
+    service = _reconciled_service(tmp_path)
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    try:
+        with daemon._cycle_lock:
+            requests = [_reconciled_request(f"pending-{n:03d}") for n in range(35)]
+            principal = "campaign-client"
+            for request in requests:
+                original = daemon.start_run(request, principal_id=principal)
+            scope = ("preparation", original.operation_id)
+            bulk = daemon._result_verifications.bulk
+            bulk.ready_scopes()
+            page, _ = daemon._preparations._pending_page("preparation", 0, ())
+            assert all(row["operation_id"] != original.operation_id for row in page)
+            request = requests[-1]
+            with pytest.raises(QueueConflictError):
+                daemon.start_run(request, principal_id="other-client")
+            with pytest.raises(QueueConflictError):
+                daemon.start_run(replace(request, retry_policy="one_observed_failure"), principal_id=principal)
+            assert scope not in bulk.ready_scopes()
+            assert daemon.start_run(request, principal_id=principal) == original
+            assert daemon.start_run(request, principal_id=principal) == original
+            hints = bulk.ready_scopes()
+            assert hints.count(scope) == 1
+            page, _ = daemon._preparations._pending_page("preparation", 0, hints)
+            assert page[0]["operation_id"] == original.operation_id
+            with daemon._connection() as conn:
+                assert conn.execute("SELECT COUNT(*) FROM preparation_operations").fetchone()[0] == len(requests)
+    finally:
+        daemon.stop()
+
+
 @pytest.mark.parametrize(
     "preparation_available,resume_supported", [(False, False), (True, False), (True, True)]
 )
@@ -950,3 +984,129 @@ def test_before_binding_cancel_reaps_installed_child_and_contender_continues(tmp
         assert _result(contender)["decision"] == "new_attempt"
     finally:
         daemon.stop()
+
+
+@pytest.mark.parametrize("restart_and_cancel", (False, True))
+def test_backlogged_child_reads_publish_distinct_targets_and_execute(tmp_path, monkeypatch, restart_and_cancel):
+    from threading import Event
+    from time import monotonic, sleep
+    from loom.queue._bulk_operations import BulkOperations, _ChildReads
+
+    service = _reconciled_service(tmp_path)
+    processor = tmp_path / "installed-project/reconcile_project.py"
+    processor.write_text(_PROCESSOR.replace("'a' * 64", "hash_mapping(composition['resolved']).split(':')[-1]"))
+    eligible = BulkOperations._eligible
+    release = Event()
+    def allow_read(pool, key):
+        if key[2] == "preparation_child_authority_read" and not release.is_set():
+            return False
+        return eligible(pool, key)
+    monkeypatch.setattr(BulkOperations, "_eligible", allow_read)
+    sizes = []
+    entered, allow_group = Event(), Event()
+    run_reads = _ChildReads.run
+    def observe_reads(group):
+        sizes.append(len(group.reads))
+        if restart_and_cancel and not entered.is_set():
+            entered.set()
+            assert allow_group.wait(90)
+        run_reads(group)
+    monkeypatch.setattr(_ChildReads, "run", observe_reads)
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    try:
+        projects = tmp_path / "projects"
+        sources = []
+        for index in range(4):
+            key = f"backlogged-{index}"
+            request = _reconciled_request(key)
+            name = f"pipeline-{index}.json"
+            authored = json.loads((projects / "pipeline.yaml").read_text())
+            settings = authored["pipeline"]["stages"][0]["config"]
+            settings.update(value=index+10, counter_path=str(tmp_path / f"completed-{index}"))
+            (projects / name).write_text(json.dumps(authored))
+            source = replace(request.preparation.source, include=(name,))
+            prep = replace(request.preparation, source=source, config_path=name)
+            sources.append(key)
+            daemon.start_run(replace(request, preparation=prep), principal_id="caller")
+        deadline = monotonic() + 90
+        while True:
+            with daemon._reconcile_guard:
+                batch = [key[1] for key in daemon._result_verifications.bulk._waiting
+                         if key[2] == "preparation_child_authority_read"]
+            if set(batch) == set(sources):
+                break
+            assert monotonic() < deadline, (batch, daemon._service_error)
+            sleep(.05)
+        release.set()
+        daemon._wake.set()
+        if restart_and_cancel:
+            assert entered.wait(60)
+            daemon.cancel_run_operation(sources[-1], principal_id="caller")
+            daemon.stop()
+            allow_group.set()
+            daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+            daemon.start()
+        targets = set()
+        for i, key in enumerate(sources):
+            receipt = daemon.wait_operation(key, timeout=90).operation
+            if restart_and_cancel and key == sources[-1]:
+                assert receipt.state == "cancelled", receipt.to_dict()
+                assert not (tmp_path / f"completed-{i}").exists()
+                continue
+            assert receipt.state == "applied", receipt.to_dict()
+            result = _result(receipt)
+            assert result["report_ref"]["checksum"].startswith("sha256:")
+            admission = daemon._wait(result["queue_item_id"], timeout_seconds=90)
+            assert admission.state.value == "SUCCEEDED"
+            assert (tmp_path / f"completed-{i}").read_text() == "1"
+            targets.add(admission.run_uri)
+        assert len(targets) == (3 if restart_and_cancel else 4) and 4 in sizes
+    finally:
+        allow_group.set()
+        release.set()
+        daemon.stop()
+
+def test_cancellation_indexes_initialize_and_reopen_retained_authority(tmp_path):
+    import sqlite3
+
+    service = _reconciled_service(tmp_path)
+    config = service.daemon
+    LocalDaemon.initialize_deployment(config)
+    expected = {"action_claims_by_owner_attempt": ("owner_run_uri", "attempt_id"),
+                "managed_admissions_by_run_uri": ("run_uri",)}
+
+    def inspect(connection):
+        for index, columns in expected.items():
+            assert tuple(row[2] for row in connection.execute(f"PRAGMA index_info({index})")) == columns
+
+    with sqlite3.connect(config.control_database) as connection:
+        inspect(connection)
+        schema = connection.execute("PRAGMA user_version").fetchone()
+    daemon = LocalDaemon(config, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    try:
+        request = _reconciled_request("retained-index-probe")
+        daemon.start_run(request, principal_id="caller")
+        original = daemon.wait_operation("retained-index-probe", timeout=90).operation
+        assert original.state == "applied"
+        target = _result(original)
+        assert daemon._wait(target["queue_item_id"], timeout_seconds=90).state.value == "SUCCEEDED"
+    finally:
+        daemon.stop()
+    with sqlite3.connect(config.control_database) as connection:
+        before = connection.execute("SELECT admission_id, run_uri, intent_digest FROM managed_admissions ORDER BY admission_id").fetchall()
+        for index in expected:
+            connection.execute(f"DROP INDEX {index}")
+    reopened = LocalDaemon(config, preparation=CoordinatorPreparation(service))
+    reopened.start()
+    try:
+        with sqlite3.connect(config.control_database) as connection:
+            inspect(connection)
+            assert connection.execute("PRAGMA user_version").fetchone() == schema
+            assert connection.execute("SELECT admission_id, run_uri, intent_digest FROM managed_admissions ORDER BY admission_id").fetchall() == before
+        retained = reopened.wait_operation("retained-index-probe", timeout=30).operation
+        assert retained.state == "applied" and _result(retained)["queue_item_id"] == target["queue_item_id"]
+    finally:
+        reopened.stop()

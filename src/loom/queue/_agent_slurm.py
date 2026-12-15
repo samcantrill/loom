@@ -995,6 +995,21 @@ class AgentSlurmJobs:
             )
             return
         if retained is not None and last is not None and retained[2]:
+            recovery = last.get("recovery_evidence")
+            requested = task.get("recovery_request")
+            if (isinstance(recovery, Mapping) and isinstance(requested, Mapping)
+                and recovery.get("echo") == thaw_plain_data(requested)
+                and task.get("cancel_requested") is not True):
+                # The coordinator reads this acknowledged proof between agent turns.
+                # Keep ordinary result delivery available until recovery closes.
+                reply = self._publish(
+                    assignment, SlurmReadyStageSubmission.from_dict(last["submission"]), acknowledge,
+                    recovery_evidence=recovery, delivery_sequence=task.get("expected_sequence"),
+                )
+                self._deliver_result(
+                    task, reply, SharedSlurmResult(profile.result_storage, assignment.assignment_id), acknowledge,
+                )
+                return
             if last["release"] is not None:
                 # A positive release acknowledgement already crossed the durable
                 # outbox. Finish the exact revoke/release without another query.

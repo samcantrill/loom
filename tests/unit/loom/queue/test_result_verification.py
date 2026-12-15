@@ -665,3 +665,270 @@ def test_report_wait_before_memory_credit_is_visible_and_does_not_block_publishe
         assert measured["related"]["child_admission_id"] == "child"
     finally:
         pool.close()
+
+
+def test_held_reports_share_handoff_turns_with_first_time_child_reads():
+    from loom.queue._bulk_operations import BulkOperations
+
+    pool = BulkOperations(lambda: None, report_capacity=lambda: False)
+    hold_settlement, hold_forward = Event(), Event()
+    kinds = {name: False for name in ("child-one", "child-two", "child-three")}
+    kinds.update({"retained-one": True, "retained-two": True})
+
+    def offer(name):
+        with pool.offering(("preparation", name), handoff=True, retaining_report=kinds[name]):
+            return pool.submit(name, "preparation_child_authority_read", lambda: name)
+
+    try:
+        with pool.offering(("run", "producer")):
+            settlement = pool.submit("producer", "verify", hold_settlement.wait, 10, settlement_run="producer")
+        with pool.offering(("run", "peer")):
+            active = pool.submit("peer", "prepare", hold_forward.wait, 10)
+        for name in kinds:
+            assert offer(name) is None
+        hold_forward.set()
+        assert active.result(timeout=10)
+
+        # With one worker still settling a producer, each class has a turn.
+        for name in ("retained-one", "child-one", "retained-two", "child-two", "child-three"):
+            assert ("preparation", name) in pool.ready_scopes()
+            job = offer(name)
+            assert job is not None and job.result(timeout=10) == name
+        assert not settlement.done()
+    finally:
+        hold_settlement.set()
+        hold_forward.set()
+        pool.close()
+
+
+def test_available_report_capacity_is_used_among_new_child_reads():
+    from loom.queue._bulk_operations import BulkOperations
+
+    capacity = False
+    pool = BulkOperations(lambda: None, report_capacity=lambda: capacity)
+    release_forward, release_settlement = Event(), Event()
+
+    def offer(name, action):
+        with pool.offering(("preparation", name), handoff=True):
+            return pool.submit(name, action, lambda: name, child_admission_id="child-" + name)
+
+    try:
+        with pool.offering(("run", "producer")):
+            settled = pool.submit("producer", "verify", release_settlement.wait, 20, settlement_run="producer")
+        with pool.offering(("run", "peer")):
+            occupied = pool.submit("peer", "read", release_forward.wait, 20)
+        for index in range(160):
+            assert offer(str(index), "preparation_child_authority_read") is None
+        for name in ("report-a", "report-b"):
+            assert offer(name, "preparation_report_hydration") is None
+        release_forward.set()
+        assert occupied.result(timeout=10)
+        assert ("preparation", "report-a") not in pool.ready_scopes()
+        capacity = True
+        assert ("preparation", "report-a") in pool.ready_scopes()
+        assert offer("report-a", "preparation_report_hydration").result(timeout=10) == "report-a"
+        capacity = False
+        assert ("preparation", "0") in pool.ready_scopes()
+        assert offer("0", "preparation_child_authority_read").result(timeout=10) == "0"
+        assert ("preparation", "report-b") not in pool.ready_scopes()
+        capacity = True
+        assert ("preparation", "report-b") in pool.ready_scopes()
+        assert offer("report-b", "preparation_report_hydration").result(timeout=10) == "report-b"
+        assert not settled.done()
+    finally:
+        release_forward.set()
+        release_settlement.set()
+        pool.close()
+
+
+def test_a_child_read_turn_collects_only_current_owners_and_isolates_failures():
+    from threading import get_ident
+    from loom.queue._bulk_operations import BulkOperations
+
+    pool = BulkOperations(lambda: None)
+    held, forward, started, release_last = (Event() for _ in range(4))
+    visits = []
+    def offer(name, action="preparation_child_authority_read"):
+        def read():
+            visits.append((name, get_ident()))
+            if name == "second":
+                raise OSError("child authority is unavailable")
+            if name == "fourth":
+                started.set()
+                assert release_last.wait(10)
+            return name
+        with pool.offering(("preparation", name), handoff=True):
+            return pool.submit(name, action, read, child_admission_id="child-" + name)
+    try:
+        with pool.offering(("run", "producer")):
+            keeper = pool.submit("producer", "verify", held.wait, 20, settlement_run="producer")
+        occupied = pool.submit("peer", "prepare", forward.wait, 20)
+        names = ("first", "second", "withdrawn", "fourth", "fifth")
+        for name in names:
+            assert offer(name) is None
+        forward.set()
+        assert occupied.result(timeout=10)
+        with pool.preparation_turn(pool.ready_scopes()) as selected:
+            assert tuple(s[1] for s in selected if s[0] == "preparation") == names[:4]
+            first = offer("first")
+            second = offer("second")
+            # The third owner withdrew its request after the page was selected.
+            with pool.offering(("preparation", "withdrawn"), handoff=True):
+                pass
+            fourth = offer("fourth")
+            assert offer("fifth") is None
+            assert len(pool._active) == 2
+        assert first.result(timeout=10) == "first"
+        with pytest.raises(OSError, match="child authority is unavailable"):
+            second.result(timeout=10)
+        assert started.wait(10) and not fourth.done()
+        assert not keeper.done() and offer("fifth") is None
+        release_last.set()
+        assert fourth.result(timeout=10) == "fourth"
+        assert [v[0] for v in visits] == ["first", "second", "fourth"]
+        assert len({v[1] for v in visits}) == 1
+    finally:
+        held.set()
+        forward.set()
+        release_last.set()
+        pool.close()
+
+
+def test_saturated_report_queue_retains_child_until_report_starts_then_rechecks():
+    from types import SimpleNamespace
+
+    from loom.queue._bulk_operations import BulkOperations
+    from loom.queue._preparation_operations import CoordinatorPreparations
+
+    credit = Event()
+    held = Event()
+    pool = BulkOperations(lambda: None, report_capacity=credit.is_set)
+    daemon = SimpleNamespace(_epoch="one", _scheduling_epoch="one",
+                             _result_verifications=SimpleNamespace(bulk=pool))
+    observed = []
+    hydrated = []
+    accepted = []
+    revision = [1]
+
+    def read_child():
+        observed.append(revision[0])
+        return revision[0]
+
+    def read_report(config, admission, expected, binding):
+        hydrated.append(expected)
+        return expected
+
+    owner = CoordinatorPreparations(daemon, SimpleNamespace(read_report=read_report))
+    row = dict(operation_id="parent", state="pending", child_admission_id="child",
+               cancellation_requested=0, target_name=None, request_json="{}", selected_json="{}")
+
+    def advance(current):
+        version = owner._await_authority(current, "child-uri", "preparation_child_authority_read",
+                                        ("child",), read_child)
+        result = owner._read_report_async(current, None, SimpleNamespace(admission_id="child"),
+                                          version, None, (version,))
+        if result is not None:
+            accepted.append(result)
+
+    owner._advance_owned = advance
+    try:
+        owner._advance(row)
+        owner._authority_jobs["parent"]["preparation_child_authority_read"][1].result(5)
+        slots = [pool.submit(str(i), "held", held.wait, 10) for i in range(2)]
+        for i in range(128):
+            name = str(i)
+            with pool.offering(("preparation", name), handoff=True):
+                assert pool.submit(name, "preparation_report_hydration", lambda: None) is None
+            with pool.offering(("dispatch", name)):
+                assert pool.submit(name, "ordinary", lambda: None) is None
+
+        for _ in range(3):
+            owner._advance(row)
+            assert not pool.scopes(("preparation", "parent"))
+        assert observed == [1] and not hydrated and not accepted
+
+        pool.discard(("dispatch",))
+        for i in range(128):
+            pool.discard(("preparation", str(i)))
+        credit.set()
+        held.set()
+        for slot in slots:
+            assert slot.result(5)
+        owner._advance(row)
+        owner._reports["parent"][1].result(5)
+        assert "parent" not in owner._authority_jobs
+
+        # Only the authority revision changes. A completed report at the old
+        # revision must be discarded before its result can be accepted.
+        revision[0] = 2
+        owner._advance(row)
+        owner._authority_jobs["parent"]["preparation_child_authority_read"][1].result(5)
+        owner._advance(row)
+        owner._reports["parent"][1].result(5)
+        owner._advance(row)
+        owner._authority_jobs["parent"]["preparation_child_authority_read"][1].result(5)
+        owner._advance(row)
+        assert observed == [1, 2, 2]
+        assert hydrated == [1, 2]
+        assert accepted == [2]
+    finally:
+        held.set()
+        pool.close()
+
+
+def test_retained_action_contexts_wake_the_waiting_run_after_credit_is_released():
+    from types import SimpleNamespace
+
+    from loom.pipeline.status import RunStatus, StageStatus
+    from loom.queue._action_result_resolution import ActionResultResolution
+    from loom.queue._phase_timing import PhaseTimings
+
+    owner = object.__new__(ActionResultResolution)
+    owner._contexts = {}
+    owner._pending = {}
+    owner._reuse_proofs = {}
+    results = ResultVerifications(lambda: None, reuse_context_capacity=owner.reuse_context_capacity)
+    owner.daemon = SimpleNamespace(_epoch="epoch", _scheduling_epoch="scheduling", _result_verifications=results)
+    loads = []
+    owner._load_reuse_context = lambda uri, *_: loads.append(uri)
+    plan = SimpleNamespace(stage_name="fit", bound_inputs={}, pending_inputs=())
+    ready = SimpleNamespace(next_attempt=1, retry_decision_id=None, expected_stage_status=StageStatus.PENDING)
+    snapshot = SimpleNamespace(status=RunStatus.PLANNED, stages=())
+
+    def resolve(uri):
+        admission = SimpleNamespace(run_uri=uri, intent_digest=uri, cancellation_operation_id=None)
+        with results.bulk.offering(("run", uri)):
+            steps = owner._resolve(admission, SimpleNamespace(project_contracts_present=True), None,
+                                   plan, ready, "revision", snapshot, PhaseTimings())
+            with pytest.raises(StopIteration) as done:
+                next(steps)
+            return done.value.value
+
+    try:
+        for uri in ("first", "second"):
+            assert resolve(uri) == "revision"
+            owner._contexts[(uri, "fit")].future.result(timeout=10)
+        results.bulk.ready_scopes()  # Consume the initial completion notifications.
+        for uri in ("oldest", "cancelled", "later"):
+            assert resolve(uri) == "revision"
+        assert results.bulk.ready_scopes() == ()
+        assert len(owner._contexts) == 2
+
+        results.bulk.discard(("run", "cancelled"))
+        with results.bulk.offering(("run", "unrelated")):
+            other = results.bulk.submit("audit", "action_result_settlement", lambda: True, settlement_run="unrelated")
+        assert other is not None and other.result(timeout=10)
+
+        assert resolve("first") is None
+        assert ("run", "oldest") in results.bulk.ready_scopes()
+        assert resolve("newcomer") == "revision"
+        assert ("newcomer", "fit") not in owner._contexts
+        for uri in ("oldest", "later", "newcomer"):
+            assert ("run", uri) in results.bulk.ready_scopes()
+            assert resolve(uri) == "revision"
+            assert len(owner._contexts) == 2
+            owner._contexts[(uri, "fit")].future.result(timeout=10)
+            assert resolve(uri) is None
+        assert loads == ["first", "second", "oldest", "later", "newcomer"]
+    finally:
+        results.close()

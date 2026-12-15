@@ -112,6 +112,8 @@ def run_submitted_stage(
     *,
     agent_id: str,
     fence: str,
+    allocation_target: str | None = None,
+    allocation_directory: str | None = None,
 ) -> StageWorkerResult:
     """Launch once after the coordinator consumes the job's execution permit."""
     from contextlib import ExitStack
@@ -119,6 +121,10 @@ def run_submitted_stage(
     from ._submitted_image_launch import image_for_launch, physical_command
 
     with ExitStack() as inputs, observe_phases(log_phases):
+        if allocation_target is not None:
+            policy = inputs.enter_context(policy.allocation_storage(allocation_target, allocation_directory))
+        elif allocation_directory is not None:
+            raise QueueServiceError("allocation storage was not authorized for this profile")
         paths = None
         def capture_image(image, roots):
             nonlocal paths

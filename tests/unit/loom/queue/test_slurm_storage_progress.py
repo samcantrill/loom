@@ -289,3 +289,72 @@ def test_pending_chunk_deduplicates_and_does_not_block_peer_storage():
         owner._slurm_chunk_futures["A"][1].result(timeout=2)
         assert LocalDaemonExecution._poll_slurm_output(owner, record("A"), evidence) == {"received": 3}
         assert calls == ["A", "B"]
+
+
+def test_publication_commit_error_reverifies_promoted_tree(tmp_path):
+    import sqlite3
+    from loom.queue._publication_guards import PublicationGuards
+    from loom.queue._shared_publication import accept_publication
+    from loom.queue.local_daemon_execution import _SlurmPublicationRequired
+    from tests.unit.loom.queue.test_slurm_ready_stage import _shared_slurm_workspace
+
+    workspace, profile, result = _shared_slurm_workspace(tmp_path)
+    assignment = SimpleNamespace(agent_id="agent-1", assignment_id=workspace.root.name)
+    record: Any = SimpleNamespace(
+        assignment=assignment,
+        delivery=workspace.delivery(),
+        report=workspace.retain_result(result),
+        bootstrap_incarnation="bootstrap",
+        fence="fence-1",
+        publication_completed_at=None,
+    )
+    wake = Event()
+    daemon = SimpleNamespace(_publication_guards=PublicationGuards(), _wake=wake)
+    execution = object.__new__(LocalDaemonExecution)
+    owner: Any = execution
+    owner._daemon_owner = lambda: daemon
+    owner.config = SimpleNamespace(coordinator_shared_roots=profile.shared_roots)
+    owner.slurm_assignments = SimpleNamespace(schema_version=5, read=lambda _: record)
+    owner._slurm_storage_futures = {}
+    owner._slurm_chunk_futures = {}
+    owner._slurm_storage_progress = {}
+    owner._slurm_storage_progress_lock = Lock()
+    owner._slurm_storage_errors = {}
+    owner._slurm_storage_failures = {}
+    owner._slurm_storage_retry_at = {}
+    owner._slurm_storage_failed_publications = set()
+    attempts = []
+
+    def acknowledge(agent, root, evidence, **options):
+        token = options["_publication"]
+        if token is None:
+            raise _SlurmPublicationRequired(owner, record, record.fence)
+        assert token.validates(owner, record, record.fence)
+        assert token.prepared is not None
+        outputs = accept_publication(token.prepared)
+        attempts.append(outputs)
+        if len(attempts) == 1:
+            assert token.prepared.available == token.prepared.staging
+            assert not token.prepared.staging.exists()
+            assert token.prepared.final.is_dir()
+            raise sqlite3.OperationalError("database is locked after promotion")
+        assert token.prepared.available == token.prepared.final
+        record.publication_completed_at = "2026-11-30T00:00:00Z"
+        return {"acknowledged": True}
+
+    owner.acknowledge_slurm_agent = acknowledge
+    evidence = {"assignment_id": assignment.assignment_id, "identity": {}, "result_operation": "commit"}
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        owner._slurm_storage_workers = executor
+        assert owner.acknowledge_slurm_pending("agent-1", "root", evidence)["disposition"] == "pending"
+        owner._slurm_storage_futures[assignment.assignment_id][0].result(timeout=10)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked after promotion"):
+            owner.acknowledge_slurm_pending("agent-1", "root", evidence)
+        assert owner.acknowledge_slurm_pending("agent-1", "root", evidence)["disposition"] == "pending"
+        owner._slurm_storage_futures[assignment.assignment_id][0].result(timeout=10)
+        reply = owner.acknowledge_slurm_pending("agent-1", "root", evidence)
+
+    assert reply["disposition"] == "applied" and reply["result_committed"]
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert not owner._slurm_storage_futures

@@ -210,11 +210,12 @@ def _request(mode: str = "shared") -> PrepareRunRequest:
     )
 
 
-@pytest.mark.parametrize("restart_after_authority_commit", (False, True))
+@pytest.mark.parametrize(("restart_after_authority_commit", "late_cancellation"), ((False, False), (True, False), (False, True), (True, True)))
 def test_prepared_native_failed_admission_explicit_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restart_after_authority_commit: bool,
+    late_cancellation: bool,
 ) -> None:
     from weave import compose_config
     from loom.pipeline.status import StageStatus
@@ -262,11 +263,45 @@ def test_prepared_native_failed_admission_explicit_retry(
     server.start()
     store = LocalRunStore(service.daemon.run_store_root)
     authority = SQLitePerRunAuthorityStore(prepared.run_uri)
+    if late_cancellation:
+        from loom.queue import _coordinator_run_progress as progress
+        from loom.queue.local_daemon import LocalDaemonAdmissionState
+
+        failure_committed, allow_settlement = Event(), Event()
+        settle = progress._settled_terminal_outcome
+
+        def delay_terminal_observation(execution, uri, terminal, **kwargs):
+            outcome = settle(execution, uri, terminal, **kwargs)
+            if uri == prepared.run_uri and outcome.state is LocalDaemonAdmissionState.FAILED and not allow_settlement.is_set():
+                failure_committed.set()
+                return progress.LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.ACTIVE, "action result settlement remains in flight")
+            return outcome
+
+        monkeypatch.setattr(progress, "_settled_terminal_outcome", delay_terminal_observation)
     ordinary = LocalDaemonAdmissionRequest("retry-item", prepared.run_uri)
     try:
         with CoordinatorClient.from_unix_socket(service.daemon.endpoint) as client:
             admitted = client.submit(ordinary)
+            if late_cancellation:
+                assert failure_committed.wait(20)
+                cancellation = client.cancel("retry-item")
+                assert cancellation.cancellation_operation_id
+                allow_settlement.set()
             failed = client.wait("retry-item", timeout_seconds=25)
+            if late_cancellation:
+                assert failed.cancellation_operation_id == cancellation.cancellation_operation_id
+                assert failed.blocked_reason == "authority_terminal_before_cancellation"
+                assert authority.read_cancellation_epoch_receipt(prepared.run_uri, cancellation.cancellation_operation_id) is None
+                with monkeypatch.context() as active_epoch:
+                    active_epoch.setattr(LocalDaemonExecution, "cancellation_epoch_receipt", lambda *args: object())
+                    with pytest.raises(CoordinatorClientError):
+                        client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, resume_cancelled_revision=failed.revision))
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, retry_failed_revision=failed.revision))
+            else:
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, resume_cancelled_revision=failed.revision))
+
             assert failed.state.value == "FAILED", failed
             snapshot = authority.open_run(prepared.run_uri)
             first_attempt = next(
@@ -303,7 +338,7 @@ def test_prepared_native_failed_admission_explicit_retry(
             request = LocalDaemonAdmissionRequest(
                 "retry-item",
                 prepared.run_uri,
-                retry_failed_revision=failed.revision,
+                **({"resume_cancelled_revision": failed.revision} if late_cancellation else {"retry_failed_revision": failed.revision}),
             )
             if restart_after_authority_commit:
                 resume = LocalDaemonExecution.resume_failed_admission
@@ -360,6 +395,9 @@ def test_prepared_native_failed_admission_explicit_retry(
                 daemon._service_error,
             )
             assert client.submit(request) == completed
+            if late_cancellation:
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, retry_failed_revision=failed.revision))
             assert client.submit(ordinary) == completed
         final = authority.open_run(prepared.run_uri)
         final_stages = {item.stage_name: item for item in final.stages}

@@ -57,6 +57,19 @@ def test_worker_projection_reuses_validation_but_rechecks_live_evidence(tmp_path
         ))
 
     expected = metadata()
+    loaded = contracts.load_contract_projection(store, uri, config=store, local_paths=store)
+    assert loaded is not None
+    projection, _ = loaded
+    full = original(store, uri, config=store, local_paths=store)
+    assert full is not None
+    assert projection["capture"] == contracts.capture_digest(full)
+    for key in ("operation_id", "project_contracts", "generations", "execution",
+                "container_capability", "profile_descriptor"):
+        assert (key in projection) == (key in full)
+        if key in full:
+            assert projection[key] == full[key]
+    assert projection["project_preparation"] == {"processor": full["project_preparation"]["processor"]}
+    assert "composition" not in projection and "requested_composition" not in projection
     assert metadata("reader")[contracts.CONTRACT] == cast(dict[str, Any], store.read_stage_worker_request(uri, "reader", attempt=1))["metadata"][contracts.CONTRACT]
     assert len(calls) == 1, "different stages must share checked report projection"
     changed = metadata()
