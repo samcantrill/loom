@@ -70,6 +70,15 @@ def _submit(
                 )
 
         with self._connection() as conn:
+            from .image_retirement import require_replayable
+
+            for (operation_id,) in conn.execute(
+                "SELECT p.operation_id FROM preparation_operations p "
+                "LEFT JOIN managed_admissions a ON a.queue_item_id=p.queue_item_id "
+                "WHERE p.queue_item_id=? OR a.run_uri=? OR p.child_name=?",
+                (request.queue_item_id, request.run_uri, request.queue_item_id),
+            ):
+                require_replayable(conn, operation_id)
             reserved = conn.execute(
                 "SELECT operation_id, child_name, selected_json FROM preparation_operations WHERE child_name = ?",
                 (request.queue_item_id,),

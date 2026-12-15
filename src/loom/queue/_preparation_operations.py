@@ -503,6 +503,9 @@ class CoordinatorPreparations:
             )
         with self.daemon._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            from .image_retirement import require_replayable
+
+            require_replayable(conn, source_operation_id)
             row = conn.execute("SELECT * FROM preparation_operations WHERE operation_id = ?", (operation_id,)).fetchone()
             if row is None:
                 source = conn.execute("SELECT * FROM preparation_operations WHERE operation_id = ?", (source_operation_id,)).fetchone()
@@ -740,6 +743,9 @@ class CoordinatorPreparations:
 
         def accept(conn: sqlite3.Connection, inputs):
             coordinator_id = self.daemon._require_started()
+            from .image_retirement import require_replayable
+
+            require_replayable(conn, request.operation_id)
             row = conn.execute(
                 "SELECT * FROM preparation_operations WHERE operation_id = ?",
                 (request.operation_id,),
