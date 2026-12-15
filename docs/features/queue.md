@@ -2025,3 +2025,37 @@ a missing or swapped grant is rejected. Local non-shared preparations retain
 their existing storage contract. A companion write or read failure retains its
 private traceback rather than requiring an operator to reproduce it with wider
 filesystem access.
+
+### Retiring submitted image execution
+
+A deployment operator can permanently close settled preparation operations to
+replay while keeping the original requests, statuses, checkpoints and results
+readable. Install a coordinator with retirement support on every owner first.
+Never revert an owner to a version that ignores these decisions. Exclude
+publishers, submission clients and deployment changes, stop the affected
+coordinators and run maintenance on their authorized storage host. Unavailable
+owners and outstanding recovery require investigation.
+
+Use `loom.queue.image_retirement.image_maintenance(image_root, owners)` as a
+context manager. Supply the absolute shared image directory and the mapping
+from each stable coordinator ID to its loaded daemon configuration. Keep the
+context open through any authorized file collection. The context takes the
+same exclusive owner locks as daemon startup. The caller owns the image policy,
+reviewed plan, byte verification and physical deletion.
+
+Call `session.retire(digest, operations=records, no_replay_plan_sha256=plan_hash)`.
+Pass the full lowercase SHA-256 of the image and the reviewed plan. Supply every
+matching preparation in owner insertion order, then operation ID order. Each
+record includes `coordinator_id`, `operation_id`, `state`, `intent_digest`,
+`admission_id`, `revision` and `admission_state`. Use null admission fields for
+settled cancellations without admission. Failed work requires explicit
+`abandon_failed=True`. A changed revision, live assignment, unsettled child,
+pending retry, unresolved pin or unknown owner prevents release.
+
+The coordinator journal records a permanent per-operation decision before
+any image pin is released. Repeat an interrupted operation with the same
+identities to finish the release. The returned decisions include the original
+plan digest. Source and run pins remain untouched. With a fresh collection plan,
+use `check_only=True` to require complete retirement and absence of pins.
+Republishing identical bytes cannot revive a retired operation. Use a new
+operation ID for a new run.
