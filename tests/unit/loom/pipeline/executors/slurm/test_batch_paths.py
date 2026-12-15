@@ -75,3 +75,33 @@ def test_absolute_batch_shell_reaches_exact_bootstrap_with_unusable_path(tmp_pat
         "slurm-bootstrap", "--operation-id", selected.operation_id,
         "--request-digest", selected.digest,
     ]
+
+
+def test_storage_reservation_combines_gpu_and_passes_compute_node_directory(tmp_path):
+    from loom.pipeline.resources import ResourceEntry, ResourceRequest
+
+    bootstrap = tmp_path / "loom"
+    bootstrap.write_text(f"#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+    bootstrap.chmod(0o700)
+    profile = replace(
+        _profile(FakeSlurmCommandRunner()), bootstrap_argv=(str(bootstrap), "slurm-bootstrap"),
+        submitted_container_policy={"mounts": [{"target": "/cache", "mode": "rw"}]},
+    )
+    storage = {"target": "/cache", "environment": "MEMDIR", "gres": "memdir", "count": 8}
+    selected = replace(profile, allocation_storage=storage)
+    assert selected.configuration_fingerprint != profile.configuration_fingerprint
+    request = _request(selected, resources=ResourceRequest(entries={
+        "gpu": ResourceEntry("gpu", 1, attributes={"allocation_mode": "exclusive"})
+    }))
+    assert [line for line in request.script.splitlines() if line.startswith("#SBATCH --gres=")] == [
+        "#SBATCH --gres=gpu:1,memdir:8"
+    ]
+    script = tmp_path / "batch.sh"
+    script.write_text(request.script)
+    env = {"CUDA_VISIBLE_DEVICES": "0", "MEMDIR": str(tmp_path / "job storage")}
+    result = subprocess.run(["/bin/bash", str(script)], env=env, text=True, capture_output=True, check=True)
+    assert json.loads(result.stdout)[-2:] == ["--allocation-directory", env["MEMDIR"]]
+    del env["MEMDIR"]
+    assert subprocess.run(["/bin/bash", str(script)], env=env, capture_output=True).returncode != 0
+    with pytest.raises(SlurmPlanningError, match="writable"):
+        replace(profile, allocation_storage={**storage, "target": "/missing"})

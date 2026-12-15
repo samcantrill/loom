@@ -354,3 +354,18 @@ def test_terminal_operation_hint_observes_committed_state_and_evidence_read_is_p
     assert fixture.store.record_submission("work", state="accepted", job_id="2", cluster="test") == "conflict"
     assert fixture.store.record_submission("work", state="accepted", job_id="2", cluster="test") == "conflict"
     assert hints == [("work", "conflict")]
+
+
+@pytest.mark.parametrize("version", [4, 5, 7])
+def test_gpu_preflight_reads_one_debit_without_waiting_for_a_writer(tmp_path, version):
+    import sqlite3
+
+    fixture = ReservationFixture(tmp_path, schema_version=version)
+    existing, args = fixture.candidate("existing", 7)
+    fixture.store.reserve(existing, **args)
+    with sqlite3.connect(fixture.path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert not fixture.store.gpu_budget_defers_new_operation(existing.operation_id, 7, 8)
+        assert not fixture.store.gpu_budget_defers_new_operation("another", 1, 8)
+        assert fixture.store.gpu_budget_defers_new_operation("another", 2, 8)
+    assert fixture.reopen().reserved_gpu_count() == 7

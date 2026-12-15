@@ -6,8 +6,9 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from time import monotonic
 from typing import Any, TypeVar
 
@@ -15,6 +16,7 @@ from ._completion_inbox import CompletionInbox
 
 
 _T = TypeVar("_T")
+_MAX_WAITING = 256
 
 type Scope = tuple[str, ...]
 type Offer = tuple[Scope, str, str]
@@ -25,11 +27,31 @@ def _stamp() -> Stamp:
     return datetime.now(timezone.utc).isoformat(), monotonic()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Waiter:
     queued: Stamp
     kind: str
     producer: str | None
+    seen_in_previous_page: bool = False
+
+
+@dataclass(slots=True)
+class _ChildReads:
+    keys: tuple[Offer, ...]
+    reservation: Future[None] = field(default_factory=Future)
+    reads: list[tuple[Future[Any], Callable[[], Any]]] = field(default_factory=list)
+
+    def run(self) -> None:
+        for answer, read in self.reads:
+            if answer.set_running_or_notify_cancel():
+                try:
+                    answer.set_result(read())
+                except BaseException as error:
+                    answer.set_exception(error)
+
+    def cancel(self) -> None:
+        for answer, _ in self.reads:
+            answer.cancel()
 
 
 class BulkOperations:
@@ -40,21 +62,25 @@ class BulkOperations:
     """
 
     def __init__(self, wake: Callable[[], None], *,
-                 report_capacity: Callable[[], bool] = lambda: True) -> None:
+                 report_capacity: Callable[[], bool] = lambda: True,
+                 reuse_context_capacity: Callable[[], bool] = lambda: True) -> None:
         self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="loom-bulk")
         self._active: dict[Future[Any], tuple[Scope, str]] = {}
         self._report_capacity = report_capacity
+        self._reuse_context_capacity = reuse_context_capacity
         self._last_forward = "other"
+        self._last_handoff = "handoff"
         self._wake = wake
         self._completed = CompletionInbox[tuple[str, ...]](wake)
         self._closed = False
         self._waiting: dict[Offer, _Waiter] = {}
         self._visiting: set[tuple[str, ...]] | None = None
-        self._offering: tuple[Scope, set[Offer], bool] | None = None
+        self._offering: tuple[Scope, set[Offer], str] | None = None
+        self._child_reads: _ChildReads | None = None
 
     @contextmanager
     def offering(self, scope: Scope, *, across_turns: set[Offer] | None = None,
-                 handoff: bool = False) -> Iterator[None]:
+                 handoff: bool = False, retaining_report: bool = False) -> Iterator[None]:
         """Refresh waiters only when their owner actually revisits its operation.
 
         Waiting retains identity only, never a callable, arguments or hydrated
@@ -64,7 +90,8 @@ class BulkOperations:
             self._visiting.add(scope)
         previous = self._offering
         seen: set[Offer] = set() if across_turns is None else across_turns
-        self._offering = (scope, seen, handoff)
+        kind = "report" if retaining_report else "handoff" if handoff else "other"
+        self._offering = (scope, seen, kind)
         try:
             yield
         finally:
@@ -72,10 +99,17 @@ class BulkOperations:
             if across_turns is None:
                 self.finish_offering(scope, seen)
 
-    def finish_offering(self, scope: tuple[str, ...], seen: set[Offer]) -> None:
-        for key in tuple(self._waiting):
-            if key[0] == scope and key not in seen:
+    def finish_offering(self, scope: Scope, seen: set[Offer], *, complete: bool = True) -> None:
+        # A run can need several bounded pages to reconsider every stage. Keep
+        # each waiter's original queue position until a complete sweep omits it.
+        for key, waiter in tuple(self._waiting.items()):
+            if key[0] != scope:
+                continue
+            refreshed = key in seen or waiter.seen_in_previous_page
+            if complete and not refreshed:
                 self._withdraw(key)
+            else:
+                waiter.seen_in_previous_page = refreshed and not complete
 
     def scopes(self, prefix: tuple[str, ...]) -> set[tuple[str, ...]]:
         return {key[0] for key in self._waiting if key[0][:len(prefix)] == prefix}
@@ -124,7 +158,11 @@ class BulkOperations:
     def _eligible(self, key: Offer) -> bool:
         # A waiting report holds only identity. Retained reports must still
         # be able to publish and release their memory credits.
-        return key[2] != "preparation_report_hydration" or self._report_capacity()
+        if key[2] == "preparation_report_hydration":
+            return self._report_capacity()
+        if key[2] == "reuse_context_preparation":
+            return self._reuse_context_capacity()
+        return True
 
     def _heads(self) -> tuple[Offer, ...]:
         if len(self._active) >= 2:
@@ -133,10 +171,15 @@ class BulkOperations:
         for key, waiter in self._waiting.items():
             if waiter.kind not in heads and self._eligible(key):
                 heads[waiter.kind] = key
-                if len(heads) == 3:
+                if len(heads) == 4:
                     break
-        forward = [heads[kind] for kind in ("handoff", "other") if kind in heads]
-        if len(forward) == 2 and self._waiting[forward[0]].kind == self._last_forward:
+        # Alternate work that can consume or release report capacity with
+        # initial child inspections. Settlement and ordinary stage work keep
+        # their own turns even when either parent group has a large backlog.
+        handoffs = ("handoff", "report") if self._last_handoff == "report" else ("report", "handoff")
+        parent = next((heads[kind] for kind in handoffs if kind in heads), None)
+        forward = [key for key in (parent, heads.get("other")) if key is not None]
+        if len(forward) == 2 and self._last_forward == "handoff":
             forward.reverse()
         settlement = heads.get("settlement")
         if settlement is None:
@@ -182,6 +225,52 @@ class BulkOperations:
         self.reap()
         return tuple(dict.fromkeys((*[key[0] for key in self._heads()], *self._completed.take())))
 
+    @contextmanager
+    def preparation_turn(self, priorities: tuple[Scope, ...]) -> Iterator[tuple[Scope, ...]]:
+        """Serve up to four adjacent child-status reads in one existing handoff turn.
+
+        Only identities survive a scheduling turn. Each owner must offer its
+        read again from current state before the worker receives a callable.
+        """
+        head = next((key for key in self._heads()
+                     if key[2] == "preparation_child_authority_read"
+                     and self._waiting[key].kind == "handoff" and key[0] in priorities), None)
+        if head is None:
+            yield priorities
+            return
+        keys = []
+        for key, waiter in self._waiting.items():
+            if waiter.kind != "handoff" or not self._eligible(key):
+                continue
+            if key[2] != head[2]:
+                break
+            keys.append(key)
+            if len(keys) == 4:
+                break
+        if len(keys) < 2 or keys[0] != head:
+            yield priorities
+            return
+        group = self._child_reads = _ChildReads(tuple(keys))
+        try:
+            yield tuple(dict.fromkeys((*priorities, *(key[0] for key in keys))))
+        finally:
+            self._child_reads = None
+            if group.reads:
+                owner = self._active.pop(group.reservation)
+                try:
+                    worker = self._workers.submit(group.run)
+                except RuntimeError:
+                    group.cancel()
+                    raise
+                self._active[worker] = owner
+
+                def finished(done: Future[None]) -> None:
+                    if done.cancelled():
+                        group.cancel()
+                    self._wake()
+
+                worker.add_done_callback(finished)
+
     def submit(
         self, operation_id: str, action: str, function: Callable[..., _T], *args: Any,
         child_admission_id: str | None = None, settlement_run: str | None = None,
@@ -189,42 +278,61 @@ class BulkOperations:
         self.reap()
         if self._closed:
             return None
-        scope, seen, handoff = self._offering or ((), None, False)
+        scope, seen, kind = self._offering or ((), None, "other")
         key = (scope, operation_id, action)
         if seen is not None:
             seen.add(key)
         elif len(self._active) >= 2:
             return None
-        kind = "settlement" if settlement_run is not None else "handoff" if handoff else "other"
+        if settlement_run is not None:
+            kind = "settlement"
+        elif kind == "handoff" and action == "preparation_report_hydration":
+            kind = "report"
         previous = self._waiting.get(key)
         if previous is None:
-            if len(self._waiting) >= 256 and (not scope or not self._make_room(key, kind, settlement_run)):
+            if len(self._waiting) >= _MAX_WAITING and (not scope or not self._make_room(key, kind, settlement_run)):
                 return None
             self._waiting[key] = _Waiter(_stamp(), kind, settlement_run)
         elif (previous.kind, previous.producer) != (kind, settlement_run):
             # A fast child can finish in the turn that links it to its parent.
-            self._waiting[key] = _Waiter(previous.queued, kind, settlement_run)
-        if key not in self._heads():
+            self._waiting[key] = _Waiter(previous.queued, kind, settlement_run, previous.seen_in_previous_page)
+        group = self._child_reads
+        if group is not None and (kind != "handoff" or key not in group.keys):
+            group = None
+        joining = group is not None and bool(group.reads)
+        if not joining and key not in self._heads():
             if not scope:
                 del self._waiting[key]
             return None
 
         waiter = self._waiting.pop(key)
-        if waiter.kind == "settlement":
-            # FIFO claims within each producer, one turn per waiting producer.
-            for peer in tuple(k for k, w in self._waiting.items() if w.producer == waiter.producer):
-                self._waiting[peer] = self._waiting.pop(peer)
+        if not joining:
+            self._record_turn(waiter)
+        read = partial(copy_context().run, _run, operation_id, action, function, args,
+                       waiter.queued, _stamp(), child_admission_id, settlement_run)
+        if group is not None:
+            future: Future[_T] = Future()
+            if not joining:
+                self._active[group.reservation] = scope, waiter.kind
+            group.reads.append((future, read))
         else:
-            self._last_forward = waiter.kind
-        future = self._workers.submit(
-            copy_context().run, _run, operation_id, action, function, args, waiter.queued, _stamp(),
-            child_admission_id, settlement_run,
-        )
-        self._active[future] = scope, waiter.kind
+            future = self._workers.submit(read)
+            self._active[future] = scope, waiter.kind
         future.add_done_callback(lambda _: self.resume(scope) if scope else self._wake())
         if self._heads():
             self._wake()
         return future
+
+    def _record_turn(self, waiter: _Waiter) -> None:
+        if waiter.kind == "settlement":
+            # FIFO claims within each producer, one turn per waiting producer.
+            for peer in tuple(k for k, w in self._waiting.items() if w.producer == waiter.producer):
+                self._waiting[peer] = self._waiting.pop(peer)
+        elif waiter.kind in {"report", "handoff"}:
+            self._last_forward = "handoff"
+            self._last_handoff = waiter.kind
+        else:
+            self._last_forward = waiter.kind
 
     def reap(self) -> None:
         self._active = {future: owner for future, owner in self._active.items() if not future.done()}

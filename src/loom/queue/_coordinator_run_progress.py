@@ -7,7 +7,7 @@ per-run authority still decides lifecycle and successful output commitment.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from loom.pipeline.orchestration import READY_WINDOW_LIMIT, RunOrchestrator, SubmittedContainerRequirement
@@ -42,6 +42,7 @@ _STAGES_PER_TURN = 32
 class LocalDaemonExecutionOutcome:
     state: LocalDaemonAdmissionState
     reason: str | None = None
+    stage_sweep_complete: bool = True
 
 
 def _dispatch_offering(self, record, phase):
@@ -105,9 +106,14 @@ def reconcile_admission(
             # Binding succeeded. Activation changes the admission revision, so
             # a read started with the pre-activation revision could never apply.
             activated = self.admission_activated(admission.admission_id)
-            if activated and timing is not None:
-                timing.advance("admission_activation")
-            self.daemon._wake.set()
+            if activated:
+                if timing is not None:
+                    timing.advance("admission_activation")
+                # The old revision was consumed by binding. Reopen the current
+                # one through the same bounded continuation path as other IO.
+                self.daemon._result_verifications.bulk.resume(("run", admission.run_uri))
+            else:
+                self.daemon._wake.set()
             raise RunObservationPending()
         epochs = self.daemon._epoch, self.daemon._scheduling_epoch
 
@@ -134,8 +140,17 @@ def reconcile_admission(
     elif self.daemon is None:
         return _drive_run_steps(steps(), scoped_authority, admission.run_uri)
     else:
-        with self.daemon._result_verifications.bulk.offering(("run", admission.run_uri)):
-            return _drive_run_steps(steps(), scoped_authority, admission.run_uri)
+        bulk = self.daemon._result_verifications.bulk
+        scope = ("run", admission.run_uri)
+        seen = set()
+        complete = True
+        try:
+            with bulk.offering(scope, across_turns=seen):
+                outcome = _drive_run_steps(steps(), scoped_authority, admission.run_uri)
+                complete = outcome.stage_sweep_complete
+                return outcome
+        finally:
+            bulk.finish_offering(scope, seen, complete=complete)
 
 
 def _drive_run_steps[T](
@@ -169,7 +184,9 @@ def _reconcile_admission_steps(
     cancelling = admission.cancellation_operation_id is not None or self.cancellation_operation(admission.admission_id) is not None
     if cancelling:
         outcome = yield from self._cancel_steps(admission, scoped_authority, intent.plan.stage_order)
-        if action_resolver is None or not any(action_resolver.store.producer_needed(admission.run_uri, node) for node in intent.plan.stage_order):
+        if action_resolver is None or action_resolver.store.needed_producer_nodes(
+            admission.run_uri
+        ).isdisjoint(intent.plan.stage_order):
             self._ready_preparations.retain_run(admission.run_uri, set())
             return outcome
     else:
@@ -185,6 +202,9 @@ def _reconcile_admission_steps(
         owner_id=self.coordinator_id,
     )
     order = intent.plan.stage_order
+    after = self._orchestration_after.get(admission.admission_id)
+    remaining = len(order) if after is None else len(order) - order.index(after) - 1
+    sweep_complete = False
     # One captured admission context covers one finite READY page. Each
     # 32-stage slice yields to other admissions for a fresh authority snapshot.
     for _ in range(READY_WINDOW_LIMIT // _STAGES_PER_TURN):
@@ -194,9 +214,9 @@ def _reconcile_admission_steps(
         eligible = {
             stage.stage_name for stage in snapshot.stages
             if stage.status is StageStatus.PENDING
-            and (not cancelling or (action_resolver is not None
-                 and action_resolver.store.producer_needed(admission.run_uri, stage.stage_name)))
         }
+        if cancelling and eligible:
+            eligible.intersection_update(action_resolver.store.needed_producer_nodes(admission.run_uri))
         if not cancelling and not self._failure_policy_allows_new_work(intent, snapshot):
             eligible.clear()
         self._ready_preparations.retain_run(admission.run_uri, eligible)
@@ -220,8 +240,8 @@ def _reconcile_admission_steps(
             ready_at=snapshot_time,
             run_priority=admission.run_priority,
             enqueue_sequence=admission.enqueue_sequence,
-            max_work_items=_STAGES_PER_TURN,
-            after_stage=self._orchestration_after.get(admission.admission_id),
+            max_work_items=min(_STAGES_PER_TURN, remaining) if remaining else 1,
+            after_stage=after,
         )
         action_revision = None
         superseded = False
@@ -261,14 +281,15 @@ def _reconcile_admission_steps(
             steps.close()
         if superseded:
             continue
-        previous = self._orchestration_after.get(admission.admission_id)
-        if orchestrator.next_stage is None:
+        after = orchestrator.next_stage
+        if after is None or after == order[-1]:
             self._orchestration_after.pop(admission.admission_id, None)
-        else:
-            self._orchestration_after[admission.admission_id] = orchestrator.next_stage
-            self._daemon_owner()._wake.set()
-        if (cancelling or orchestrator.next_stage is None or orchestrator.next_stage == order[-1]
-            or (previous is not None and order.index(orchestrator.next_stage) <= order.index(previous))):
+            sweep_complete = True
+            break
+        self._orchestration_after[admission.admission_id] = after
+        remaining = len(order) - order.index(after) - 1
+        self._daemon_owner()._wake.set()
+        if cancelling:
             break
     slurm_in_flight, slurm_diagnostic = yield from self._reconcile_slurm_steps(admission.run_uri, scoped_authority)
     snapshot = yield
@@ -286,7 +307,8 @@ def _reconcile_admission_steps(
     ):
         self._observed_ready[admission.admission_id] = snapshot
     if cancelling:
-        return (yield from self._cancel_steps(admission, scoped_authority, intent.plan.stage_order))
+        outcome = yield from self._cancel_steps(admission, scoped_authority, intent.plan.stage_order)
+        return replace(outcome, stage_sweep_complete=sweep_complete)
     if slurm_in_flight or any(
         stage.status in {StageStatus.SUBMITTED, StageStatus.RUNNING}
         for stage in snapshot.stages
@@ -294,12 +316,13 @@ def _reconcile_admission_steps(
         return LocalDaemonExecutionOutcome(
             LocalDaemonAdmissionState.ACTIVE,
             slurm_diagnostic or "assignment execution remains in flight",
+            stage_sweep_complete=sweep_complete,
         )
     return LocalDaemonExecutionOutcome(
         LocalDaemonAdmissionState.WAITING,
         slurm_diagnostic
         or "awaiting scheduling decision",
-    )
+        stage_sweep_complete=sweep_complete,    )
 
 
 def _settled_terminal_outcome(
@@ -481,6 +504,9 @@ def _request_stage_context(self, admission, epochs, record):
 def resume_ready_inputs(self, work_ids, admissions, epochs):
     """Revisit exact prerequisites ahead of discovery. The global policy still places work."""
     from loom.pipeline.orchestration import SchedulingProjectionState
+    from ._action_results import launchable_page
+
+    prepared = []
     for work_id in work_ids:
         record = self.stage_work_store.find_stage_work(work_id)
         if record is None or record.scheduling_state is not SchedulingProjectionState.READY:
@@ -496,7 +522,16 @@ def resume_ready_inputs(self, work_ids, admissions, epochs):
                 _request_stage_context(self, admission, epochs, record)
             self._scheduling_waits.prequeue(record, "context_unavailable")
             continue
-        if self._attempt_cancel_requested(record.run_uri, record.attempt_id):
+        prepared.append((record, admission, context))
+    if not prepared:
+        return
+    # This is an advisory dispatch pass. Reservation and bootstrap still validate
+    # the current cancellation and shared demand in their own transactions.
+    with self.config.connect_database(self.config.control_database) as conn:
+        allowed = {r.stage_work_id for r in launchable_page(conn, tuple(r for r, _, _ in prepared))}
+    for record, admission, context in prepared:
+        work_id = record.stage_work_id
+        if work_id not in allowed:
             self.dispatch_observations.retire_work(admission.admission_id, work_id)
             continue
         timing = timing_for(context)
@@ -522,6 +557,55 @@ def resume_ready_inputs(self, work_ids, admissions, epochs):
                 if step == "descriptors" and self._ready_preparations.context_resume_step(work_id) == "owned":
                     outcome = "new_descriptors"
                 timing.event("context_resume_examined", stage_work_id=work_id, outcome=outcome)
+
+
+def _without_saturated_slurm_work(self, admissions, window, disabled_routes, waiting_outcomes):
+    """Recheck known GPU waits before spending a context or authority read on the same wait."""
+    from loom.pipeline.executors.slurm.errors import SlurmPlanningError
+    from loom.pipeline.executors.slurm.ready_stage import _ready_stage_requested_gpu_count
+    from .slurm_ready_stage import _slurm_operation_id
+    import sqlite3
+
+    requested = {}
+    work = {}
+    for record in window:
+        admission = admissions.get(record.admission_id)
+        if (admission is None or admission.blocked_reason != "slurm_gpu_capacity_reserved"
+            or admission.state is not LocalDaemonAdmissionState.WAITING
+            or record.placement.route.kind is not ExecutionRouteKind.SLURM
+            or not _dispatch_route_enabled(record, disabled_routes)):
+            continue
+        try:
+            quantity = _ready_stage_requested_gpu_count(record.placement.resource_request)
+        except SlurmPlanningError:
+            continue  # Normal dispatch owns resource mapping diagnostics.
+        if quantity:
+            operation = _slurm_operation_id(record)
+            requested[operation] = quantity
+            work[operation] = record
+    if not requested:
+        return window
+    policy = self.config.slurm_admission
+    if policy is None or policy.max_reserved_gpus is None:
+        return window
+    try:
+        deferred = self.slurm_assignments.deferred_gpu_operations(requested, policy.max_reserved_gpus)
+    except (sqlite3.Error, QueueServiceError):
+        return window  # Fall through to normal per-stage diagnostics and reservation.
+    if not deferred:
+        return window
+    excluded = set()
+    for operation in deferred:
+        record = work[operation]
+        excluded.add(record.stage_work_id)
+        admissions.visited_dispatch.add(("dispatch", record.run_uri, record.stage_work_id))
+        self._scheduling_waits.prequeue(record, "slurm_gpu_capacity")
+        self._scheduling_waits.record(record.run_uri, record.stage_name, "reservation")
+        if waiting_outcomes is not None and record.admission_id in waiting_outcomes:
+            waiting_outcomes[record.admission_id] = LocalDaemonExecutionOutcome(
+                LocalDaemonAdmissionState.WAITING, "slurm_gpu_capacity_reserved",
+            )
+    return tuple(record for record in window if record.stage_work_id not in excluded)
 
 
 def _schedule_window(
@@ -559,6 +643,9 @@ def _schedule_window(
             ("dispatch", record.run_uri, record.stage_work_id) for record in window
             if record.admission_id in self._cycle_contexts
         )
+        window = _without_saturated_slurm_work(self, admissions, window, disabled_routes, waiting_outcomes)
+        if not window:
+            return None
     daemon = self.daemon
     epochs = (None, None) if daemon is None else (daemon._epoch, daemon._scheduling_epoch)
     if daemon is not None:

@@ -21,7 +21,7 @@ from loom.pipeline._action_verification import (
 )
 from loom.pipeline._project_contracts import (
     CONTRACT,
-    load_contract_report,
+    load_contract_projection,
     plain_mapping,
     _worker_contract_metadata,
 )
@@ -104,6 +104,9 @@ class ActionResultResolution:
         self._pending: dict[tuple[str, str], _PendingReuse] = {}
         self._contexts: dict[tuple[str, str], _PendingReuseContext] = {}
         self._reuse_proofs: dict[tuple[str, str], _PendingReuseProof] = {}
+
+    def reuse_context_capacity(self) -> bool:
+        return len(self._contexts) < 2
 
     def reconcile_producers(self, run_uri: str) -> None:
         claims = self.store.producers(run_uri)
@@ -336,8 +339,6 @@ class ActionResultResolution:
                     if context is None:
                         return None
             if context is None:
-                if len(self._contexts) >= 2:
-                    return revision
                 worker_timings = PhaseTimings()
                 future = self.daemon._result_verifications.bulk.submit(
                     run_uri + ":" + node, "reuse_context_preparation", self._load_reuse_context,
@@ -545,15 +546,17 @@ class ActionResultResolution:
     ) -> _ReuseContext | None:
         node = stage_plan.stage_name
         spec = intent.pipeline.get_stage(node)
-        report = timings.call("reuse_contract_loading", load_contract_report, self.execution.run_store, run_uri, config=self.execution.run_store, local_paths=self.execution.run_store)
-        if report is None:
+        loaded = timings.call(
+            "reuse_contract_loading", load_contract_projection, self.execution.run_store, run_uri,
+            config=self.execution.run_store, local_paths=self.execution.run_store,
+        )
+        if loaded is None:
             return None
+        report, _ = loaded
         implementation = _report_implementation(report, intent.execution_requirements[node], spec)
         if implementation is None:
             return None
-        contract = _worker_contract_metadata(report, spec)[
-            CONTRACT
-        ]
+        contract = _worker_contract_metadata(report, spec, capture=cast(str, report["capture"]))[CONTRACT]
         inputs = self._verified_inputs(stage_plan, snapshot, timings)
         if inputs is None:
             return None

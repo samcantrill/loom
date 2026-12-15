@@ -401,7 +401,7 @@ def test_action_contract_loading_is_async_and_cancelled_completion_cannot_launch
     service = _text_service(tmp_path, qualify_actions=True)
     LocalDaemon.initialize_deployment(service.daemon)
     entered, release, finished = Event(), Event(), Event()
-    load = resolution.load_contract_report
+    load = resolution.load_contract_projection
 
     def hold_target_contract(store, run_uri, **kwargs):
         if "/loom-preparation-" not in run_uri and not entered.is_set():
@@ -413,7 +413,7 @@ def test_action_contract_loading_is_async_and_cancelled_completion_cannot_launch
                 finished.set()
         return load(store, run_uri, **kwargs)
 
-    monkeypatch.setattr(resolution, "load_contract_report", hold_target_contract)
+    monkeypatch.setattr(resolution, "load_contract_projection", hold_target_contract)
     daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
     daemon.start()
     try:

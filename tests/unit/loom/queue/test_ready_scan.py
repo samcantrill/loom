@@ -454,3 +454,71 @@ def test_ready_context_advances_only_after_preparation_capacity_accepts_work(mon
     with pytest.raises(OSError, match="invalid retained request"):
         progress._advance_ready_inputs(owner, record, admission, context, ("owner", "policy"), anticipated=False)
     assert advances == ["stage_preparation"]
+
+
+def test_known_gpu_wait_skips_context_until_slot_or_exact_replay(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from loom.queue import _action_results
+    from loom.queue._admission_scan import SchedulingAdmissions
+    from loom.scheduling import PolicyDecisionState
+    from tests.unit.loom.queue.test_slurm_admission import ReservationFixture
+    import hashlib
+
+    fixture = ReservationFixture(tmp_path, schema_version=7)
+    def projection(key, quantity):
+        assignment, args = fixture.candidate(key, quantity)
+        return fixture.work.find_stage_work(assignment.stage_work_id), assignment, args
+
+    held, assignment, args = projection("held", 8)
+    gpu, _, _ = projection("waiting", 1)
+    cpu, _, _ = projection("cpu", 0)
+    fresh, _, _ = projection("fresh-gpu", 1)
+    from loom.pipeline.orchestration import stage_work_identity
+    sibling = replace(cpu, run_uri=gpu.run_uri, admission_id=gpu.admission_id, stage_name="cpu-peer",
+                      stage_work_id=stage_work_identity(gpu.admission_id, "cpu-peer", cpu.attempt_id, cpu.readiness_generation))
+    # Construct the retained operation using the deployed digest format, independently of the implementation.
+    identity = "\0".join((held.admission_id, held.stage_work_id,
+                           held.placement.route.profile_configuration_fingerprint, str(held.projection_revision)))
+    fixture.store.reserve(replace(assignment, operation_id="slurm-op-" + hashlib.sha256(identity.encode()).hexdigest()), **args)
+    rows = {record.admission_id: SimpleNamespace(
+        admission_id=record.admission_id, revision=1, run_uri=record.run_uri,
+        state=LocalDaemonAdmissionState.WAITING,
+        blocked_reason="input_validation_pending" if record is fresh else "slurm_gpu_capacity_reserved",
+    ) for record in (held, gpu, cpu, fresh)}
+    admissions = SchedulingAdmissions(9, lambda identities: {key: rows[key] for key in identities})
+    inspected = []
+    monkeypatch.setattr(_action_results, "launchable_page", lambda conn, page: page)
+    def request(owner, admission, epochs, record):
+        inspected.append(record.stage_work_id)
+        return True
+    monkeypatch.setattr(progress, "_request_stage_context", request)
+    owner = SimpleNamespace(
+        daemon=SimpleNamespace(_epoch="owner", _scheduling_epoch="policy", _result_verifications=SimpleNamespace(bulk=None)),
+        _daemon_owner=lambda: SimpleNamespace(_accepted_snapshot=lambda: ("decision", "utc")),
+        _scheduling=SimpleNamespace(retained_slurm_profiles={}, kernel=lambda group: SimpleNamespace(
+            decide=lambda **kwargs: SimpleNamespace(state=PolicyDecisionState.WAIT))),
+        config=SimpleNamespace(control_database=None, connect_database=lambda _: nullcontext(None),
+            slurm_admission=SimpleNamespace(max_reserved_gpus=8), resident_worker_launch_profile=None,
+            agent_policy=SimpleNamespace(agents=())),
+        _cycle_contexts={}, _cycle_context_epochs={}, _cycle_context_revisions={},
+        discard_dispatch_context=lambda *a, **kw: None, run_observations=SimpleNamespace(awaiting_read=lambda *a: False),
+        _scheduling_waits=SchedulingWaits(), _remote_candidates=dict, agent_id=None, _full_offer_hosts=set(),
+        slurm_assignments=fixture.store,
+    )
+    outcomes = {gpu.admission_id: progress.LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING)}
+    assert progress._schedule_window(owner, admissions, (gpu, cpu, held, fresh), waiting_outcomes=outcomes) is None
+    assert inspected == [cpu.stage_work_id, held.stage_work_id, fresh.stage_work_id]
+    assert outcomes[gpu.admission_id].reason == "slurm_gpu_capacity_reserved"
+    assert ("dispatch", gpu.run_uri, gpu.stage_work_id) in admissions.visited_dispatch
+    inspected.clear()
+    assert progress._schedule_window(owner, admissions, (gpu, sibling)) is None
+    assert inspected == [sibling.stage_work_id]
+    inspected.clear()
+    fixture.store.release_unbound(assignment.assignment_id)
+    assert progress._schedule_window(owner, admissions, (gpu,)) is None
+    assert inspected == [gpu.stage_work_id]
+    other, refill, refill_args = projection("refill", 8)
+    fixture.store.reserve(refill, **refill_args)
+    inspected.clear()
+    assert progress._schedule_window(owner, admissions, (held, gpu)) is None
+    assert inspected == [held.stage_work_id]  # Released exact operation is still handled by its recovery owner.

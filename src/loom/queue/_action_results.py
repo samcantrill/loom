@@ -43,6 +43,14 @@ def initialize_action_results(conn: sqlite3.Connection) -> None:
         run_uri TEXT PRIMARY KEY, operation_id TEXT NOT NULL)""")
 
 
+def ensure_attempt_lookup_indexes(conn: sqlite3.Connection) -> None:
+    """Index exact attempt and graph lookups used by submit-agent polls and reservation checks."""
+    conn.execute("CREATE INDEX IF NOT EXISTS action_claims_by_owner_attempt "
+                 "ON action_claims(owner_run_uri, attempt_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS managed_admissions_by_run_uri "
+                 "ON managed_admissions(run_uri)")
+
+
 class ActionResults:
     """One store/principal/installation-scoped native selection owner."""
 
@@ -358,6 +366,16 @@ class ActionResults:
                 ).fetchone()
                 is not None
             )
+
+    def needed_producer_nodes(self, run_uri: str) -> frozenset[str]:
+        """Read the original producer stages that currently serve any live demand."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT c.owner_node FROM action_claims c WHERE c.owner_run_uri=? "
+                "AND c.state='owned' AND EXISTS (SELECT 1 FROM action_demands d "
+                "WHERE d.claim_id=c.claim_id AND d.state='live')", (run_uri,),
+            )
+            return frozenset(row[0] for row in rows)
 
     def producers(self, run_uri: str) -> tuple[dict[str, Any], ...]:
         with self.connection() as conn:

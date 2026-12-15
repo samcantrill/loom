@@ -676,6 +676,19 @@ def test_frozen_containment_evidence_survives_lost_ack_and_restart(tmp_path, mon
     reopened = AgentSlurmJobs(tmp_path, (profile,))
     reopened.replay_pending(replay_ack)
     assert replayed == lost
+    if recovering:
+        # A coordinator turn may still require the acknowledged proof.
+        calls = list(runner.calls)
+        monkeypatch.setattr(owner, "resolve_slurm_containment",
+                            lambda *_: pytest.fail("acknowledged proof must be retained"))
+        reopened.step(freeze_plain_data({**request, "expected_sequence": lost[0]["sequence"]}), replay_ack)
+        assert replayed == lost
+        assert runner.calls == calls
+        with reopened._connect() as connection:
+            retained, = connection.execute(
+                "SELECT evidence_json FROM agent_slurm_operations WHERE operation_id='operation-1'"
+            ).fetchone()
+        assert json.loads(retained)[field] == lost[0][field]
     assert reopened.journal.read("operation-1").job_id == saved.job_id
     assert sum(call[0] == "sbatch" for call in runner.calls) == 1
 

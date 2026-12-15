@@ -220,6 +220,7 @@ from .local_daemon_runtime import load_managed_local_runtime_record
 from ._agent_slurm import AgentSlurmJobs, SlurmSubmissionProjection
 from .slurm_ready_stage import (
     SQLiteSlurmStageAssignments,
+    _slurm_operation_id,
     SlurmAgentTaskRecord,
     SlurmStageAssignment,
     SlurmStageDelivery,
@@ -1445,7 +1446,7 @@ class LocalDaemonExecution:
                 )
             provider.restore_capacity_holding(command)
         self._launch_lock = Lock()
-        self._context_cache: ValidatedContextCache[ManagedLocalIntent] = ValidatedContextCache()
+        self._context_cache: ValidatedContextCache[ManagedLocalIntent] = ValidatedContextCache(max_entries=96)
         self._cycle_context_revisions: dict[str, int] = {}
         self._cycle_context_epochs: dict[str, tuple[str | None, str | None]] = {}
         self.local_profile_ready = True
@@ -2637,6 +2638,21 @@ class LocalDaemonExecution:
             self.slurm_assignments.record_terminal_probe(assignment.assignment_id, probe)
         # Exact replay completes a crash between durable acceptance and projection.
         self.slurm_submissions.acknowledge(submission)
+        if (submission.scheduler_source == "sacct"
+                and submission.scheduler_state in {"TIMEOUT", "FAILED", "CANCELLED", "COMPLETED"}
+                and self.daemon is not None):
+            policy = self.config.slurm_terminal_recovery
+            if policy is not None and policy.enabled and self._terminal_identity_candidate(record):
+                if record.terminal_observation is None:
+                    identity = self._terminal_identity_from_submission(record, submission)
+                    if identity is not None and self.daemon._sample_clock_health(wait_for_writer=False):
+                        # A fresh accepted time gives the worker the full existing grace period.
+                        now = self._terminal_accepted_time()
+                        if now is not None:
+                            self.slurm_assignments.observe_terminal_once(assignment.assignment_id, identity, now)
+                            self._completed_local_runs.post(assignment.run_uri)
+                elif isinstance(probe, Mapping) and record.terminal_observation["probe"] != probe:
+                    self._completed_local_runs.post(assignment.run_uri)
         capability = submission.capability
         if capability is not None:
             profile = self._slurm_profile(assignment.profile_id, assignment.profile_configuration_fingerprint)
@@ -2781,6 +2797,8 @@ class LocalDaemonExecution:
                     # capability. An interrupted retry decision replays on this receipt.
                     self._record_bootstrap_retry(record)
                 self.slurm_assignments.release(assignment.assignment_id)
+                if record.state != "released" and self.daemon is not None:
+                    self._completed_local_runs.post(assignment.run_uri)
                 self._bootstrap_settlement.forget(assignment.assignment_id)
                 with self.config.connect_database(self.config.control_database) as conn:
                     conn.execute(
@@ -2955,6 +2973,12 @@ class LocalDaemonExecution:
                         if publication else {"sequence": evidence["sequence"]})
             return {"assignment_id": assignment_id, **identity, "disposition": "pending",
                     "reason": reason, "retry_after_seconds": 5}
+        except Exception:
+            if isinstance(completed, _SlurmPublicationRequired):
+                # Promotion may succeed before a later durable commit fails.
+                # Replay from durable intent with fresh verification of the tree.
+                self._slurm_storage_futures.pop(assignment_id, None)
+            raise
         if reply.get("disposition") == "pending":
             return reply
         if completed is not None:
@@ -4306,21 +4330,7 @@ class LocalDaemonExecution:
                 record.placement.route.profile_configuration_fingerprint,
             ),
         )
-        # Reopening an unstarted decision advances the projection revision.
-        # Keep the prior operation available for exact recovery and inspection.
-        operation_id = (
-            "slurm-op-"
-            + hashlib.sha256(
-                (
-                    admission.admission_id
-                    + "\0"
-                    + record.stage_work_id
-                    + "\0"
-                    + profile.configuration_fingerprint
-                    + "\0" + str(record.projection_revision)
-                ).encode()
-            ).hexdigest()
-        )
+        operation_id = _slurm_operation_id(record)
         assignment_id = (
             "slurm-assignment-"
             + hashlib.sha256(
@@ -4344,8 +4354,9 @@ class LocalDaemonExecution:
             budget = self.config.slurm_admission
             requested_gpus = _slurm_requested_gpu_count(record.placement.resource_request)
             if (requested_gpus and budget is not None and budget.max_reserved_gpus is not None
-                and self.slurm_assignments.find_operation(operation_id) is None
-                and self.slurm_assignments.reserved_gpu_count() + requested_gpus > budget.max_reserved_gpus):
+                and self.slurm_assignments.gpu_budget_defers_new_operation(
+                    operation_id, requested_gpus, budget.max_reserved_gpus,
+                )):
                 # Advisory preparation preflight. reserve() remains the atomic
                 # admission owner and rechecks the same budget at commit.
                 raise SlurmAdmissionDeferred(

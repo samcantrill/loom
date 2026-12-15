@@ -1016,3 +1016,32 @@ rewrite a scheduler snapshot.
 
 See [example coverage](slurm-example-coverage.md) for synthetic versus physical
 qualification. No example run or local test establishes a live site result.
+
+
+### Allocation-local storage for a submitted stage
+
+A protected ready-stage profile can reserve one additional Slurm GRES and use the
+scheduler's job directory for one existing writable container mount. For example,
+a site with a memory-backed `MEMDIR` can add this declaration to a GPU fit profile.
+
+```yaml
+allocation_storage:
+  gres: memdir
+  count: 8
+  environment: MEMDIR
+  target: /loom/cache
+```
+
+The count is in site-defined GRES units. The generated script combines this
+reservation with the stage's GPU count in one `--gres` directive. Slurm host
+memory is requested separately. The batch shell expands the required variable
+on the compute node and passes the directory as one argument through the
+fixed bootstrap. The coordinator supplies the authorized target for the
+granted profile. The worker binds a fresh private child for the launch and
+removes it after the container exits, including a failed exit. The site owns
+allocation cleanup after abrupt job termination. The directory must be
+absolute, writable, owned by the job user and private to that user.
+
+The container sees the original target and environment. Ordinary temporary
+mounts follow the bootstrap's existing `use_allocation_tmpdir` selection.
+Selecting this profile starts a cold cache for each fit and retry.

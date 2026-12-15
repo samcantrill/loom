@@ -85,6 +85,13 @@ _INVALID_ASSIGNMENT_EVIDENCE = (
 )
 
 
+def _slurm_operation_id(record: StageWorkRecord) -> str:
+    """An unstarted reopened decision has a new revision and a distinct operation."""
+    fingerprint = cast(str, record.placement.route.profile_configuration_fingerprint)
+    identity = "\0".join((record.admission_id, record.stage_work_id, fingerprint, str(record.projection_revision)))
+    return "slurm-op-" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _reserved_gpu_count(conn: sqlite3.Connection, schema_version: int = 4) -> int:
     return int(conn.execute(
         f"SELECT COALESCE(SUM(requested_gpu_count), 0) FROM {_ASSIGNMENT_TABLE} "
@@ -603,6 +610,30 @@ class SQLiteSlurmStageAssignments:
             raise QueueServiceError("SLURM GPU admission requires execution schema 4")
         with self._transaction() as conn:
             return _reserved_gpu_count(conn, self.schema_version)
+
+    def gpu_budget_defers_new_operation(self, operation_id: str, requested: int, maximum: int) -> bool:
+        """Read a scheduling hint in one snapshot. Exact replays retain their debit."""
+        return operation_id in self.deferred_gpu_operations({operation_id: requested}, maximum)
+
+    def deferred_gpu_operations(self, requested: Mapping[str, int], maximum: int) -> set[str]:
+        """Read one bounded READY page against one debit. Existing operations can always replay."""
+        if not requested:
+            return set()
+        placeholders = ",".join("?" for _ in requested)
+        with _connect(self.path, sqlite_policy=self._sqlite_policy, require_existing=True) as conn:
+            conn.execute("BEGIN")
+            existing = {row[0] for row in conn.execute(
+                f"SELECT operation_id FROM {_ASSIGNMENT_TABLE} WHERE operation_id IN ({placeholders})",
+                tuple(requested),
+            )}
+            pending = requested.keys() - existing
+            if not pending:
+                return set()
+            if self.schema_version < 4:
+                raise QueueServiceError("SLURM GPU admission requires execution schema 4")
+            _require_schema(conn, expected_version=self.schema_version)
+            remaining = maximum - _reserved_gpu_count(conn, self.schema_version)
+            return {key for key in pending if requested[key] > remaining}
 
     def observe_terminal_once(
         self, assignment_id: str, identity: Mapping[str, PlainData], accepted_at: str,
@@ -1413,9 +1444,11 @@ class SQLiteSlurmStageAssignments:
             return ()
         with self._transaction() as conn:
             rows = conn.execute(
-                f"SELECT * FROM {_ASSIGNMENT_TABLE} WHERE state != 'released' AND "
+                # Resolve eligible rowids through the unreleased subset before ordering the page.
+                f"SELECT * FROM {_ASSIGNMENT_TABLE} WHERE rowid IN "
+                f"(SELECT rowid FROM {_ASSIGNMENT_TABLE} WHERE state != 'released' AND "
                 "((publication_requested_at IS NOT NULL AND publication_completed_at IS NULL AND publication_cancelled_at IS NULL) "
-                "OR json_extract(agent_evidence_json, '$.provider_released') = 1) "
+                "OR json_extract(agent_evidence_json, '$.provider_released') = 1)) "
                 "AND (? IS NULL OR assignment_id > ?) ORDER BY assignment_id LIMIT 32",
                 (after, after),
             ).fetchall()

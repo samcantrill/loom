@@ -156,7 +156,7 @@ class RunObservations:
                     raise RunObservationPending()
         except StopIteration as settled:
             del self._current[identity]
-            bulk.finish_offering(scope, job.seen)
+            bulk.finish_offering(scope, job.seen, complete=settled.value.stage_sweep_complete)
             return settled.value
         except RunObservationPending:
             raise

@@ -71,6 +71,7 @@ from ._agent_process_supervisor import (
 )
 from ._managed_local import AgentResourceProvider
 from .errors import QueueConflictError, QueueServiceError, QueueStorageError, _AcceptedTimeError
+from ._action_results import ensure_attempt_lookup_indexes
 from ._admission_scan import LEGACY_CANCELLED, AdmissionScan, SchedulingAdmissions, ensure_scan_index, ensure_retry_index
 from ._service_signals import _ChangeConnection, _ChangeSignal, _KeyedWaiters, _ServiceSignal, write_status
 from ._recovery_retry import _RecoveryRetry
@@ -1116,6 +1117,7 @@ class LocalDaemon:
 
         self._result_verifications = ResultVerifications(
             self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+            reuse_context_capacity=self._reuse_context_capacity,
         )
         from ._agent_poll_waiters import _PollWaiters
 
@@ -1341,6 +1343,7 @@ class LocalDaemon:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 ensure_agent_lookup_indexes(conn)
+                ensure_attempt_lookup_indexes(conn)
                 ensure_scan_index(conn)
                 ensure_retry_index(conn)
                 _ensure_recovery_assignment_index(conn)
@@ -1545,6 +1548,7 @@ class LocalDaemon:
 
         self._result_verifications = ResultVerifications(
             self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+            reuse_context_capacity=self._reuse_context_capacity,
         )
         self._preparations._verification_reports.clear()
         self._preparations._reports.clear()
@@ -2233,10 +2237,11 @@ class LocalDaemon:
         scopes = bulk.ready_scopes()
 
         priorities = tuple(scope for scope in scopes if scope[0] in {"preparation", "cancel"})
-        if priorities:
-            self._preparations.reconcile(priorities)
-        else:
-            self._preparations.reconcile()
+        with bulk.preparation_turn(priorities) as preparation_priorities:
+            if preparation_priorities:
+                self._preparations.reconcile(preparation_priorities)
+            else:
+                self._preparations.reconcile()
         with self._state_guard():
             self._gpu_samples.advance(self._local_resource_providers())
         time_healthy = self._sample_clock_health(wait_for_writer=False)
@@ -2485,6 +2490,11 @@ class LocalDaemon:
             self._admission(admission.admission_id) for admission in visited
         )
 
+    def _reuse_context_capacity(self) -> bool:
+        execution = self._execution
+        return (execution is not None and execution._action_resolution is not None
+                and execution._action_resolution.reuse_context_capacity())
+
     def _lookup_schedulable_admissions(self, identities: set[str]) -> dict[str, LocalDaemonAdmission]:
         placeholders = ",".join("?" for _ in identities)
         with self._connection() as conn:
@@ -2513,20 +2523,24 @@ class LocalDaemon:
         uris = {scope[1] for scope in page}
         placeholders = ",".join("?" for _ in uris)
         with self._connection() as conn:
-            active = {row[0] for row in conn.execute(
-                f"SELECT run_uri FROM managed_admissions WHERE coordinator_id=? AND run_uri IN ({placeholders}) "
+            active = {row[0]: row[1] for row in conn.execute(
+                f"SELECT run_uri, revision FROM managed_admissions WHERE coordinator_id=? AND run_uri IN ({placeholders}) "
                 "AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED','BLOCKED')",
                 (self._coordinator_id, *uris),
             )}
         dispatch_ids = {scope[2] for scope in page if scope[0] == "dispatch" and scope[1] in active}
         ready = execution.stage_work_store.ready_ids(dispatch_ids)
         for scope in page:
-            if scope[1] in active and (scope[0] != "dispatch" or scope[2] in ready):
-                continue
+            uri = scope[1]
             if scope[0] == "retry":
                 with self._state_guard():
-                    self._admission_retries.pop(scope[1], None)
-            else:
+                    if uri not in active:
+                        self._admission_retries.pop(uri, None)
+                    elif (retry := self._admission_retries.get(uri)) is not None:
+                        # A due retry can be on a different page from ordinary discovery.
+                        if len(self._resuming_runs) < 256 and retry.ready((active[uri], self._scheduling_epoch)):
+                            self._resuming_runs.setdefault(uri, None)
+            elif uri not in active or (scope[0] == "dispatch" and scope[2] not in ready):
                 bulk.discard(scope)
 
     def _serve(self) -> None:
@@ -4422,6 +4436,8 @@ class LocalDaemonSlurmBootstrapView:
                 "delivery": record.delivery.to_dict(),
                 "result_identity": self._execution().slurm_result_identity(record),
                 "result_storage": dict(profile.result_storage or {}),
+                **({"allocation_storage_target": profile.allocation_storage["target"]}
+                   if profile.allocation_storage is not None else {}),
                 **({"submitted_container_policy": thaw_plain_data(profile.submitted_container_policy)}
                    if record.delivery.submitted_execution is not None else {}),
             },
@@ -4669,6 +4685,7 @@ def _initialize_coordinator_schema(
     from ._action_results import initialize_action_results
 
     initialize_action_results(conn)
+    ensure_attempt_lookup_indexes(conn)
 
 
 def _ensure_preparation_child_index(conn: sqlite3.Connection) -> None:

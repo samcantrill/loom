@@ -116,10 +116,13 @@ def test_cancel_creator_retains_shared_producer_until_final_demand(tmp_path):
     assert _select(store, "run-b")["decision"] == "wait"
     assert store.detach_graph("run-a", "cancel-a") == ()
     assert _store(tmp_path).producer_needed("run-a", "generate")
+    assert store.needed_producer_nodes("run-a") == {"generate"}
+    assert store.needed_producer_nodes("run-b") == set()
     (settling,) = store.detach_graph("run-b", "cancel-b")
     assert settling["claim_id"] == claim
     assert settling["state"] == "settling"
     assert not store.producer_needed("run-a", "generate")
+    assert not store.needed_producer_nodes("run-a")
     assert store.detach_graph("run-b", "cancel-b") == (settling,)
     with pytest.raises(QueueConflictError, match="cancelled graph"):
         _select(store, "run-b")
