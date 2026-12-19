@@ -173,7 +173,8 @@ def _pid_exists(pid: int) -> bool:
 
 def test_managed_remote_operations_manifest_claims_match_journey() -> None:
     pytest.importorskip("dotenv")
-    with tempfile.TemporaryDirectory(prefix="loom-remote-e2e-") as output:
+    # Leave room for the nested coordinator socket under a custom TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="r-") as output:
         result = _run_operation_journey("managed-remote-operations", Path(output))
         journey = _assert_manifest_claims_match_journey(
             "managed-remote-operations", result

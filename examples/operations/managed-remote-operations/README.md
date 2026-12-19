@@ -52,9 +52,10 @@ service. The observed descriptor is the coordinator's compatibility evidence;
 do not author project, environment, executor, VRAM, or GPU-fingerprint
 placeholders into the shared template.
 
-The generated credentials are for this localhost journey only. The example
-stops both services with their supported interrupt path and fails if either
-service or any supervised child remains alive.
+The generated credentials are for this localhost journey only. After verifying
+the report, the example drains the restarted agent so it can finish polling
+for work before shutdown. It stops both services with their supported
+interrupt path and fails if either service or any supervised child remains alive.
 
 For the manual route, return to this example directory with the selected
 environment activated. Set `LOOM_PROJECT_ROOT` to the directory containing this
