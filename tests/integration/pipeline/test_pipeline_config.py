@@ -1,7 +1,7 @@
 """Integration test that pipeline specs consume composed config."""
 
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -55,13 +55,14 @@ def test_composed_config_pipeline_is_parseable(tmp_path: Path) -> None:
     catalog.register("phase6_pipeline", pipeline_recipe)
 
     composed = compose_config(base, recipe_catalog=catalog)
-    pipeline_config = cast(dict[str, Any], composed.resolved["pipeline"])
-    spec = PipelineSpec.from_config(pipeline_config)
+    pipeline = composed.cfg.pipeline
+    spec = PipelineSpec.from_config(pipeline)
     assert len(spec.stages) == 2
 
     graph = build_stage_graph(spec)
     assert topological_sort(graph) == ["build", "report"]
-    assert parse_pipeline_config(pipeline_config) == spec
+    assert tuple(stage.name for stage in pipeline.stages) == spec.stage_names
+    assert parse_pipeline_config(composed.resolved["pipeline"]) == spec
 
 
 def test_pipeline_config_uses_fresh_catalog_path(
@@ -85,6 +86,6 @@ def test_pipeline_config_uses_fresh_catalog_path(
     explicit_catalog = RecipeCatalog()
     explicit_catalog.register("phase6_pipeline", pipeline_recipe)
     composed = compose_config_with_catalog(base, recipe_catalog=explicit_catalog)
-    pipeline_config = cast(dict[str, Any], composed.resolved["pipeline"])
-    spec = PipelineSpec.from_config(pipeline_config)
+    pipeline = composed.cfg.pipeline
+    spec = PipelineSpec.from_config(pipeline)
     assert len(spec.stages) == 2

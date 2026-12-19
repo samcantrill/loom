@@ -143,12 +143,14 @@ from weave import compose_config
 
 service = load_coordinator_service_config("coordinator.yaml", env_file="coordinator.env")
 profile = service.daemon.remote_profiles[0]
+composed = compose_config("pipeline.yaml")
+(work,) = composed.cfg.pipeline.stages
 receipt = prepare_managed_run(
     service,
-    compose_config("pipeline.yaml"),
+    composed,
     "remote-lifecycle",
     execution_requirements={
-        "work": ExecutionRequirement(
+        work.name: ExecutionRequirement(
             profile.project_fingerprint,
             profile.environment_fingerprint,
             profile.executor_fingerprint,

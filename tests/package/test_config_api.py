@@ -16,7 +16,7 @@ pytest.importorskip("pydantic")
 pytest.importorskip("omegaconf")
 pytest.importorskip("yaml")
 
-from weave import ComposedConfig
+from weave import ComposedConfig, ConfigView
 from weave.errors import ConfigValidationError
 
 
@@ -49,6 +49,7 @@ def test_config_exports_and_signature() -> None:
 
     assert ConfigError
     assert ComposedConfig
+    assert ConfigView
     assert Recipe
     assert RecipeCatalog
     assert compose_config

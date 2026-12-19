@@ -463,8 +463,8 @@ container:
 """)
     configured = compose_config(
         entry, overrides=('dataset.roots={"alpha": "/host/a", "beta": "/host/b"}',)
-    ).resolved
-    options = parse_container_options(configured["container"])
+    ).cfg
+    options = parse_container_options(configured.container)
     assert [mount.to_dict() for mount in cast(tuple[ContainerMount, ...], options.mounts)] == [
         {"source": "/cache", "target": "/cache", "mode": "rw"},
         {"source": "/host/a", "target": "/host/a", "mode": "ro"},
@@ -475,8 +475,8 @@ container:
     assert ContainerOptions.from_dict(document).to_dict() == document
     changed = compose_config(
         entry, overrides=('deployment.roots={"third": "/different/host/path"}',)
-    ).resolved
-    mounts = parse_container_options(changed["container"]).mounts
+    ).cfg
+    mounts = parse_container_options(changed.container).mounts
     assert isinstance(mounts[-1], ContainerMount)
     assert mounts[-1].source == mounts[-1].target == "/different/host/path"
     assert mounts[-1].mode == ContainerMountMode.READ_ONLY

@@ -90,13 +90,15 @@ def main() -> None:
     service = load_coordinator_service_config(
         coordinator_config, env_file=coordinator_environment
     )
+    composed = compose_config(HERE / "pipeline.yaml")
+    (work,) = composed.cfg.pipeline.stages
     receipt = recorder.python(
         "prepare_managed_run",
         lambda: prepare_managed_run(
             service,
-            compose_config(HERE / "pipeline.yaml"),
+            composed,
             "remote-lifecycle",
-            execution_requirements={"work": requirement},
+            execution_requirements={work.name: requirement},
         ),
     )
 

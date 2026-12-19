@@ -10,6 +10,25 @@ Each group has its own README with the runnable examples and what each one
 demonstrates. Storage keeps extension contracts separate from individual
 provider concepts.
 
+## Reading project settings
+
+The [local example](execution/local/run_pipeline.py) reads the pipeline through
+Weave's read-only view. From the repository root you can inspect the same graph
+without running any stages.
+
+```python
+from weave import compose_config
+
+composed = compose_config("examples/execution/local/pipeline.yaml")
+cfg = composed.cfg
+print(cfg.pipeline.name)
+print([stage.name for stage in cfg.pipeline.stages])
+```
+
+Pass the full `composed` object to `prepare_managed_run` so Loom can retain
+the recipe and its provenance. See [configuration](../docs/features/config.md)
+for the plain-data and reporting interfaces.
+
 ## CLI Workflows
 
 | Group | Primary user-facing workflows |

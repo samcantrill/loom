@@ -117,29 +117,24 @@ def test_public_python_config_composition_e2e(
     )
     composed = inspection.to_composed_config()
 
-    workflow = cast(dict[str, Any], composed.resolved["workflow"])
-    dataset = cast(dict[str, Any], workflow["dataset"])
-    reader = cast(dict[str, Any], dataset["reader"])
-    processor = cast(dict[str, Any], workflow["processor"])
-    auth = cast(dict[str, Any], workflow["auth"])
-    parameters = cast(dict[str, Any], workflow["parameters"])
+    workflow = composed.cfg.workflow
 
-    assert dataset == {
+    assert workflow.dataset == {
         "kind": "replacement",
         "reader": {"kind": "parquet", "batch_size": 32, "delimiter": "\\t"},
         "feature_count": 12,
         "split": "validation",
     }
-    assert reader["kind"] == "parquet"
-    assert processor == {
+    assert workflow.dataset.reader.kind == "parquet"
+    assert workflow.processor == {
         "name": "normalize",
         "input": "parquet",
         "enabled": True,
         "output": "normalize:parquet",
     }
-    assert auth["api_key"] == "api-key-one"
-    assert auth["token"] == "inline-secret"
-    assert parameters == {"seed": 21, "run_label": "e2e"}
+    assert workflow.auth.api_key == "api-key-one"
+    assert workflow.auth.token == "inline-secret"
+    assert workflow.parameters == {"seed": 21, "run_label": "e2e"}
     _assert_no_composition_markers(composed.unresolved)
     _assert_no_composition_markers(composed.resolved)
 
@@ -213,7 +208,7 @@ def test_public_python_config_composition_e2e(
         overrides=overrides,
         recipe_catalog=catalog,
     )
-    assert recomposed.resolved["paths"] == {"runtime_root": "/runtime/two"}
+    assert recomposed.cfg.paths == {"runtime_root": "/runtime/two"}
     assert recomposed.fingerprint == composed.fingerprint
     assert (
         compare_config_artifact_fingerprints(
@@ -269,9 +264,9 @@ def test_public_python_config_args_helpers_e2e(tmp_path: Path) -> None:
         allow_unparsed=True,
     )
 
-    workflow = cast(dict[str, Any], result.composed_config.resolved["workflow"])
-    assert workflow["dataset"] == {"name": "local", "split": "train", "rows": 10}
-    assert workflow["output_dir"] == "results/final"
+    workflow = result.cfg.workflow
+    assert workflow.dataset == {"name": "local", "split": "train", "rows": 10}
+    assert workflow.output_dir == "results/final"
     assert result.unparsed_args[0].raw == "--dry-run"
     assert result.warnings == ()
 
