@@ -52,9 +52,10 @@ service. The observed descriptor is the coordinator's compatibility evidence;
 do not author project, environment, executor, VRAM, or GPU-fingerprint
 placeholders into the shared template.
 
-The generated credentials are for this localhost journey only. The example
-stops both services with their supported interrupt path and fails if either
-service or any supervised child remains alive.
+The generated credentials are for this localhost journey only. After verifying
+the report, the example drains the restarted agent so it can finish polling
+for work before shutdown. It stops both services with their supported
+interrupt path and fails if either service or any supervised child remains alive.
 
 For the manual route, return to this example directory with the selected
 environment activated. Set `LOOM_PROJECT_ROOT` to the directory containing this
@@ -143,12 +144,14 @@ from weave import compose_config
 
 service = load_coordinator_service_config("coordinator.yaml", env_file="coordinator.env")
 profile = service.daemon.remote_profiles[0]
+composed = compose_config("pipeline.yaml")
+(work,) = composed.cfg.pipeline.stages
 receipt = prepare_managed_run(
     service,
-    compose_config("pipeline.yaml"),
+    composed,
     "remote-lifecycle",
     execution_requirements={
-        "work": ExecutionRequirement(
+        work.name: ExecutionRequirement(
             profile.project_fingerprint,
             profile.environment_fingerprint,
             profile.executor_fingerprint,

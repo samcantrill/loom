@@ -2515,7 +2515,7 @@ def test_reuse_only_plan_completes_from_planned_without_new_attempt(
     run_uri = path_to_run_uri(service.daemon.run_store_root / "reusable")
     store.create_run(run_uri)
     composed = compose_config(tmp_path / "projects" / "pipeline.yaml")
-    pipeline = PipelineSpec.from_config(composed.resolved["pipeline"])
+    pipeline = PipelineSpec.from_config(composed.cfg.pipeline)
     stage = pipeline.get_stage("produce")
     artifacts = LocalArtifactStore(store.local_artifact_root(run_uri))
     output = artifacts.save(

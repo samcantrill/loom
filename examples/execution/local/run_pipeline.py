@@ -44,9 +44,8 @@ def main() -> None:
         run_root, authority_store=SQLitePerRunAuthorityStore()
     )
     saved = ExecutionPlan.from_dict(store.read_plan(admission.run_uri))
-    spec = parse_pipeline_config(
-        compose_config(HERE / "pipeline.yaml").resolved["pipeline"]
-    )
+    cfg = compose_config(HERE / "pipeline.yaml").cfg
+    spec = parse_pipeline_config(cfg.pipeline)
     artifacts = LocalArtifactStore(store.local_artifact_root(admission.run_uri))
 
     def inspect_plan():
