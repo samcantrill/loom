@@ -271,6 +271,7 @@ def main() -> None:
 
         # A pending work poll keeps the supervisor alive across an interrupt.
         # Drain the restarted session before stopping this disposable deployment.
+        teardown_id = "example-remote-teardown"
         restarted = recorder.cli(
             "queue", "daemon-agent", "--endpoint", str(endpoint), "machine-B"
         )
@@ -279,7 +280,7 @@ def main() -> None:
             endpoint,
             restarted,
             coordinator_id=str(status["coordinator_id"]),
-            operation_id="example-remote-teardown",
+            operation_id=teardown_id,
             reason="example-complete",
         )
     finally:
@@ -309,7 +310,7 @@ def main() -> None:
         io_probe="PASS",
         coordinator_id=status["coordinator_id"],
         agent_id="machine-B",
-        final_operation="example-remote-resume",
+        final_operation=teardown_id,
         run_uri=receipt.run_uri,
         result=completed["state"],
         foreground_stop_returncode=stopped_returncode,

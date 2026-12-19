@@ -182,7 +182,7 @@ def test_managed_remote_operations_manifest_claims_match_journey() -> None:
         root = Path(journey["root"])
         assert journey["authenticated"] is True
         assert journey["agent_id"] == "machine-B"
-        assert journey["final_operation"] == "example-remote-resume"
+        assert journey["final_operation"] == "example-remote-teardown"
         assert journey["io_probe"] == "PASS"
         assert journey["result"] == "SUCCEEDED"
         assert journey["foreground_stop_returncode"] == 0
