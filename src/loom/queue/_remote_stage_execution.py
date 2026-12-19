@@ -9,8 +9,13 @@ not make worker-local diagnostic files a dependency of coordinator inspection.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from .shared_execution import (
+    SHARED_EXECUTION_SCOPE, assignment_scope, require_binding_locations, require_bindings,
+    validate_workload,
+)
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 import base64
 import hashlib
 import json
@@ -19,9 +24,11 @@ from pathlib import Path
 import sqlite3
 import stat
 import tempfile
-from typing import TYPE_CHECKING, cast
+from uuid import uuid4
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
+    from .slurm_ready_stage import SlurmStageDelivery
     from .preparation import PreparationChildInput
     from .resident_readiness import (
         ResidentReadinessRequirements,
@@ -29,6 +36,10 @@ if TYPE_CHECKING:
     )
 
 from loom.artifacts import ArtifactRef
+from loom._sqlite_inspection import inspect_sqlite_database
+from loom._sqlite_policy import SQLitePolicy, connect_existing, initialize_database
+from loom.pipeline.stores.errors import ArtifactStoreError
+from loom.pipeline.stores.shared_artifacts import SHARED_PUBLICATION, binding as _artifact_shared_binding, admits_budgets, file_identity, verify_ref
 from loom.io.uris import uri_to_path
 from loom.pipeline.execution.models import (
     ExecutionFailure,
@@ -62,14 +73,31 @@ from ._agent_process_supervisor import (
     _launch_from_value,
     _preparation_root_bindings,
 )
+from ._phase_timing import log_phases, observe_phases, phase
 from .errors import QueueConflictError, QueueServiceError
+from .submitted_execution import (
+    SELECTED_INPUT_WORKER_CONTRACT,
+    SUBMITTED_EXECUTION_SCOPE,
+    SubmittedContainerCapability,
+    SubmittedContainerExecution,
+    assignment_binding,
+)
 
 
-RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION = 4
-REMOTE_EXECUTION_CAPABILITY = "remote-stage-execution-v3"
+RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION = 6
+REMOTE_EXECUTION_REPORT_SCHEMA_VERSION = 6
+REMOTE_EXECUTION_CAPABILITY = "remote-stage-execution-v4"
 REGULAR_FILE_RELAY_CAPABILITY = "regular-file-relay-v1"
 MAX_TRANSFER_BYTES = 64 * 1024 * 1024
 TRANSFER_CHUNK_BYTES = 32 * 1024
+
+
+class _PreparationReportRetentionError(QueueConflictError):
+    """A contained native worker produced an unusable preparation closure."""
+
+
+class _RemoteTransferLimitError(QueueConflictError):
+    """A regular producer output is definitively larger than its byte bound."""
 
 
 def _identifier(value: object, field: str) -> str:
@@ -109,6 +137,15 @@ def _opaque_identity(value: object, field: str) -> str:
     return value
 
 
+
+def shared_binding(metadata: Mapping[str, PlainData]) -> dict[str, PlainData] | None:
+    if not isinstance(metadata, Mapping):
+        raise QueueServiceError("shared artifact metadata must be a mapping")
+    try:
+        return _artifact_shared_binding(metadata)
+    except ArtifactStoreError as exc:
+        raise QueueServiceError(str(exc)) from exc
+
 def _bounded_size(value: object) -> int:
     if (
         isinstance(value, bool)
@@ -128,8 +165,14 @@ class ResidentProfileDescriptor:
     project_fingerprint: str
     environment_fingerprint: str
     executor_fingerprint: str
+    shared_roots: Mapping[str, PlainData] = field(default_factory=dict, compare=True, hash=False)
+    action_reuse_qualified: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.action_reuse_qualified) is not bool:
+            raise QueueServiceError("action reuse qualification must be boolean")
+        from .shared_execution import qualified_roots
+        object.__setattr__(self, "shared_roots", qualified_roots(self.shared_roots))
         for name in (
             "profile_id",
             "revision",
@@ -146,6 +189,8 @@ class ResidentProfileDescriptor:
             "project_fingerprint": self.project_fingerprint,
             "environment_fingerprint": self.environment_fingerprint,
             "executor_fingerprint": self.executor_fingerprint,
+            **({"shared_roots": thaw_plain_data(self.shared_roots)} if self.shared_roots else {}),
+            **({"action_reuse_qualified": True} if self.action_reuse_qualified else {}),
         }
 
     @property
@@ -156,7 +201,7 @@ class ResidentProfileDescriptor:
 
     @classmethod
     def from_dict(cls, value: object) -> "ResidentProfileDescriptor":
-        if not isinstance(value, Mapping) or set(value) != {
+        if not isinstance(value, Mapping) or set(value) - {"shared_roots", "action_reuse_qualified"} != {
             "profile_id",
             "revision",
             "project_fingerprint",
@@ -170,7 +215,19 @@ class ResidentProfileDescriptor:
             cast(str, value["project_fingerprint"]),
             cast(str, value["environment_fingerprint"]),
             cast(str, value["executor_fingerprint"]),
+            cast(Mapping[str, PlainData], value.get("shared_roots", {})),
+            cast(bool, value.get("action_reuse_qualified", False)),
         )
+
+
+def _execution_descriptor_from_dict(value: object) -> ResidentProfileDescriptor | SubmittedContainerCapability:
+    if isinstance(value, Mapping) and value.get("kind") == "submitted_container":
+        return SubmittedContainerCapability.from_dict(value)
+    return ResidentProfileDescriptor.from_dict(value)
+
+
+def _execution_target_id(value: ResidentProfileDescriptor | SubmittedContainerCapability) -> str:
+    return value.policy_id if isinstance(value, SubmittedContainerCapability) else value.profile_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,10 +503,20 @@ class ResidentExecutionProfile:
     readiness_result: "ResidentReadinessResult | None" = None
     preparation_shared_roots: Mapping[str, Path] = field(default_factory=dict)
     container: Mapping[str, PlainData] | None = None
+    shared_roots: Mapping[str, PlainData] = field(default_factory=dict)
+    temporary_mounts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.descriptor, ResidentProfileDescriptor):
+            raise QueueServiceError("resident execution descriptor is invalid")
+        from .shared_execution import root_bindings, qualifications
+        roots = root_bindings(self.shared_roots)
+        object.__setattr__(self, "shared_roots", roots)
+        object.__setattr__(self, "descriptor", replace(self.descriptor, shared_roots=qualifications(roots)))
         from ._container_worker import container_binding
         object.__setattr__(self, "container", container_binding(self.container))
+        from ._temporary_storage import temporary_mount_targets
+        object.__setattr__(self, "temporary_mounts", temporary_mount_targets(self.temporary_mounts, self.container))
         if self.container is not None:
             options = cast(Mapping[str, PlainData], self.container["options"])
             if not Path(str(options["command"])).is_file():
@@ -460,8 +527,6 @@ class ResidentExecutionProfile:
                 if not Path(str(image["reference"])).is_file():
                     raise QueueServiceError("resident container image is unavailable")
 
-        if not isinstance(self.descriptor, ResidentProfileDescriptor):
-            raise QueueServiceError("resident execution descriptor is invalid")
         project_root = Path(self.project_root).resolve()
         # Preserve the executable entry path: virtual-environment Python
         # launchers are commonly symlinks whose spelling selects the venv.
@@ -525,6 +590,7 @@ class ResidentExecutionProfile:
     def launch_profile(self) -> ResidentWorkerLaunchProfile:
         """The immutable process-launch binding, separate from capacity."""
         return ResidentWorkerLaunchProfile(
+            storage_mount_version=2,
             container=self.container,
             project_root=self.project_root,
             python_executable=self.python_executable,
@@ -532,6 +598,8 @@ class ResidentExecutionProfile:
             environment=self.environment,
             readiness_identity=self.readiness_identity,
             preparation_shared_roots=self.preparation_shared_roots,
+            shared_roots=self.shared_roots,
+            temporary_mounts=self.temporary_mounts,
         )
 
 
@@ -567,7 +635,10 @@ class _RemoteArtifact:
             _identifier(value, name)
         _opaque_identity(self.artifact_id, "artifact_id")
         _digest(self.digest)
-        _bounded_size(self.size_bytes)
+        if shared_binding(self.metadata) is None:
+            _bounded_size(self.size_bytes)
+        elif type(self.size_bytes) is not int or self.size_bytes < 0:
+            raise QueueServiceError("shared artifact size must be nonnegative")
         if self.codec_key is not None:
             _identifier(self.codec_key, "codec_key")
         if (
@@ -597,10 +668,23 @@ class _RemoteArtifact:
             if source.is_symlink():
                 raise QueueConflictError("remote transfer source is a link")
             path = source.resolve(strict=True)
+            publication = shared_binding(ref.metadata)
+            if publication is not None:
+                verify_ref(ref, path)
+                if publication["schema_version"] == 2 and ref.checksum is not None:
+                    size, digest = path.stat().st_size, ref.checksum.removeprefix("sha256:")
+                else:
+                    size, digest = file_identity(path)
+                if ref.checksum is not None and ref.checksum != f"sha256:{digest}":
+                    raise QueueConflictError("shared input checksum conflicts with its bytes")
+                return (cls(transfer_id=transfer_id, logical_name=logical_name, digest=digest, size_bytes=size,
+                    artifact_id=ref.artifact_id, artifact_type=ref.artifact_type, codec_key=ref.codec_key,
+                    artifact_schema_version=ref.schema_version, fingerprint=ref.fingerprint,
+                    producer_stage=ref.producer_stage, created_at=ref.created_at, metadata=ref.metadata), path)
             data = _read_regular_file_bytes(path)
-        except (OSError, QueueConflictError) as exc:
+        except (OSError, QueueConflictError, ArtifactStoreError) as exc:
             raise QueueServiceError(
-                "remote execution supports local regular-file inputs only"
+                "shared input closure integrity is unavailable or conflicting" if shared_binding(ref.metadata) is not None else "remote execution supports local regular-file inputs only"
             ) from exc
         digest = hashlib.sha256(data).hexdigest()
         if ref.checksum is not None and ref.checksum != f"sha256:{digest}":
@@ -744,6 +828,174 @@ def _claim_from_dict(value: object) -> ResourceClaim:
     return claim
 
 
+def _assignment_input_path(workspace_root: Path, logical_name: str) -> Path:
+    """Locate the primary file inside one isolated assignment input directory."""
+    return workspace_root / "inputs" / _identifier(logical_name, "logical_name") / ".loom-primary.artifact"
+
+
+def _preparation_worker_context(
+    request: _ResidentAssignmentBundle | SlurmStageDelivery,
+    launch_profile: ResidentWorkerLaunchProfile, workspace_root: Path,
+    *, input_path: Callable[[str], Path] | None = None,
+) -> Mapping[str, PlainData] | None:
+    """Materialize the fixed preparation child's admitted artifacts and capture."""
+    preparation = request.preparation_input
+    if preparation is None:
+        return None
+    # Resident payloads have an isolated directory and primary file; Slurm's
+    # native relay retains its flat input layout. The workspace owns that path.
+    if input_path is None:
+        def resident_input_path(name: str) -> Path:
+            return _assignment_input_path(workspace_root, name)
+        input_path = resident_input_path
+    from .preparation import SharedInputReceipt, _require_local_binding
+
+    _require_local_binding(preparation.local_scope, launch_profile)
+    from .preparation import PREPARATION_CONTEXT_SCHEMA_VERSION, _scope_data
+
+    purpose: dict[str, PlainData] = {"kind": "generic"}
+    if preparation.project_preparation is not None:
+        purpose = {"kind": "project", "binding": dict(preparation.project_preparation)}
+    context: dict[str, PlainData] = {
+        "schema_version": 7 if preparation.execution is not None else PREPARATION_CONTEXT_SCHEMA_VERSION,
+        **preparation.execution_data(),
+        "scope": _scope_data(preparation.local_scope, preparation.shared_scope),
+        "purpose": purpose,
+    }
+    candidate_report = next((item for item in request.inputs if item.logical_name == "candidate_project_report"), None)
+    if candidate_report is not None:
+        from ._shared_publication import resolve_input
+        from .shared_execution import execution_roots
+        path = input_path(candidate_report.logical_name)
+        if shared_binding(candidate_report.metadata) is not None:
+            path = resolve_input(candidate_report, execution_roots(launch_profile.shared_roots, container=launch_profile.container is not None))
+        purpose["candidate_project_report"] = candidate_report.local_ref(path).to_dict()
+    if preparation.action_verification is not None:
+        from ._shared_publication import resolve_input
+        from .shared_execution import execution_roots
+
+        artifacts = {}
+        reports = {}
+        for item in request.inputs:
+            prefix = _ACTION_PROJECT_INPUT_PREFIX if item.logical_name.startswith(_ACTION_PROJECT_INPUT_PREFIX) else _ACTION_RESULT_INPUT_PREFIX
+            if not item.logical_name.startswith(prefix):
+                continue
+            path = input_path(item.logical_name)
+            if shared_binding(item.metadata) is not None:
+                path = resolve_input(item, execution_roots(launch_profile.shared_roots, container=launch_profile.container is not None))
+            destination = reports if prefix == _ACTION_PROJECT_INPUT_PREFIX else artifacts
+            destination[item.logical_name.removeprefix(prefix)] = item.local_ref(path).to_dict()
+        purpose["kind"] = "verify_result"
+        purpose["artifacts"] = artifacts
+        purpose["project_reports"] = reports
+    if not isinstance(preparation.input_receipt, SharedInputReceipt):
+        from .preparation import resolve_staged_input
+        directory = resolve_staged_input(
+            preparation.input_receipt,
+            archive_path=input_path(_PREPARATION_ARCHIVE_INPUT),
+            workspace_root=workspace_root,
+        )
+        assert directory is not None
+        context["input"] = {"kind": "staged", "directory": str(directory)}
+        return context
+    from .shared_execution import _preparation_input_roots
+    context["input"] = {"kind": "shared", "roots": _preparation_input_roots(launch_profile, preparation)}
+    return context
+
+
+def _validate_remote_interface(
+    fingerprint: Mapping[str, PlainData], metadata: Mapping[str, PlainData],
+    inputs: tuple[_RemoteArtifact, ...], declared_outputs: tuple[str, ...],
+) -> tuple[tuple[_RemoteArtifact, ...], tuple[str, ...]]:
+    """Validate the scientific interface plus its admitted auxiliary artifacts."""
+    fingerprint_record = StageFingerprintRecord.from_dict(fingerprint)
+    inputs = tuple(inputs)
+    outputs = tuple(
+        _identifier(name, "declared output") for name in declared_outputs
+    )
+    if (
+        any(not isinstance(item, _RemoteArtifact) for item in inputs)
+        or len(inputs) > 32 + len(_preparation_verification_refs(fingerprint)) + ("loom.project_report" in metadata)
+        or len({item.logical_name for item in inputs}) != len(inputs)
+    ):
+        raise QueueServiceError("resident input logical names must be unique")
+    if sum(item.size_bytes for item in inputs if shared_binding(item.metadata) is None) > MAX_TRANSFER_BYTES:
+        raise QueueServiceError(
+            "resident assignment inputs exceed the configured bound"
+        )
+    if len(outputs) > 32 or len(set(outputs)) != len(outputs):
+        raise QueueServiceError("resident output names must be unique")
+    expected_inputs = set(fingerprint_record.payload.declared_inputs)
+    from loom.pipeline._project_contracts import REPORT
+    if REPORT in metadata:
+        name = "loom_project_report"
+        if name in expected_inputs:
+            raise QueueConflictError("project report input name is reserved")
+        expected_inputs.add(name)
+        reference = ArtifactRef.from_dict(thaw_plain_data(metadata[REPORT]))
+        transferred = next((item for item in inputs if item.logical_name == name), None)
+        if transferred is None or replace(transferred.local_ref(Path("/")), uri=reference.uri) != reference:
+            raise QueueConflictError("project report input differs from its admitted reference")
+    archive = _preparation_archive(fingerprint)
+    if archive is not None:
+        if _PREPARATION_ARCHIVE_INPUT in expected_inputs:
+            raise QueueConflictError("preparation archive input name is reserved")
+        expected_inputs.add(_PREPARATION_ARCHIVE_INPUT)
+        transferred = next(
+            (item for item in inputs if item.logical_name == _PREPARATION_ARCHIVE_INPUT),
+            None,
+        )
+        if (transferred is None or transferred.artifact_id != archive.artifact_id
+            or f"sha256:{transferred.digest}" != archive.checksum):
+            raise QueueConflictError("preparation archive conflicts with its retained input")
+    for name, ref in _preparation_verification_refs(fingerprint).items():
+        if name in expected_inputs:
+            raise QueueConflictError("action verification input name is reserved")
+        expected_inputs.add(name)
+        transferred = next((item for item in inputs if item.logical_name == name), None)
+        if transferred is None:
+            raise QueueConflictError("action verification input is missing")
+        projected = replace(transferred.local_ref(Path("/")), uri=ref.uri).to_dict()
+        if projected != ref.to_dict():
+            raise QueueConflictError("action verification input differs from the original result")
+    if set(item.logical_name for item in inputs) != expected_inputs or set(outputs) != set(fingerprint_record.payload.declared_outputs):
+        raise QueueConflictError(
+            "resident stage interface conflicts with its fingerprint"
+        )
+    return inputs, outputs
+
+
+def _remote_worker_metadata(
+    worker_request: StageWorkerRequest, environment_fingerprint: str,
+) -> dict[str, PlainData]:
+    """Carry admitted project/report/execution identity across a worker boundary."""
+    safe_metadata: dict[str, PlainData] = {key: worker_request.metadata[key]
+        for key in ("loom.project_contract", "loom.project_contract_capture", "loom.project_report", "loom.execution_binding", "attempt_input_evidence")
+        if key in worker_request.metadata}
+    from loom.pipeline._project_contracts import REPORT
+    if REPORT in safe_metadata:
+        reference = ArtifactRef.from_dict(thaw_plain_data(safe_metadata[REPORT]))
+        publication = shared_binding(reference.metadata)
+        if publication is None:
+            raise QueueConflictError("remote project report requires shared publication")
+        safe_metadata[REPORT] = replace(reference, uri=(
+            f"loom-shared://{publication['root_id']}/{publication['tree']}/{publication['primary']}"
+        )).to_dict()
+    from ._execution_binding import execution_binding
+    from loom.pipeline._project_contracts import EXECUTION
+    if EXECUTION not in safe_metadata:
+        safe_metadata[EXECUTION] = execution_binding(worker_request, environment_fingerprint)
+    if "stage_resources" in worker_request.metadata:
+        safe_metadata["stage_resources"] = worker_request.metadata[
+            "stage_resources"
+        ]
+    if "resource_selection" in worker_request.metadata:
+        safe_metadata["resource_selection"] = worker_request.metadata[
+            "resource_selection"
+        ]
+    return safe_metadata
+
+
 @dataclass(frozen=True, slots=True)
 class _ResidentAssignmentBundle:
     """Shared resident request; remote transports enforce path-free semantics."""
@@ -755,7 +1007,7 @@ class _ResidentAssignmentBundle:
     attempt_id: str
     offer_id: str
     claim_id: str
-    profile: ResidentProfileDescriptor
+    profile: ResidentProfileDescriptor | SubmittedContainerCapability
     prepared_at: str
     executor_name: str
     fingerprint: Mapping[str, PlainData]
@@ -768,7 +1020,7 @@ class _ResidentAssignmentBundle:
     schema_version: int = RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if self.schema_version != RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION:
+        if type(self.schema_version) is not int or self.schema_version != RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION:
             raise QueueServiceError("resident assignment bundle schema is unsupported")
         for name in (
             "assignment_id",
@@ -787,7 +1039,7 @@ class _ResidentAssignmentBundle:
             or self.attempt < 1
         ):
             raise QueueServiceError("attempt is invalid")
-        if not isinstance(self.profile, ResidentProfileDescriptor):
+        if not isinstance(self.profile, (ResidentProfileDescriptor, SubmittedContainerCapability)):
             raise QueueServiceError("resident assignment profile is invalid")
         fingerprint = freeze_plain_data(self.fingerprint, path="remote fingerprint")
         runtime = freeze_plain_data(self.resolved_runtime, path="remote runtime")
@@ -809,51 +1061,41 @@ class _ResidentAssignmentBundle:
             raise QueueConflictError(
                 "resident stage fingerprint conflicts with its assignment"
             )
+        from loom.pipeline._project_contracts import EXECUTION, validate_worker_metadata
+        validate_worker_metadata(metadata, node=self.stage_name, attempt=self.attempt, fingerprint=fingerprint_record)
+        if EXECUTION in metadata and cast(Mapping[str, PlainData], metadata[EXECUTION])["environment_fingerprint"] != self.profile.environment_fingerprint:
+            raise QueueConflictError("execution binding installation conflicts")
         object.__setattr__(self, "fingerprint", fingerprint)
         object.__setattr__(self, "resolved_runtime", runtime)
         object.__setattr__(self, "worker_metadata", metadata)
+        submitted = assignment_binding(fingerprint)
+        if isinstance(self.profile, SubmittedContainerCapability):
+            if submitted is None or submitted[1] != self.profile:
+                raise QueueConflictError("submitted assignment policy differs from its workload binding")
+        elif submitted is not None:
+            raise QueueConflictError("submitted assignment cannot use an installed profile")
+        if submitted is not None and assignment_scope(fingerprint) is None:
+            raise QueueServiceError("submitted containers require shared execution scope")
+        assignment_scope(fingerprint)
+        from ._shared_recovery import validate_wire
+        validate_wire(self)
         preparation = _preparation_input_from_fingerprint(fingerprint)
         if (
             preparation is not None
-            and dict(preparation.profile_descriptor) != self.profile.to_dict()
+            and (
+                (preparation.execution is None and preparation.profile_descriptor != self.profile.to_dict())
+                or (preparation.execution is not None and (
+                    submitted is None or submitted != (preparation.execution, preparation.container_capability)
+                ))
+            )
         ):
             raise QueueConflictError(
                 "preparation assignment does not use the selected resident profile"
             )
-        inputs = tuple(self.inputs)
-        outputs = tuple(
-            _identifier(name, "declared output") for name in self.declared_outputs
+        inputs, outputs = _validate_remote_interface(
+            fingerprint, metadata, self.inputs, self.declared_outputs,
         )
         claims = tuple(self.claims)
-        if (
-            any(not isinstance(item, _RemoteArtifact) for item in inputs)
-            or len(inputs) > 32
-            or len({item.logical_name for item in inputs}) != len(inputs)
-        ):
-            raise QueueServiceError("resident input logical names must be unique")
-        if sum(item.size_bytes for item in inputs) > MAX_TRANSFER_BYTES:
-            raise QueueServiceError(
-                "resident assignment inputs exceed the configured bound"
-            )
-        if len(outputs) > 32 or len(set(outputs)) != len(outputs):
-            raise QueueServiceError("resident output names must be unique")
-        expected_inputs = set(fingerprint_record.payload.declared_inputs)
-        archive = _preparation_archive(fingerprint)
-        if archive is not None:
-            if _PREPARATION_ARCHIVE_INPUT in expected_inputs:
-                raise QueueConflictError("preparation archive input name is reserved")
-            expected_inputs.add(_PREPARATION_ARCHIVE_INPUT)
-            transferred = next(
-                (item for item in inputs if item.logical_name == _PREPARATION_ARCHIVE_INPUT),
-                None,
-            )
-            if (transferred is None or transferred.artifact_id != archive.artifact_id
-                or f"sha256:{transferred.digest}" != archive.checksum):
-                raise QueueConflictError("preparation archive conflicts with its retained input")
-        if set(item.logical_name for item in inputs) != expected_inputs or set(outputs) != set(fingerprint_record.payload.declared_outputs):
-            raise QueueConflictError(
-                "resident stage interface conflicts with its fingerprint"
-            )
         if (
             any(not isinstance(item, ResourceClaim) for item in claims)
             or len(claims) > 8
@@ -897,6 +1139,11 @@ class _ResidentAssignmentBundle:
     def preparation_input(self) -> "PreparationChildInput | None":
         return _preparation_input_from_fingerprint(self.fingerprint)
 
+    @property
+    def submitted_execution(self) -> SubmittedContainerExecution | None:
+        binding = assignment_binding(self.fingerprint)
+        return None if binding is None else binding[0]
+
     @classmethod
     def from_worker_request(
         cls,
@@ -907,7 +1154,7 @@ class _ResidentAssignmentBundle:
         offer_id: str,
         claim_id: str,
         worker_request: StageWorkerRequest,
-        profile: ResidentProfileDescriptor,
+        profile: ResidentProfileDescriptor | SubmittedContainerCapability,
         inputs: tuple[_RemoteArtifact, ...],
         declared_outputs: tuple[str, ...],
         claims: tuple[ResourceClaim, ...],
@@ -917,15 +1164,23 @@ class _ResidentAssignmentBundle:
             raise QueueServiceError(
                 "resident work must start from a prepared worker request"
             )
-        safe_metadata: dict[str, PlainData] = {}
-        if "stage_resources" in worker_request.metadata:
-            safe_metadata["stage_resources"] = worker_request.metadata[
-                "stage_resources"
-            ]
-        if "resource_selection" in worker_request.metadata:
-            safe_metadata["resource_selection"] = worker_request.metadata[
-                "resource_selection"
-            ]
+        from .submitted_execution import SELECTED_INPUT_WORKER_CONTRACT
+
+        submitted = assignment_binding(cast(StageFingerprintRecord, worker_request.fingerprint).to_dict())
+        if submitted is not None and submitted[0].worker_contract == SELECTED_INPUT_WORKER_CONTRACT:
+            if not isinstance(profile, SubmittedContainerCapability) or not profile.permits(submitted[1]):
+                raise QueueConflictError("worker does not authorize retained input selection")
+            profile = submitted[1]
+        from loom.pipeline.stores.input_lineage import (
+            decode_bindings,
+            validate_worker_inputs,
+        )
+
+        validate_worker_inputs(
+            worker_request,
+            decode_bindings(worker_request.metadata.get("attempt_input_bindings")),
+        )
+        safe_metadata = _remote_worker_metadata(worker_request, profile.environment_fingerprint)
         return cls(
             assignment_id=assignment_id,
             stage_work_id=stage_work_id,
@@ -1000,7 +1255,7 @@ class _ResidentAssignmentBundle:
         }
         if not isinstance(value, Mapping) or set(value) != expected:
             raise QueueServiceError("resident assignment bundle is invalid")
-        if value.get("schema_version") != RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION:
+        if type(value.get("schema_version")) is not int or value["schema_version"] != RESIDENT_ASSIGNMENT_BUNDLE_SCHEMA_VERSION:
             raise QueueServiceError(
                 "resident assignment bundle schema is unsupported; finish or cancel "
                 "the saved work in its pinned environment and prepare a fresh identity"
@@ -1016,7 +1271,7 @@ class _ResidentAssignmentBundle:
                 field_value, (str, bytes)
             ):
                 raise QueueServiceError("resident assignment bundle is invalid")
-        return cls(
+        request = cls(
             assignment_id=cast(str, value["assignment_id"]),
             stage_work_id=cast(str, value["stage_work_id"]),
             stage_name=cast(str, value["stage_name"]),
@@ -1024,7 +1279,7 @@ class _ResidentAssignmentBundle:
             attempt_id=cast(str, value["attempt_id"]),
             offer_id=cast(str, value["offer_id"]),
             claim_id=cast(str, value["claim_id"]),
-            profile=ResidentProfileDescriptor.from_dict(value["profile"]),
+            profile=_execution_descriptor_from_dict(value["profile"]),
             prepared_at=cast(str, value["prepared_at"]),
             executor_name=cast(str, value["executor_name"]),
             fingerprint=cast(Mapping[str, PlainData], value["fingerprint"]),
@@ -1039,6 +1294,7 @@ class _ResidentAssignmentBundle:
             ),
             schema_version=cast(int, value["schema_version"]),
         )
+        return request
 
     @classmethod
     def from_remote_dict(cls, value: object) -> "_ResidentAssignmentBundle":
@@ -1062,6 +1318,7 @@ class _RemoteOutputArtifact:
     producer_stage: str | None
     created_at: str | None
     metadata: Mapping[str, PlainData] = field(default_factory=dict)
+    preparation_report_transfer: Mapping[str, PlainData] | None = None
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -1072,7 +1329,10 @@ class _RemoteOutputArtifact:
             _identifier(value, name)
         _opaque_identity(self.artifact_id, "artifact_id")
         _digest(self.digest)
-        _bounded_size(self.size_bytes)
+        if shared_binding(self.metadata) is None:
+            _bounded_size(self.size_bytes)
+        elif type(self.size_bytes) is not int or self.size_bytes < 0:
+            raise QueueServiceError("shared artifact size must be nonnegative")
         if self.codec_key is not None:
             _identifier(self.codec_key, "codec_key")
         if (
@@ -1094,6 +1354,12 @@ class _RemoteOutputArtifact:
             raise QueueServiceError("remote output artifact metadata is invalid")
         _reject_path_bearing_data(metadata, "output artifact metadata")
         object.__setattr__(self, "metadata", metadata)
+        if self.preparation_report_transfer is not None:
+            from ._preparation_report_transfer import header
+            if self.logical_name != "report" or self.artifact_type != "json" or self.codec_key != "json.v1" or self.artifact_schema_version != 1 or shared_binding(self.metadata) is not None:
+                raise QueueServiceError("preparation transfer descriptor role is invalid")
+            object.__setattr__(self, "preparation_report_transfer", freeze_plain_data(header(self.preparation_report_transfer, self.size_bytes)))
+
 
     def to_dict(self) -> dict[str, PlainData]:
         return {
@@ -1108,6 +1374,7 @@ class _RemoteOutputArtifact:
             "fingerprint": self.fingerprint,
             "producer_stage": self.producer_stage,
             "created_at": self.created_at,
+            **({"preparation_report_transfer": thaw_plain_data(self.preparation_report_transfer)} if self.preparation_report_transfer is not None else {}),
             "metadata": thaw_plain_data(
                 self.metadata, path="remote output artifact metadata"
             ),
@@ -1115,7 +1382,7 @@ class _RemoteOutputArtifact:
 
     @classmethod
     def from_dict(cls, value: object) -> "_RemoteOutputArtifact":
-        if not isinstance(value, Mapping) or set(value) != {
+        if not isinstance(value, Mapping) or set(value) - {"preparation_report_transfer"} != {
             "transfer_id",
             "logical_name",
             "digest",
@@ -1130,6 +1397,8 @@ class _RemoteOutputArtifact:
             "metadata",
         }:
             raise QueueServiceError("remote output artifact is invalid")
+        if "preparation_report_transfer" in value and value["preparation_report_transfer"] is None:
+            raise QueueServiceError("preparation transfer header is missing")
         return cls(
             transfer_id=cast(str, value["transfer_id"]),
             logical_name=cast(str, value["logical_name"]),
@@ -1143,7 +1412,22 @@ class _RemoteOutputArtifact:
             producer_stage=cast(str | None, value["producer_stage"]),
             created_at=cast(str | None, value["created_at"]),
             metadata=cast(Mapping[str, PlainData], value["metadata"]),
+            preparation_report_transfer=cast(Mapping[str, PlainData] | None, value.get("preparation_report_transfer")),
         )
+
+
+    def local_ref(self, path: Path) -> ArtifactRef:
+        checksum = self.digest
+        if self.preparation_report_transfer is not None:
+            checksum = cast(str, cast(Mapping[str, PlainData], self.preparation_report_transfer["primary"])["digest"])
+        ref = ArtifactRef(artifact_id=self.artifact_id, uri=path.resolve().as_uri(),
+            artifact_type=self.artifact_type, codec_key=self.codec_key, schema_version=self.artifact_schema_version,
+            checksum=f"sha256:{checksum}", fingerprint=self.fingerprint, producer_stage=self.producer_stage,
+            created_at=self.created_at, metadata=self.metadata)
+        if self.preparation_report_transfer is not None:
+            from ._preparation_report_transfer import verify_pair
+            verify_pair(ref, path, self.preparation_report_transfer)
+        return ref
 
 
 @dataclass(frozen=True, slots=True)
@@ -1166,11 +1450,14 @@ class _RemoteExecutionReport:
     resource_controls: tuple[Mapping[str, PlainData], ...] | None = None
     process_created: bool | None = None
     executor_metadata: Mapping[str, PlainData] | None = None
-    schema_version: int = 1
+    output_kind: Literal["relay", "shared", "preparation_report"] = "relay"
+    schema_version: int = REMOTE_EXECUTION_REPORT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if type(self.schema_version) is not int or self.schema_version not in {1, 2, 3}:
+        if type(self.schema_version) is not int or self.schema_version != REMOTE_EXECUTION_REPORT_SCHEMA_VERSION:
             raise QueueServiceError("remote result schema is unsupported")
+        if self.output_kind not in ("relay", "shared", "preparation_report"):
+            raise QueueServiceError("remote result output kind is unsupported")
         for value, name in (
             (self.assignment_id, "assignment_id"),
             (self.stage_name, "stage_name"),
@@ -1198,11 +1485,16 @@ class _RemoteExecutionReport:
         if (
             len({item.logical_name for item in outputs}) != len(outputs)
             or len({item.transfer_id for item in outputs}) != len(outputs)
-            or sum(item.size_bytes for item in outputs) > MAX_TRANSFER_BYTES
+            or sum(item.size_bytes for item in outputs if shared_binding(item.metadata) is None) > MAX_TRANSFER_BYTES
         ):
             raise QueueServiceError("remote result output manifest is invalid")
         if self.status is not StageStatus.SUCCEEDED and outputs:
             raise QueueServiceError("failed remote result must not expose outputs")
+        if any(shared_binding(item.metadata) is not None for item in outputs) and self.output_kind != "shared":
+            raise QueueServiceError("shared output requires shared publication report capability")
+        marked = [item for item in outputs if item.preparation_report_transfer is not None]
+        if (marked and self.output_kind != "preparation_report") or (self.output_kind == "preparation_report" and (self.status is not StageStatus.SUCCEEDED or len(outputs) != 1 or len(marked) != 1 or outputs[0].logical_name != "report")):
+            raise QueueServiceError("preparation transfer remote report capability or role is invalid")
         object.__setattr__(self, "outputs", outputs)
         for value, name in (
             (self.failure_type, "failure_type"),
@@ -1210,10 +1502,7 @@ class _RemoteExecutionReport:
         ):
             if value is not None:
                 _identifier(value, name)
-        if self.message is not None and (
-            not isinstance(self.message, str)
-            or (self.schema_version == 1 and len(self.message) > 1024)
-        ):
+        if self.message is not None and not isinstance(self.message, str):
             raise QueueServiceError("remote failure message is invalid")
         if self.status is StageStatus.SUCCEEDED and any(
             value is not None
@@ -1245,32 +1534,16 @@ class _RemoteExecutionReport:
             isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int)
         ):
             raise QueueServiceError("remote result exit code is invalid")
-        if self.schema_version < 3 and self.executor_metadata is not None:
-            raise QueueServiceError(
-                "retained remote result cannot carry route metadata"
-            )
-        if self.schema_version == 3:
-            if not isinstance(self.executor_metadata, Mapping):
-                raise QueueServiceError("remote result route metadata is invalid")
-            object.__setattr__(
-                self,
-                "executor_metadata",
-                freeze_plain_data(
-                    redact_executor_metadata(self.executor_metadata, public=True),
-                    path="remote route metadata",
-                ),
-            )
-        if self.schema_version == 1:
-            if any(
-                value is not None
-                for value in (
-                    self.failure,
-                    self.resource_controls,
-                    self.process_created,
-                )
-            ):
-                raise QueueServiceError("legacy remote result carries current evidence")
-            return
+        if not isinstance(self.executor_metadata, Mapping):
+            raise QueueServiceError("remote result route metadata is invalid")
+        object.__setattr__(
+            self,
+            "executor_metadata",
+            freeze_plain_data(
+                redact_executor_metadata(self.executor_metadata, public=True),
+                path="remote route metadata",
+            ),
+        )
         failure = self.failure
         if failure is not None and not isinstance(failure, ExecutionFailure):
             raise QueueServiceError("remote result failure is invalid")
@@ -1313,27 +1586,25 @@ class _RemoteExecutionReport:
             "exception_type": self.exception_type,
             "exit_code": self.exit_code,
         }
-        if self.schema_version >= 2:
-            result.update(
-                {
-                    "failure": None if self.failure is None else self.failure.to_dict(),
-                    "resource_controls": (
-                        None
-                        if self.resource_controls is None
-                        else [dict(item) for item in self.resource_controls]
-                    ),
-                    "process_created": self.process_created,
-                }
-            )
-        if self.schema_version == 3:
-            result["executor_metadata"] = thaw_plain_data(
-                self.executor_metadata, path="remote route metadata"
-            )
+        result.update(
+            {
+                "output_kind": self.output_kind,
+                "failure": None if self.failure is None else self.failure.to_dict(),
+                "resource_controls": (
+                    None if self.resource_controls is None
+                    else [dict(item) for item in self.resource_controls]
+                ),
+                "process_created": self.process_created,
+                "executor_metadata": thaw_plain_data(
+                    self.executor_metadata, path="remote route metadata"
+                ),
+            }
+        )
         return result
 
     @classmethod
     def from_dict(cls, value: object) -> "_RemoteExecutionReport":
-        legacy = {
+        expected = {
             "schema_version",
             "assignment_id",
             "stage_name",
@@ -1348,21 +1619,14 @@ class _RemoteExecutionReport:
             "exception_type",
             "exit_code",
         }
-        current = legacy | {"failure", "resource_controls", "process_created"}
-        with_routes = current | {"executor_metadata"}
-        if not isinstance(value, Mapping) or set(value) not in (
-            legacy,
-            current,
-            with_routes,
-        ):
+        expected |= {"failure", "resource_controls", "process_created", "executor_metadata", "output_kind"}
+        if not isinstance(value, Mapping):
             raise QueueServiceError("remote execution report is invalid")
         schema_version = value.get("schema_version")
-        if schema_version == 1 and set(value) != legacy:
-            raise QueueServiceError("legacy remote execution report shape is invalid")
-        if schema_version == 2 and set(value) != current:
+        if type(schema_version) is not int or schema_version != REMOTE_EXECUTION_REPORT_SCHEMA_VERSION:
+            raise QueueServiceError("remote result schema is unsupported")
+        if set(value) != expected:
             raise QueueServiceError("remote execution report shape is invalid")
-        if schema_version == 3 and set(value) != with_routes:
-            raise QueueServiceError("remote route report shape is invalid")
         outputs = value["outputs"]
         if not isinstance(outputs, Sequence) or isinstance(outputs, (str, bytes)):
             raise QueueServiceError("remote execution report is invalid")
@@ -1381,69 +1645,180 @@ class _RemoteExecutionReport:
             exit_code=cast(int | None, value["exit_code"]),
             failure=(
                 None
-                if value.get("failure") is None
+                if value["failure"] is None
                 else ExecutionFailure.from_dict(value["failure"])
             ),
             resource_controls=(
                 None
-                if value.get("resource_controls") is None
+                if value["resource_controls"] is None
                 else tuple(
                     cast(Sequence[Mapping[str, PlainData]], value["resource_controls"])
                 )
             ),
-            process_created=cast(bool | None, value.get("process_created")),
+            process_created=cast(bool | None, value["process_created"]),
             executor_metadata=cast(
-                Mapping[str, PlainData] | None, value.get("executor_metadata")
+                Mapping[str, PlainData] | None, value["executor_metadata"]
             ),
-            schema_version=cast(int, schema_version),
+            output_kind=cast(Literal["relay", "shared", "preparation_report"], value["output_kind"]),
+            schema_version=schema_version,
         )
+
+
+def _require_current_workspace_path(root: Path) -> None:
+    retired = root / "remote.sqlite"
+    if retired.exists() or retired.is_symlink():
+        raise QueueServiceError("resident assignment workspace layout is unsupported")
+
+
+def _require_resident_workspace_schema(
+    conn: sqlite3.Connection,
+) -> tuple[SQLitePolicy | None, Literal["best_effort", "strict"]]:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, 1):
+        raise QueueServiceError("resident assignment workspace schema is unsupported")
+    expected = {
+        "request": {
+            "singleton", "value_json", "state", "fence", "process_execution_id",
+            "process_id", "supervisor_launch_json", "result_json",
+        },
+        "transfers": {
+            "transfer_id", "logical_name", "digest", "size_bytes", "direction",
+            "received_bytes", "finalized", "descriptor_json",
+        },
+        "events": {"sequence", "event_id", "payload_json", "acknowledged"},
+    }
+    if version == 1:
+        expected["storage_policy"] = {"singleton", "value_json"}
+    tables = {
+        str(row[0]) for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    if tables != set(expected) or any(
+        {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")} != columns
+        for table, columns in expected.items()
+    ):
+        raise QueueServiceError("resident assignment workspace schema is unsupported")
+    if version == 0:
+        return None, "best_effort"
+    row = conn.execute(
+        "SELECT value_json FROM storage_policy WHERE singleton = 1"
+    ).fetchone()
+    try:
+        value = json.loads(row[0]) if row is not None else None
+        if not isinstance(value, dict) or set(value) != {
+            "journal_mode", "synchronous", "busy_timeout_ms", "durable_files",
+        }:
+            raise ValueError("missing workspace policy")
+        durability = value.pop("durable_files")
+        if durability not in ("best_effort", "strict"):
+            raise ValueError("invalid workspace file durability")
+        return SQLitePolicy(**value), durability
+    except (TypeError, ValueError) as exc:
+        raise QueueServiceError("resident assignment storage policy is invalid") from exc
 
 
 class _ResidentAssignmentWorkspace:
     """Agent-owned durable request, byte, start, result, and outbox gate."""
 
-    def __init__(self, agent_root: Path, assignment_id: str) -> None:
+    def __init__(
+        self, agent_root: Path, assignment_id: str, *,
+        sqlite_policy: SQLitePolicy | None = None,
+        durable_files: Literal["best_effort", "strict"] | None = None,
+        _allow_initialize: bool | None = None,
+    ) -> None:
         _identifier(assignment_id, "assignment_id")
+        if durable_files not in (None, "best_effort", "strict"):
+            raise QueueServiceError("resident assignment file durability is invalid")
         root = Path(agent_root).resolve()
         self.root = root / "assignments" / assignment_id
+        _require_current_workspace_path(self.root)
+        self._db = self.root / "resident.sqlite"
+        self._sqlite_policy = sqlite_policy
+        self.durable_files: Literal["best_effort", "strict"] = durable_files or "best_effort"
+        if self._db.exists():
+            with inspect_sqlite_database(self._db) as conn:
+                retained = _require_resident_workspace_schema(conn)
+            if sqlite_policy is not None and retained != (sqlite_policy, self.durable_files):
+                raise QueueConflictError("resident assignment storage policy conflicts")
+            self._sqlite_policy, self.durable_files = retained
+            self.root.chmod(0o700)
+            self._db.chmod(0o600)
+            return
+        if _allow_initialize is False or (
+            sqlite_policy is not None and _allow_initialize is not True
+        ):
+            raise QueueServiceError("resident assignment workspace is missing")
         self.root.mkdir(parents=True, exist_ok=True)
         self.root.chmod(0o700)
-        self._db = self.root / "resident.sqlite"
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS request (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-                    value_json TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    fence TEXT,
-                    process_execution_id TEXT,
-                    process_id INTEGER,
-                    supervisor_launch_json TEXT,
-                    result_json TEXT
-                );
-                CREATE TABLE IF NOT EXISTS transfers (
-                    transfer_id TEXT PRIMARY KEY,
-                    logical_name TEXT NOT NULL,
-                    digest TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    direction TEXT NOT NULL,
-                    received_bytes INTEGER NOT NULL DEFAULT 0,
-                    finalized INTEGER NOT NULL DEFAULT 0,
-                    descriptor_json TEXT
-                );
-                CREATE TABLE IF NOT EXISTS events (
-                    sequence INTEGER PRIMARY KEY,
-                    event_id TEXT UNIQUE NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    acknowledged INTEGER NOT NULL DEFAULT 0
-                );
-                """
-            )
+        with self._connect(initialize=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchone():
+                self._initialize(conn)
+                if sqlite_policy is not None:
+                    conn.execute(
+                        "CREATE TABLE storage_policy ("
+                        "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), "
+                        "value_json TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "INSERT INTO storage_policy VALUES (1, ?)",
+                        (_canonical_json({
+                            **asdict(sqlite_policy), "durable_files": self.durable_files,
+                        }),),
+                    )
+                    conn.execute("PRAGMA user_version = 1")
+            if _require_resident_workspace_schema(conn) != (sqlite_policy, self.durable_files):
+                raise QueueConflictError("resident assignment storage policy conflicts")
         self._db.chmod(0o600)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db)
+    @staticmethod
+    def _initialize(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE request (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                value_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                fence TEXT,
+                process_execution_id TEXT,
+                process_id INTEGER,
+                supervisor_launch_json TEXT,
+                result_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE transfers (
+                transfer_id TEXT PRIMARY KEY,
+                logical_name TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                received_bytes INTEGER NOT NULL DEFAULT 0,
+                finalized INTEGER NOT NULL DEFAULT 0,
+                descriptor_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE events (
+                sequence INTEGER PRIMARY KEY,
+                event_id TEXT UNIQUE NOT NULL,
+                payload_json TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+
+    def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:
+        if self._sqlite_policy is None:
+            conn = sqlite3.connect(self._db)
+        else:
+            connect = initialize_database if initialize else connect_existing
+            conn = connect(self._db, policy=self._sqlite_policy, isolation_level="")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -1459,7 +1834,7 @@ class _ResidentAssignmentWorkspace:
     def input_path(self, logical_name: str) -> Path:
         """Return the assignment-owned primary path for one input payload."""
 
-        return self.input_root(logical_name) / ".loom-primary.artifact"
+        return _assignment_input_path(self.root, logical_name)
 
     def has_request(self) -> bool:
         with self._connect() as conn:
@@ -1480,7 +1855,7 @@ class _ResidentAssignmentWorkspace:
         descriptor = (
             profile.descriptor
             if isinstance(profile, ResidentExecutionProfile)
-            else ResidentProfileDescriptor.from_dict(profile.descriptor)
+            else _execution_descriptor_from_dict(profile.descriptor)
         )
         if request.profile != descriptor:
             raise QueueConflictError(
@@ -1489,8 +1864,40 @@ class _ResidentAssignmentWorkspace:
         from .preparation import _require_local_binding
 
         launch_profile = profile.launch_profile if isinstance(profile, ResidentExecutionProfile) else profile
+        if request.submitted_execution != launch_profile.submitted_execution:
+            raise QueueConflictError("assignment image differs from its launch selection")
         _require_local_binding(_assignment_local_scope(request), launch_profile)
         encoded = _canonical_json(request.to_dict())
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM request WHERE singleton = 1"
+            ).fetchone()
+            if row is not None:
+                if str(row[0]) != encoded:
+                    raise QueueConflictError(
+                        "resident assignment bundle conflicts with durable state"
+                    )
+                return
+        shared = assignment_scope(request.fingerprint)
+        if shared is not None:
+            execution = request.submitted_execution
+            if execution is not None and execution.worker_contract == SELECTED_INPUT_WORKER_CONTRACT:
+                # The supervisor owns recursive validation before starting a new
+                # submitted worker. Delivery validates the admitted locations.
+                with observe_phases(log_phases), phase(
+                    "assignment_input_locations", operation_id=request.assignment_id,
+                ):
+                    require_binding_locations(shared, launch_profile.shared_roots)
+            else:
+                require_bindings(
+                    shared, launch_profile.shared_roots,
+                    submitted_execution=launch_profile.submitted_execution,
+                )
+        for item in request.inputs:
+            if shared_binding(item.metadata) is not None:
+                from ._shared_publication import resolve_input
+
+                resolve_input(item, launch_profile.shared_roots)
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT value_json FROM request WHERE singleton = 1"
@@ -1509,12 +1916,14 @@ class _ResidentAssignmentWorkspace:
             for item in request.inputs:
                 conn.execute(
                     "INSERT INTO transfers(transfer_id, logical_name, digest, "
-                    "size_bytes, direction) VALUES (?, ?, ?, ?, 'input')",
+                    "size_bytes, direction, received_bytes, finalized) VALUES (?, ?, ?, ?, 'input', ?, ?)",
                     (
                         item.transfer_id,
                         item.logical_name,
                         item.digest,
                         item.size_bytes,
+                        item.size_bytes if shared_binding(item.metadata) is not None else 0,
+                        int(shared_binding(item.metadata) is not None),
                     ),
                 )
 
@@ -1684,6 +2093,19 @@ class _ResidentAssignmentWorkspace:
         if scope is not None:
             launch = _launch_from_value(decoded)
             _require_local_binding(scope, launch.profile)
+        shared = assignment_scope(self.request().fingerprint)
+        if shared is not None:
+            from .shared_execution import qualified_roots
+
+            roots = _launch_from_value(decoded).profile.shared_roots
+            facts = {
+                alias: {key: item for key, item in cast(Mapping[str, PlainData], raw).items()
+                        if key != "host_path"}
+                for alias, raw in roots.items()
+            }
+            if any(qualified_roots(facts).get(alias) != raw
+                   for alias, raw in cast(Mapping[str, PlainData], shared["roots"]).items()):
+                raise QueueConflictError("supervisor launch shared scope conflicts")
         canonical = _canonical_json(decoded)
         with self._connect() as conn:
             row = conn.execute(
@@ -1700,17 +2122,80 @@ class _ResidentAssignmentWorkspace:
             )
 
     def supervisor_launch_json(self) -> str | None:
-        with self._connect() as conn:
+        return self.read_supervisor_launch_json(self.root.parent.parent, self.assignment_id)
+
+    def publication_binding(self) -> dict[str, Any]:
+        """Return the retained process owner for the shared publication protocol."""
+        value = self.supervisor_launch_json()
+        if value is None:
+            raise QueueConflictError("shared publication requires a retained launch")
+        return json.loads(value)
+
+    @staticmethod
+    def require_submitted_launch(launch: object) -> None:
+        """Join a new submitted launch to its durable assignment and granted fence."""
+        from ._agent_process_supervisor import ResidentWorkerLaunch, _launch_json
+
+        if not isinstance(launch, ResidentWorkerLaunch):
+            raise QueueServiceError("submitted launch is invalid")
+        request = _ResidentAssignmentWorkspace.read_request(launch.workspace_root)
+        if (
+            request.submitted_execution is None
+            or request.submitted_execution != launch.profile.submitted_execution
+            or request.profile.to_dict() != launch.profile.descriptor
+            or request.assignment_id != launch.assignment_id
+            or hashlib.sha256(_canonical_json(request.to_dict()).encode()).hexdigest()
+            != launch.bundle_digest
+        ):
+            raise QueueConflictError("submitted launch conflicts with retained assignment")
+        with inspect_sqlite_database(launch.workspace_root / "resident.sqlite") as conn:
+            row = conn.execute(
+                "SELECT state, fence, supervisor_launch_json FROM request WHERE singleton = 1"
+            ).fetchone()
+        if (
+            row is None
+            or row["state"] not in {"GRANTED", "STARTED"}
+            or row["fence"] != launch.execution_fence
+            or row["supervisor_launch_json"] != _launch_json(launch)
+        ):
+            raise QueueConflictError("submitted launch has no matching retained grant and launch")
+
+    @staticmethod
+    def read_request(workspace: Path) -> _ResidentAssignmentBundle:
+        """Read retained request facts without creating or initializing a workspace."""
+        _require_current_workspace_path(Path(workspace))
+        database = Path(workspace) / "resident.sqlite"
+        with inspect_sqlite_database(database) as conn:
+            _require_resident_workspace_schema(conn)
+            row = conn.execute("SELECT value_json FROM request WHERE singleton = 1").fetchone()
+        if row is None:
+            raise QueueServiceError("resident assignment request is unavailable")
+        return _ResidentAssignmentBundle.from_dict(json.loads(row[0]))
+
+    @staticmethod
+    def read_supervisor_launch_json(agent_root: Path, assignment_id: str) -> str | None:
+        """Observe a retained launch without creating or mutating its workspace."""
+        _identifier(assignment_id, "assignment_id")
+        workspace = Path(agent_root).resolve() / "assignments" / assignment_id
+        _require_current_workspace_path(workspace)
+        database = workspace / "resident.sqlite"
+        if not database.is_file():
+            return None
+        with inspect_sqlite_database(database) as conn:
+            _require_resident_workspace_schema(conn)
             row = conn.execute(
                 "SELECT supervisor_launch_json FROM request WHERE singleton = 1"
             ).fetchone()
-        return (
-            None
-            if row is None or row["supervisor_launch_json"] is None
-            else str(row["supervisor_launch_json"])
-        )
+        return None if row is None or row[0] is None else str(row[0])
 
-    def worker_request(self) -> StageWorkerRequest:
+    def worker_request(
+        self, *, resolve_shared: bool = False, shared_profile: ResidentWorkerLaunchProfile | None = None,
+    ) -> StageWorkerRequest:
+        """Project native request facts; execution alone resolves shared payloads.
+
+        No-start cancellation/failure projections need no payload access or launch.
+        The actual worker requests resolution in its selected host/container namespace.
+        """
         request = self.request()
         scope = _assignment_local_scope(request)
         if scope is not None:
@@ -1724,11 +2209,35 @@ class _ResidentAssignmentWorkspace:
         fingerprint = StageFingerprintRecord.from_dict(
             thaw_plain_data(request.fingerprint, path="remote fingerprint")
         )
+        def input_path(item):
+            nonlocal shared_profile
+            if shared_binding(item.metadata) is None or not resolve_shared:
+                return self.input_path(item.logical_name)
+            from ._shared_publication import resolve_input
+            from .shared_execution import execution_roots
+            if shared_profile is None:
+                shared_profile = self.shared_launch_profile()
+            return resolve_input(item, execution_roots(
+                shared_profile.shared_roots, container=shared_profile.container is not None,
+            ))
         inputs = {
-            item.logical_name: item.local_ref(self.input_path(item.logical_name))
+            item.logical_name: item.local_ref(input_path(item))
             for item in request.inputs
             if item.logical_name in fingerprint.payload.declared_inputs
         }
+        metadata = dict(request.worker_metadata)
+        from loom.pipeline._project_contracts import REPORT
+        if REPORT in metadata:
+            report = next((item for item in request.inputs if item.logical_name == "loom_project_report"), None)
+            if report is None:
+                raise QueueConflictError("worker project report input is missing")
+            metadata[REPORT] = report.local_ref(input_path(report)).to_dict()
+        from ._shared_recovery import WIRE, worker_bindings
+        from ._shared_staging_continuation import WIRE as staging_wire
+        metadata.pop(WIRE, None)
+        metadata.pop(staging_wire, None)
+        if resolve_shared:
+            metadata.update(worker_bindings(self, profile=shared_profile))
         logs = self.root / "logs"
         local_run_uri = f"loom-agent:{request.assignment_id}"
         return StageWorkerRequest(
@@ -1745,10 +2254,42 @@ class _ResidentAssignmentWorkspace:
             traceback_path=str(logs / "traceback.log"),
             result_path=str(self.root / "worker-result.json"),
             resolved_runtime=request.resolved_runtime,
-            metadata=request.worker_metadata,
+            metadata=metadata,
         )
 
-    def preparation_context(self) -> Mapping[str, PlainData] | None:
+    def shared_launch_profile(self) -> ResidentWorkerLaunchProfile:
+        """Read a retained private binding inside the worker's namespace.
+
+        The supervisor already validated its command on the host. Rebuilding a
+        host container command inside that container would dereference private
+        host prefixes and require unrelated mounts.
+        """
+        from ._agent_process_supervisor import _profile_from_value
+        from .shared_execution import execution_roots
+        retained = self.supervisor_launch_json()
+        if retained is None:
+            raise QueueConflictError("shared execution requires a retained supervisor launch")
+        value = json.loads(retained)
+        request = self.request()
+        profile = _profile_from_value(value.get("profile"))
+        if (value.get("assignment_id") != request.assignment_id
+            or value.get("workspace_root") != str(self.root)
+            or value.get("bundle_digest") != hashlib.sha256(_canonical_json(request.to_dict()).encode()).hexdigest()
+            or dict(profile.descriptor) != request.profile.to_dict()
+            or profile.submitted_execution != request.submitted_execution):
+            raise QueueConflictError("shared execution conflicts with retained launch")
+        required = assignment_scope(request.fingerprint)
+        if required is None:
+            raise QueueConflictError("shared execution requires retained scope")
+        require_bindings(
+            required, execution_roots(profile.shared_roots, container=profile.container is not None),
+            submitted_execution=profile.submitted_execution,
+        )
+        return profile
+
+    def preparation_context(
+        self, *, shared_profile: ResidentWorkerLaunchProfile | None = None,
+    ) -> Mapping[str, PlainData] | None:
         """Bind only the fixed child's selected alias to its retained launch profile."""
         request = self.request()
         preparation = request.preparation_input
@@ -1756,45 +2297,22 @@ class _ResidentAssignmentWorkspace:
             return None
         retained = self.supervisor_launch_json()
         if retained is None:
-            raise QueueConflictError(
-                "preparation input requires a retained supervisor launch"
-            )
-        launch = _launch_from_value(json.loads(retained))
-        if (
-            launch.assignment_id != request.assignment_id
-            or launch.workspace_root != self.root
-            or launch.bundle_digest
-            != hashlib.sha256(_canonical_json(request.to_dict()).encode()).hexdigest()
-            or dict(launch.profile.descriptor) != dict(preparation.profile_descriptor)
-        ):
-            raise QueueConflictError(
-                "preparation input conflicts with the retained launch"
-            )
-        from .preparation import SharedInputReceipt, _require_local_binding
-
-        _require_local_binding(preparation.local_scope, launch.profile)
-        local_context: dict[str, PlainData] = (
-            {} if preparation.local_scope is None else {"local_scope": dict(preparation.local_scope)}
+            raise QueueConflictError("preparation input requires a retained supervisor launch")
+        if preparation.shared_scope is not None:
+            launch_profile = shared_profile if shared_profile is not None else self.shared_launch_profile()
+        else:
+            launch = _launch_from_value(json.loads(retained))
+            if (
+                launch.assignment_id != request.assignment_id
+                or launch.workspace_root != self.root
+                or launch.bundle_digest != hashlib.sha256(_canonical_json(request.to_dict()).encode()).hexdigest()
+                or launch.profile.descriptor != preparation.profile_descriptor
+            ):
+                raise QueueConflictError("preparation input conflicts with the retained launch")
+            launch_profile = launch.profile
+        return _preparation_worker_context(
+            request, launch_profile, self.root, input_path=self.input_path,
         )
-        if preparation.project_preparation is not None:
-            local_context["project_preparation"] = dict(preparation.project_preparation)
-        if not isinstance(preparation.input_receipt, SharedInputReceipt):
-            directory = self._prepare_staged_input()
-            assert directory is not None
-            return {
-                "schema_version": 3 if preparation.project_preparation is not None else 1 if preparation.local_scope is None else 2,
-                **local_context,
-                "profile_descriptor": dict(launch.profile.descriptor),
-                "staged_directory": str(directory),
-            }
-        alias = preparation.input_receipt.root
-        path = launch.profile.preparation_shared_roots.get(alias)
-        return {
-            "schema_version": 3 if preparation.project_preparation is not None else 1 if preparation.local_scope is None else 2,
-                **local_context,
-            "profile_descriptor": dict(launch.profile.descriptor),
-            "shared_roots": {} if path is None else {alias: str(path)},
-        }
 
     def _prepare_staged_input(self) -> Path | None:
         from .preparation import StagedInputReceipt, resolve_staged_input
@@ -1891,6 +2409,10 @@ class _ResidentAssignmentWorkspace:
                 (encoded,),
             )
 
+        if row["result_json"] is None:
+            from ._attempt_timing import report_worker_invocation
+            report_worker_invocation(result.executor_metadata, request.assignment_id)
+
     def persist_cancelled_before_start(self, result: StageWorkerResult) -> None:
         """Persist a cancelled outcome after the owner proves no launch occurred."""
 
@@ -1923,9 +2445,13 @@ class _ResidentAssignmentWorkspace:
             )
 
     def persist_failed_before_start(
-        self, result: StageWorkerResult, *, fence: str
+        self, result: StageWorkerResult, *, fence: str, supervisor_rejected: bool = False
     ) -> None:
-        """Persist a proved pre-supervisor setup failure for terminal replay."""
+        """Persist a no-start failure after setup or positive owner rejection.
+
+        A saved launch requires the caller to obtain the supervisor's durable
+        assignment rejection first; absence or a lost reply is not that proof.
+        """
 
         request = self.request()
         if (
@@ -1945,7 +2471,9 @@ class _ResidentAssignmentWorkspace:
                 raise QueueConflictError(
                     "resident no-start result requires a durable grant"
                 )
-            if row["fence"] != fence or row["supervisor_launch_json"] is not None:
+            if row["fence"] != fence or (
+                row["supervisor_launch_json"] is not None and not supervisor_rejected
+            ):
                 raise QueueConflictError(
                     "resident no-start proof conflicts with grant or supervisor launch"
                 )
@@ -1969,12 +2497,71 @@ class _ResidentAssignmentWorkspace:
         return StageWorkerResult.from_dict(json.loads(str(row[0])))
 
     def retain_outputs(self) -> _RemoteExecutionReport:
-        request = self.request()
+        from ._preparation_report_transfer import native_role
+        from ._phase_timing import PhaseTimings, observe_phases
+
+        timings = PhaseTimings()
         result = self.worker_result()
+        try:
+            with observe_phases(timings.observe):
+                return timings.call("output_retention", self._retain_outputs, result)
+        except _RemoteTransferLimitError:
+            raise
+        except (QueueConflictError, QueueServiceError, OSError, ValueError) as exc:
+            if (
+                result is not None
+                and result.status is StageStatus.SUCCEEDED
+                and native_role(self.request().fingerprint)
+            ):
+                raise _PreparationReportRetentionError(str(exc)) from exc
+            raise
+        finally:
+            # Keep per-invocation duration outside the deterministic terminal
+            # report. The existing event stream transports it on exact replay.
+            self.record_timing(timings.payload())
+
+    def record_timing(self, payload: Mapping[str, PlainData]) -> None:
+        try:
+            self.append_event(
+                f"{self.assignment_id}:timing:{uuid4().hex}",
+                {"kind": "native_timing", **payload},
+            )
+        except Exception:
+            pass  # Missing diagnostics cannot change publication's outcome.
+
+    def failed_preparation_retention_report(
+        self, error: _PreparationReportRetentionError
+    ) -> _RemoteExecutionReport:
+        from ._managed_local import _managed_root_failed_worker_result
+
+        original = self.worker_result()
+        if original is None or original.status is not StageStatus.SUCCEEDED:
+            raise QueueConflictError("preparation retention failure lacks worker success")
+        failed = _managed_root_failed_worker_result(
+            self.worker_request(), error,
+            process_exit_code=original.exit_code,
+            worker_result_state="invalid_preparation_report_closure",
+        )
+        # Retain the immutable worker success and its checksum-bound bad bytes.
+        # Only publication fails; replay derives the same terminal report.
+        failed = replace(
+            failed, started_at=original.started_at, finished_at=original.finished_at,
+            failure=replace(cast(ExecutionFailure, failed.failure), failed_at=cast(str, original.finished_at)),
+        )
+        return self._retain_outputs(failed)
+
+    def _retain_outputs(self, result: StageWorkerResult | None) -> _RemoteExecutionReport:
+        request = self.request()
         if result is None:
             raise QueueConflictError("remote result is not durable")
         outputs: list[_RemoteOutputArtifact] = []
-        if result.status is StageStatus.SUCCEEDED:
+        from ._shared_publication import selected, retain
+        shared_publication = selected(request) is not None
+        if result.status is StageStatus.SUCCEEDED and shared_publication:
+            if set(result.outputs) != set(request.declared_outputs):
+                raise QueueConflictError("shared result does not match declared outputs")
+            outputs = retain(self, result)
+        if result.status is StageStatus.SUCCEEDED and not shared_publication:
             if set(result.outputs) != set(request.declared_outputs):
                 raise QueueConflictError(
                     "remote result does not match declared outputs"
@@ -1988,12 +2575,20 @@ class _ResidentAssignmentWorkspace:
                     source = unresolved_source.resolve(strict=True)
                     source.relative_to(self.root)
                     data = _read_regular_file_bytes(source)
+                except _RemoteTransferLimitError:
+                    raise
                 except (OSError, ValueError, QueueConflictError) as exc:
                     raise QueueConflictError(
                         "remote output is not a regular file in its assignment workspace"
                     ) from exc
+                transfer = None
+                from ._preparation_report_transfer import frame, native_role
+                if native_role(request.fingerprint):
+                    if logical_name != "report":
+                        raise QueueConflictError("native preparation output role conflicts")
+                    data, transfer = frame(ref, source)
                 digest = hashlib.sha256(data).hexdigest()
-                if ref.checksum is not None and ref.checksum != f"sha256:{digest}":
+                if transfer is None and ref.checksum is not None and ref.checksum != f"sha256:{digest}":
                     raise QueueConflictError(
                         "remote output checksum conflicts with its bytes"
                     )
@@ -2020,6 +2615,7 @@ class _ResidentAssignmentWorkspace:
                     producer_stage=ref.producer_stage,
                     created_at=ref.created_at,
                     metadata=ref.metadata,
+                    preparation_report_transfer=transfer,
                 )
                 outputs.append(descriptor)
                 with self._connect() as conn:
@@ -2059,25 +2655,42 @@ class _ResidentAssignmentWorkspace:
         elif process_row["supervisor_launch_json"] is None:
             process_created = False
         else:
-            # A retained supervisor request without a process receipt is not a
-            # proof either way; do not manufacture a no-start conclusion.
-            process_created = None
+            # Only owner-proved no-start persistence can retain a terminal
+            # failure/cancellation without a process identity alongside a launch.
+            process_created = (
+                False if result.status in {StageStatus.FAILED, StageStatus.CANCELLED} else None
+            )
         route_metadata = dict(result.executor_metadata)
+        # Only the native parent can attest the actual retained launch binding.
+        route_metadata.pop("native_claim_observation", None)
         if process_row["supervisor_launch_json"] is not None:
             launch = _launch_from_value(
                 json.loads(str(process_row["supervisor_launch_json"]))
             )
+            if process_created is True:
+                binding_value = launch.environment.get("CUDA_VISIBLE_DEVICES")
+                uuids = [] if not binding_value else binding_value.split(",")
+                route_metadata["native_claim_observation"] = cast(PlainData, {
+                    "actual_gpu_uuids": uuids if all(value.startswith("GPU-") for value in uuids) else None,
+                    "assignment_id": request.assignment_id,
+                    "source": "native_supervisor_launch",
+                    "gpu_capacity_keys": [atom.local_capacity_key for claim in request.claims if claim.resource_kind == "gpu" for atom in claim.atoms],
+                })
+            command_argv = launch.command_argv if launch.profile.container is None else ()
             if launch.profile.container is not None:
                 command = launch.container_command
+                command_argv = tuple(cast(Sequence[str], command.redacted_argv))
                 route_metadata.update(command.metadata)
                 route_metadata["resource_controls"] = with_resource_control_disposition(
-                    {"resource_controls": command.metadata["resource_controls"]}, "applied"
+                    {"resource_controls": None if launch.resource_controls is None else
+                     cast(PlainData, [dict(record) for record in launch.resource_controls])},
+                    "applied" if process_created is True else
+                    "unavailable" if process_created is False else "requested"
                 )["resource_controls"]
             route_metadata.update(
                 {
                     "execution_kind": "resident_stage_worker",
-                    "command": list(launch.command_argv if launch.profile.container is None
-                                    else cast(Sequence[str], launch.container_command.redacted_argv)),
+                    "command": list(command_argv),
                     "cwd": str(launch.profile.project_root),
                 }
             )
@@ -2103,7 +2716,7 @@ class _ResidentAssignmentWorkspace:
             ),
             process_created=process_created,
             executor_metadata=redact_executor_metadata(route_metadata, public=True),
-            schema_version=3,
+            output_kind="shared" if shared_publication else "preparation_report" if any(item.preparation_report_transfer is not None for item in outputs) else "relay",
         )
 
     def output_chunk(self, transfer_id: str, offset: int) -> tuple[bytes, bool]:
@@ -2186,24 +2799,33 @@ class _ResidentAssignmentWorkspace:
 
     def acknowledge_event(self, sequence: int) -> None:
         with self._connect() as conn:
-            count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM events WHERE sequence <= ?", (sequence,)
-                ).fetchone()[0]
-            )
-            if count != sequence:
+            # Both event producers enforce a contiguous, append-only sequence.
+            if sequence and conn.execute(
+                "SELECT 1 FROM events WHERE sequence = ?", (sequence,)
+            ).fetchone() is None:
                 raise QueueConflictError("cannot acknowledge a remote event gap")
+            # Install on first acknowledgement, including for retained workspaces.
+            conn.execute("CREATE INDEX IF NOT EXISTS events_pending_sequence ON events(sequence) WHERE acknowledged = 0")
             conn.execute(
-                "UPDATE events SET acknowledged = 1 WHERE sequence <= ?",
+                "UPDATE events INDEXED BY events_pending_sequence SET acknowledged = 1 "
+                "WHERE acknowledged = 0 AND sequence <= ?",
                 (sequence,),
             )
 
-    def pending_events(self) -> tuple[tuple[int, str, Mapping[str, PlainData]], ...]:
+    def last_event_sequence(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0])
+
+    def pending_events(
+        self, *, through: int | None = None, limit: int | None = None,
+    ) -> tuple[tuple[int, str, Mapping[str, PlainData]], ...]:
         with self._connect() as conn:
             rows = tuple(
                 conn.execute(
                     "SELECT sequence, event_id, payload_json FROM events "
-                    "WHERE acknowledged = 0 ORDER BY sequence"
+                    "WHERE acknowledged = 0 AND sequence <= COALESCE(?, (SELECT MAX(sequence) FROM events)) "
+                    "ORDER BY sequence LIMIT ?",
+                    (through, -1 if limit is None else limit),
                 )
             )
         return tuple(
@@ -2237,8 +2859,7 @@ class _ResidentAssignmentWorkspace:
 def _assignment_local_scope(request: _ResidentAssignmentBundle) -> Mapping[str, PlainData] | None:
     from .preparation import LOCAL_PREPARATION_SCOPE, _local_scope
 
-    payload = cast(Mapping[str, PlainData], request.fingerprint["payload"])
-    fields = cast(Mapping[str, PlainData], payload["fingerprint_fields"])
+    fields = StageFingerprintRecord.from_dict(request.fingerprint).payload.fingerprint_fields
     scope = _local_scope(fields.get(LOCAL_PREPARATION_SCOPE))
     preparation = request.preparation_input
     if preparation is not None and scope != preparation.local_scope:
@@ -2246,19 +2867,36 @@ def _assignment_local_scope(request: _ResidentAssignmentBundle) -> Mapping[str, 
     return scope
 
 
-def _reject_path_bearing_data(value: object, field: str) -> None:
+def _reject_path_bearing_data(value: object, field: str, *, shared_members: bool = False) -> None:
     forbidden_keys = ("path", "root", "uri", "url", "directory", "cwd")
     if isinstance(value, Mapping):
+        if SHARED_PUBLICATION in value:
+            shared_members = shared_binding(value) is not None
         for key, item in value.items():
+            if key == SHARED_PUBLICATION:
+                shared_binding({SHARED_PUBLICATION: item})
+                continue
+            if shared_members and key == "path":
+                # Shared metadata can name a member, never a host location. The
+                # consuming artifact contract still admits that member against
+                # the publication inventory before opening it.
+                from loom.pipeline.stores.shared_artifacts import relative
+
+                try:
+                    relative(item)
+                except ArtifactStoreError as exc:
+                    raise QueueServiceError(f"remote {field} has an invalid member path") from exc
+                _reject_path_bearing_data(item, field)
+                continue
             lowered = key.lower()
             if any(part in lowered for part in forbidden_keys):
                 raise QueueServiceError(
                     f"remote {field} must not contain path-bearing fields"
                 )
-            _reject_path_bearing_data(item, field)
+            _reject_path_bearing_data(item, field, shared_members=shared_members)
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         for item in value:
-            _reject_path_bearing_data(item, field)
+            _reject_path_bearing_data(item, field, shared_members=shared_members)
     elif isinstance(value, str) and (
         value.startswith(("file:", "http:", "https:", "/")) or "\\" in value
     ):
@@ -2272,35 +2910,98 @@ def _validate_remote_semantic_data(
     worker_metadata: Mapping[str, PlainData],
 ) -> None:
     """Reject coordinator-local locations from the semantic wire request."""
+    from loom.fingerprints import hash_mapping
     from .preparation import LOCAL_PREPARATION_SCOPE, _local_scope
 
-    payload = cast(Mapping[str, PlainData], fingerprint["payload"])
-    fields = cast(Mapping[str, PlainData], payload["fingerprint_fields"])
+    decoded = StageFingerprintRecord.from_dict(fingerprint).payload
+    fields = dict(decoded.fingerprint_fields)
+    submitted = assignment_binding(fingerprint)
     preparation = _preparation_input_from_fingerprint(fingerprint)
+    shared = assignment_scope(fingerprint)
+    # Path guards inspect decoded configuration, including mapping keys.
+    # This projection is inspection-only; retained bytes and identity stay encoded.
+    payload = {
+        **cast(Mapping[str, PlainData], fingerprint["payload"]),
+        "factory_init": thaw_plain_data(decoded.factory_init),
+        "stage_config": thaw_plain_data(decoded.stage_config),
+        "fingerprint_fields": fields,
+    }
+    fingerprint = {**fingerprint, "payload": payload}
+    if submitted is not None:
+        fields[SUBMITTED_EXECUTION_SCOPE] = {
+            "binding_digest": hash_mapping(fields[SUBMITTED_EXECUTION_SCOPE]),
+        }
     if (_local_scope(fields.get(LOCAL_PREPARATION_SCOPE)) is not None
         or (preparation is not None and preparation.local_scope is not None)):
         raise QueueServiceError("remote transport cannot export unresolved local preparation bindings")
     if preparation is not None:
-        # The fixed stage's only location-bearing data is a validated finite
-        # preparation reference. Every other semantic field keeps the same guard.
-        from loom.fingerprints import hash_mapping
-
-        payload = cast(Mapping[str, PlainData], fingerprint["payload"])
-        fingerprint = {
-            **fingerprint,
-            "payload": {
-                **payload,
-                "stage_config": {
-                    "preparation_input_digest": hash_mapping(preparation.to_dict())
-                },
-            },
+        # The fixed stage's location-bearing data is a validated finite reference.
+        payload["stage_config"] = {
+            "preparation_input_digest": hash_mapping(preparation.to_dict())
         }
+    if shared is not None:
+        fields.pop(SHARED_EXECUTION_SCOPE, None)
+        if preparation is None:
+            validate_workload(payload["stage_config"], shared)
+            validate_workload(payload["factory_init"], shared)
+            payload["stage_config"] = {}
+            payload["factory_init"] = {}
+    def validate_references(value: object) -> None:
+        if isinstance(value, Mapping):
+            if SHARED_PUBLICATION in value:
+                reference = shared_binding(value)
+                assert reference is not None
+                roots = {} if shared is None else cast(Mapping[str, Mapping[str, PlainData]], shared["roots"])
+                root = roots.get(str(reference["root_id"]))
+                if root is None or not admits_budgets(root.get("publication"), reference["budgets"]):
+                    raise QueueServiceError("shared artifact input root or budget is not admitted")
+            for child in value.values():
+                validate_references(child)
+        elif isinstance(value, (tuple, list)):
+            for child in value:
+                validate_references(child)
+    validate_references(fingerprint)
+    if "loom.project_report" in worker_metadata:
+        validate_references(worker_metadata["loom.project_report"])
     _reject_path_bearing_data(fingerprint, "fingerprint")
     _reject_path_bearing_data(resolved_runtime, "resolved_runtime")
-    _reject_path_bearing_data(worker_metadata, "worker_metadata")
+    from loom.pipeline._project_contracts import CONTRACT, CAPTURE, REPORT, EXECUTION
+    if EXECUTION in worker_metadata and cast(Mapping[str, PlainData], worker_metadata[EXECUTION])["run_state_root"] is not None:
+        raise QueueServiceError("remote execution cannot export a local state root")
+    from ._shared_recovery import WIRE, BINDING
+    from ._shared_staging_continuation import WIRE as staging_wire
+    if BINDING in worker_metadata:
+        raise QueueServiceError("remote execution cannot export resolved recovery paths")
+    # Both native deliveries validate finite relative references at construction.
+    # They never carry coordinator-local resolved paths into remote execution.
+    _reject_path_bearing_data({key: value for key, value in worker_metadata.items() if key not in {CONTRACT, CAPTURE, REPORT, EXECUTION, WIRE, staging_wire}}, "worker_metadata")
 
 
 _PREPARATION_ARCHIVE_INPUT = "preparation_archive"
+_ACTION_RESULT_INPUT_PREFIX = "action_result_"
+_ACTION_PROJECT_INPUT_PREFIX = "action_project_report_"
+
+
+def _preparation_verification_refs(fingerprint: Mapping[str, PlainData]) -> dict[str, ArtifactRef]:
+    preparation = _preparation_input_from_fingerprint(fingerprint)
+    if preparation is None:
+        return {}
+    from loom.pipeline._project_contracts import plain_mapping
+    if preparation.candidate is not None:
+        candidate = plain_mapping(preparation.candidate)
+        reference = plain_mapping(candidate["artifact_binding"]).get("project_report")
+        return {} if reference is None else {"candidate_project_report": ArtifactRef.from_dict(reference)}
+    if preparation.action_verification is None:
+        return {}
+
+    candidate = plain_mapping(preparation.action_verification["candidate"])
+    result = plain_mapping(candidate["result"])
+    refs = {_ACTION_RESULT_INPUT_PREFIX + str(fact["artifact_name"]): ArtifactRef.from_dict(fact["artifact"])
+            for fact in cast(list[Mapping[str, PlainData]], result["artifact_facts"])}
+    reports = plain_mapping(candidate["access"]).get("project_reports", {})
+    for name, reference in plain_mapping(reports).items():
+        refs[_ACTION_PROJECT_INPUT_PREFIX + name] = ArtifactRef.from_dict(reference)
+    return refs
 
 
 def _preparation_archive(fingerprint: Mapping[str, PlainData]) -> ArtifactRef | None:
@@ -2313,10 +3014,20 @@ def _preparation_archive(fingerprint: Mapping[str, PlainData]) -> ArtifactRef | 
 
 
 def _resident_input_refs(
-    inputs: Mapping[str, ArtifactRef], fingerprint: Mapping[str, PlainData]
+    inputs: Mapping[str, ArtifactRef], fingerprint: Mapping[str, PlainData],
+    worker_metadata: Mapping[str, PlainData] | None = None,
 ) -> dict[str, ArtifactRef]:
     """Join the fixed child's archive to native transfer without a pipeline input."""
     result = dict(inputs)
+    from loom.pipeline._project_contracts import REPORT
+    if worker_metadata is not None and REPORT in worker_metadata:
+        if "loom_project_report" in result:
+            raise QueueConflictError("project report input name is reserved")
+        result["loom_project_report"] = ArtifactRef.from_dict(thaw_plain_data(worker_metadata[REPORT]))
+    for name, ref in _preparation_verification_refs(fingerprint).items():
+        if name in result:
+            raise QueueConflictError("action verification input name is reserved")
+        result[name] = ref
     archive = _preparation_archive(fingerprint)
     if archive is not None:
         if _PREPARATION_ARCHIVE_INPUT in result:
@@ -2336,7 +3047,8 @@ def _preparation_input_from_fingerprint(
         or payload.get("factory_target") != PREPARATION_STAGE_TARGET
     ):
         return None
-    return PreparationChildInput.from_dict(payload.get("stage_config"))
+    decoded = StageFingerprintRecord.from_dict(fingerprint).payload
+    return PreparationChildInput.from_dict(decoded.stage_config)
 
 
 def _canonical_json(value: Mapping[str, PlainData]) -> str:
@@ -2429,7 +3141,7 @@ def _read_regular_file_bytes(
     finally:
         os.close(descriptor)
     if len(data) > max_bytes:
-        raise QueueConflictError("remote transfer source exceeds its byte bound")
+        raise _RemoteTransferLimitError("remote transfer source exceeds its byte bound")
     return data
 
 

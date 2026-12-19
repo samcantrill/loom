@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .input_lineage import decode_bindings, validate_bindings
+
 import hashlib
 import json
 import sqlite3
@@ -12,10 +14,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from loom._sqlite_inspection import inspect_sqlite_database
+from loom._sqlite_policy import SQLitePolicy, connect_existing, initialize_database
 from loom.artifacts import ArtifactRef
 from loom.pipeline.cleanup.records import CleanupReport, CleanupResult
 from loom.pipeline.event_sinks import EventObserverLinkRecord, EventSinkFailureRecord
-from loom.pipeline.events import EventScope, PipelineEvent, PipelineEventRecord
+from loom.pipeline.events import PipelineEvent, PipelineEventRecord
 from loom.pipeline.reliability import (
     ReliabilityStatusDetail,
     RetryDecisionRecord,
@@ -29,13 +33,21 @@ from loom.pipeline.transition_policy import (
     TransitionIntent,
     ensure_run_transition,
     ensure_stage_transition,
+    run_transition_timestamps,
 )
 from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData, ensure_plain_data, thaw_plain_data
 from loom.serialization.errors import PlainDataError
 from loom.timestamps import parse_timestamp, utc_now, utc_timestamp
+from loom.runs.context import RunAnnotations, SubmissionContext
 
+from ._run_annotations import ANNOTATION_COLUMNS, create_annotations_schema, initialize_annotations, read_annotations
+from ._run_annotations import NOTE_COLUMNS, RECEIPT_COLUMNS, mutate_annotations, read_notes
+from loom.runs.annotations import RunNote, RunNotePage
+
+from ._prepared_binding import Settlement, decide_settlement, observe_binding
 from .authority import (
+    ActionProducerBinding,
     AttemptAllocation,
     AuthorityStoreError,
     CancellationEpochReceipt,
@@ -46,6 +58,8 @@ from .authority import (
     OutputCommit,
     PreparedAttemptReceipt,
     PreparedAttemptRequest,
+    PreparedBindingObservation,
+    PreparedAttemptBindRejected,
     StatusTransition,
 )
 from .capabilities import (
@@ -56,6 +70,7 @@ from .capabilities import (
     CapabilitySupport,
 )
 from .read_models import (
+    ActionResultBinding,
     ArtifactFactRecord,
     AuthoritativeRunSnapshot,
     BackendRevision,
@@ -134,6 +149,11 @@ _ATTEMPT_ALLOCATABLE_STAGE_STATUSES = frozenset(
 )
 
 _REQUIRED_SCHEMA_COLUMNS = {
+    "run_annotations": ANNOTATION_COLUMNS,
+    "run_annotation_notes": NOTE_COLUMNS,
+    "run_annotation_mutations": RECEIPT_COLUMNS,
+    "action_producers": frozenset({"claim_id", "stage_name", "attempt_id", "active"}),
+    "action_result_bindings": frozenset({"stage_name", "binding_json", "revision_sequence"}),
     "metadata": frozenset({"key", "value"}),
     "revisions": frozenset({"sequence", "token", "created_at"}),
     "run_state": frozenset(
@@ -144,6 +164,9 @@ _REQUIRED_SCHEMA_COLUMNS = {
             "created_revision_sequence",
             "updated_revision_sequence",
             "reason_json",
+            "started_at",
+            "finished_at",
+            "started_at_known",
         }
     ),
     "stages": frozenset({"stage_name", "status", "revision_sequence", "reason_json"}),
@@ -335,7 +358,14 @@ class SQLitePerRunAuthorityStore:
 
     The database location and schema are private implementation details. The
     class intentionally is not re-exported from ``loom.pipeline.stores`` so the
-    package root remains import-light.
+    package root remains import-light. ``state_root`` optionally places the
+    database and WAL under a protected local directory, keyed by canonical run
+    URI; materialization identity is unchanged. Its deployment owner validates
+    this directory. Omitting it preserves the run-local layout. Only
+    ``create_run`` initializes missing databases; all other operations open
+    existing state. ``read_only`` reads a checkpointed retained database into
+    private memory and forbids mutations and schema migration. Retained WAL or
+    recovery journals are unavailable through that inspection path.
     """
 
     def __init__(
@@ -343,9 +373,15 @@ class SQLitePerRunAuthorityStore:
         run_uri: str | None = None,
         *,
         clock: Callable[[], datetime | str] | None = None,
+        state_root: Path | None = None,
+        read_only: bool = False,
+        sqlite_policy: SQLitePolicy | None = None,
     ) -> None:
+        self._read_only = read_only
+        self._sqlite_policy = sqlite_policy
         self._run_uri = run_uri
         self._clock = clock
+        self._state_root = None if state_root is None else Path(state_root).resolve()
         self._lease_run_uris: dict[str, str] = {}
 
     def capabilities(self) -> BackendCapabilitySet:
@@ -393,7 +429,7 @@ class SQLitePerRunAuthorityStore:
         )
 
     def check_schema(self, run_uri: str) -> AuthoritySchemaCheck:
-        database_path = _authority_database_path(run_uri)
+        database_path = _authority_database_path(run_uri, self._state_root)
         if not database_path.exists():
             return AuthoritySchemaCheck(
                 current_version=AUTHORITY_SCHEMA_VERSION,
@@ -426,16 +462,17 @@ class SQLitePerRunAuthorityStore:
         metadata: Mapping[str, PlainData] | None = None,
         idempotency_key: str | None = None,
     ) -> BackendRevision:
+        from loom.pipeline._project_contracts import reject_overrides
+        reject_overrides(metadata)
         self._bind_run_uri(run_uri)
         run_metadata = _plain_mapping(metadata or {}, "metadata")
         persisted_metadata = _admission_metadata(run_metadata, idempotency_key)
-        database_path = _authority_database_path(run_uri)
+        database_path = _authority_database_path(run_uri, self._state_root)
         database_exists = database_path.exists()
-        database_path.parent.mkdir(parents=True, exist_ok=True)
+        database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._write_connection(
             database_path, initialize=not database_exists
         ) as conn:
-            _migrate_schema(conn)
             _raise_for_schema(conn)
             existing = conn.execute(
                 "SELECT metadata_json FROM run_state WHERE id = 1"
@@ -452,9 +489,9 @@ class SQLitePerRunAuthorityStore:
                 """
                 INSERT INTO run_state (
                     id, status, metadata_json, created_revision_sequence,
-                    updated_revision_sequence, reason_json
+                    updated_revision_sequence, reason_json, started_at_known
                 )
-                VALUES (1, ?, ?, ?, ?, NULL)
+                VALUES (1, ?, ?, ?, ?, NULL, 1)
                 """,
                 (
                     RunStatus(status).value,
@@ -463,10 +500,50 @@ class SQLitePerRunAuthorityStore:
                     revision.sequence,
                 ),
             )
+            _update_run_timing(conn, RunStatus(status), revision)
             return revision
 
     def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot:
         return self.snapshot(run_uri)
+
+    def read_revision_status(self, run_uri: str) -> tuple[BackendRevision, RunStatus]:
+        """Observe the current run revision and lifecycle status in one query."""
+        self._bind_run_uri(run_uri)
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            row = _require_row(conn.execute(
+                "SELECT r.sequence, r.token, r.created_at, s.status FROM run_state AS s "
+                "JOIN revisions AS r ON r.sequence = s.updated_revision_sequence WHERE s.id = 1"
+            ).fetchone(), "unknown run or backend revision")
+            return BackendRevision(row["sequence"], row["token"], row["created_at"]), RunStatus(row["status"])
+
+    def initialize_run_annotations(self, run_uri: str, context: SubmissionContext,
+                                   operation_id: str | None, coordinator_id: str | None) -> RunAnnotations:
+        """Initialize once, independently of lifecycle revisions or worker leases."""
+        self._bind_run_uri(run_uri)
+        with self._transaction(run_uri) as conn:
+            return initialize_annotations(conn, run_uri, context, operation_id, coordinator_id)
+
+    def read_run_annotations(self, run_uri: str) -> RunAnnotations | None:
+        """Read annotations; absent legacy context remains explicitly unknown."""
+        self._bind_run_uri(run_uri)
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            _require_run_status(conn)
+            return read_annotations(conn, run_uri)
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> RunAnnotations | RunNote:
+        self._bind_run_uri(run_uri)
+        with self._transaction(run_uri) as conn:
+            return mutate_annotations(conn, run_uri, principal, mutation_id, operation, change)
+
+    def list_run_notes(self, run_uri: str, limit: int = 50, cursor: str | None = None) -> RunNotePage:
+        self._bind_run_uri(run_uri)
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            _require_run_status(conn)
+            return read_notes(conn, run_uri, limit, cursor)
 
     def transition_run(
         self,
@@ -502,6 +579,7 @@ class SQLitePerRunAuthorityStore:
                     _json_dumps_or_none(reason),
                 ),
             )
+            _update_run_timing(conn, RunStatus(to_status), revision)
             return StatusTransition(
                 run_uri=run_uri,
                 previous_status=current,
@@ -577,6 +655,75 @@ class SQLitePerRunAuthorityStore:
                 revision=revision,
                 reason=reason,
             )
+
+    def bind_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        self._bind_run_uri(run_uri)
+        with self._transaction(run_uri) as conn:
+            row = conn.execute("SELECT * FROM action_producers WHERE claim_id = ?", (binding.claim_id,)).fetchone()
+            if row is not None and (row["stage_name"], row["attempt_id"]) == (binding.stage_name, binding.attempt_id):
+                if not row["active"]:
+                    raise AuthorityStoreError("settled action producer cannot be revived")
+                return
+            _require_no_cancellation_epoch(conn)
+            if row is not None:
+                stage = conn.execute("SELECT status FROM stages WHERE stage_name = ?", (binding.stage_name,)).fetchone()
+                if row["stage_name"] != binding.stage_name or stage is None or stage["status"] not in {StageStatus.FAILED.value, StageStatus.STALE.value}:
+                    raise AuthorityStoreError("action producer replacement conflicts")
+            conn.execute("INSERT INTO action_producers VALUES (?, ?, ?, 1) ON CONFLICT(claim_id) DO UPDATE SET attempt_id = excluded.attempt_id, active = 1", (binding.claim_id, binding.stage_name, binding.attempt_id))
+
+    def release_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        """Retire continuation and settle an unstarted producer abandoned by its run."""
+        self._bind_run_uri(run_uri)
+        with self._transaction(run_uri) as conn:
+            row = conn.execute("SELECT * FROM action_producers WHERE claim_id = ?", (binding.claim_id,)).fetchone()
+            if row is None:
+                return
+            if (row["stage_name"], row["attempt_id"]) != (binding.stage_name, binding.attempt_id):
+                raise AuthorityStoreError("action producer settlement conflicts")
+            if _require_run_status(conn) in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                stage = conn.execute('SELECT status FROM stages WHERE stage_name = ?', (binding.stage_name,)).fetchone()
+                attempt = conn.execute('SELECT attempt_id, status FROM attempts WHERE stage_name = ? ORDER BY attempt_number DESC LIMIT 1', (binding.stage_name,)).fetchone()
+                if (stage is not None and stage["status"] == StageStatus.PENDING.value
+                    and attempt is not None and attempt["attempt_id"] == binding.attempt_id
+                    and attempt["status"] == StageStatus.PENDING.value):
+                    if conn.execute("SELECT 1 FROM managed_attempt_bindings WHERE attempt_id = ? AND state != 'terminal' LIMIT 1", (binding.attempt_id,)).fetchone() is not None:
+                        raise AuthorityStoreError("abandoned action still has a live execution binding")
+                    revision = self._next_revision(conn)
+                    reason = LifecycleReason(code="action.producer_abandoned", detail={"claim_id": binding.claim_id})
+                    conn.execute('UPDATE attempts SET status = ?, revision_sequence = ?, reason_json = ? WHERE attempt_id = ?', (StageStatus.FAILED.value, revision.sequence, _json_dumps(reason.to_dict()), binding.attempt_id))
+                    _upsert_stage(conn, stage_name=binding.stage_name, status=StageStatus.FAILED, revision=revision, reason=reason)
+                    _touch_run(conn, revision)
+            conn.execute("UPDATE action_producers SET active = 0 WHERE claim_id = ?", (binding.claim_id,))
+
+    def bind_action_result(
+        self, run_uri: str, stage_name: str, binding: ActionResultBinding,
+        *, expected_revision: BackendRevision | None = None,
+    ) -> BackendRevision:
+        """Satisfy a ready consumer without allocating an attempt or copying a commit."""
+        self._bind_run_uri(run_uri)
+        _non_empty(stage_name, "stage_name")
+        if not isinstance(binding, ActionResultBinding):
+            raise AuthorityStoreError("binding must be an ActionResultBinding")
+        encoded = _json_dumps(binding.to_dict())
+        with self._transaction(run_uri) as conn:
+            retained = conn.execute("SELECT * FROM action_result_bindings WHERE stage_name = ?", (stage_name,)).fetchone()
+            if retained is not None:
+                if retained["binding_json"] != encoded:
+                    raise AuthorityStoreError("immutable action result binding conflicts")
+                return _revision_for(conn, int(retained["revision_sequence"]))
+            _require_no_cancellation_epoch(conn)
+            _require_expected_revision(_current_run_revision(conn), expected_revision)
+            if _require_run_status(conn) not in {RunStatus.CREATED, RunStatus.PLANNED, RunStatus.SUBMITTED, RunStatus.RUNNING}:
+                raise AuthorityStoreError("terminal run cannot bind an action result")
+            row = conn.execute("SELECT status FROM stages WHERE stage_name = ?", (stage_name,)).fetchone()
+            if (row is not None and row["status"] not in {StageStatus.PENDING.value, StageStatus.STALE.value}) or conn.execute("SELECT 1 FROM attempts WHERE stage_name = ?", (stage_name,)).fetchone() is not None:
+                raise AuthorityStoreError("action result consumer already owns execution")
+            revision = self._next_revision(conn)
+            conn.execute("INSERT INTO action_result_bindings VALUES (?, ?, ?)", (stage_name, encoded, revision.sequence))
+            _upsert_stage(conn, stage_name=stage_name, status=StageStatus.SUCCEEDED,
+                          revision=revision, reason=LifecycleReason(code="action.result_reused", detail={"claim_id": binding.claim_id}))
+            _touch_run(conn, revision)
+            return revision
 
     def allocate_stage_attempt(
         self,
@@ -664,7 +811,10 @@ class SQLitePerRunAuthorityStore:
                 revision=revision,
                 created_at=now,
                 owner=owner_id,
+                start_confirmed=True,
+                start_confirmed_at=now,
             )
+            conn.execute("UPDATE attempts SET start_confirmed = 1, start_confirmed_at = ? WHERE attempt_id = ?", (now, attempt_id))
             return AttemptAllocation(attempt=attempt, lease=lease)
 
     def ensure_prepared_attempt(
@@ -706,7 +856,7 @@ class SQLitePerRunAuthorityStore:
                         "prepared attempt operation conflicts with its receipt"
                     )
                 return receipt
-            _require_no_cancellation_epoch(conn)
+            _require_no_cancellation_epoch(conn, attempt_id=f"{request.stage_name}-{request.next_attempt}")
             existing = conn.execute(
                 """
                 SELECT 1 FROM prepared_attempt_receipts
@@ -765,19 +915,7 @@ class SQLitePerRunAuthorityStore:
                 raise AuthorityStoreError("prepared attempt number is stale")
 
             for upstream_stage, commit_id in request.upstream_commits.items():
-                commit_row = conn.execute(
-                    """
-                    SELECT commit_id FROM commits
-                    WHERE stage_name = ?
-                    ORDER BY revision_sequence DESC
-                    LIMIT 1
-                    """,
-                    (upstream_stage,),
-                ).fetchone()
-                if (
-                    commit_row is None
-                    or cast(str, commit_row["commit_id"]) != commit_id
-                ):
+                if _latest_stage_commit_id(conn, upstream_stage) != commit_id:
                     raise AuthorityStoreError("upstream commit evidence is stale")
 
             if request.expected_stage_status is StageStatus.FAILED:
@@ -803,6 +941,14 @@ class SQLitePerRunAuthorityStore:
             now = self._now()
             revision = self._next_revision(conn)
             attempt_id = f"{request.stage_name}-{attempt_number}"
+            try:
+                validate_bindings(request.input_bindings, {
+                    name: _stage_snapshot(conn, run_uri=run_uri, stage_name=name, now=now)
+                    for name in {b.source_stage_name for b in request.input_bindings or () if b.producer is not None}
+                    if name is not None
+                })
+            except ValueError as exc:
+                raise AuthorityStoreError(str(exc)) from exc
             conn.execute(
                 """
                 INSERT INTO attempts (
@@ -836,8 +982,11 @@ class SQLitePerRunAuthorityStore:
                 revision=revision,
                 created_at=now,
                 owner=request.owner_id,
+                start_confirmed=False,
+                input_bindings=request.input_bindings,
             )
             receipt = PreparedAttemptReceipt(request, attempt)
+            conn.execute("UPDATE attempts SET start_confirmed = 0, input_bindings_json = ? WHERE attempt_id = ?", (None if request.input_bindings is None else _json_dumps([b.to_dict() for b in request.input_bindings]), attempt_id))
             conn.execute(
                 """
                 INSERT INTO prepared_attempt_receipts (
@@ -926,6 +1075,8 @@ class SQLitePerRunAuthorityStore:
         operation_id: str,
         expected_revision: BackendRevision,
         stage_names: tuple[str, ...],
+        resume_cancelled: bool = False,
+        cancellation_operation_id: str | None = None,
     ) -> BackendRevision:
         """Atomically authorize explicit continuation of released failed work.
 
@@ -942,6 +1093,8 @@ class SQLitePerRunAuthorityStore:
             "expected_revision": expected_revision.to_dict(),
             "stage_names": list(stage_names),
         }
+        if resume_cancelled:
+            request.update(resume_cancelled=True, cancellation_operation_id=cancellation_operation_id)
         key = f"managed_admission_retry:{operation_id}"
         with self._transaction(run_uri) as conn:
             binding = conn.execute(
@@ -963,10 +1116,24 @@ class SQLitePerRunAuthorityStore:
                 if receipt["request"] != request:
                     raise AuthorityStoreError("managed retry operation conflicts")
                 return BackendRevision.from_dict(receipt["revision"])
-            _require_no_cancellation_epoch(conn)
+            if resume_cancelled:
+                active = conn.execute("SELECT epoch FROM cancellation_epochs WHERE id = 1").fetchone()
+                if active is not None:
+                    receipt = conn.execute(
+                        "SELECT receipt_json FROM cancellation_epoch_receipts WHERE operation_id = ?",
+                        (cancellation_operation_id,),
+                    ).fetchone()
+                    if receipt is None or _json_loads(receipt[0])["epoch"] != active[0]:
+                        raise AuthorityStoreError("resume requires the current cancellation epoch")
+                    conn.execute("DELETE FROM cancellation_epochs WHERE id = 1")
+                if conn.execute("SELECT 1 FROM action_producers WHERE active = 1 LIMIT 1").fetchone():
+                    raise AuthorityStoreError("cancelled action producer remains live")
+            else:
+                _require_no_cancellation_epoch(conn)
             _require_expected_revision(_current_run_revision(conn), expected_revision)
             snapshot = _snapshot(conn, run_uri=run_uri, now=self._now())
-            if snapshot.status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+            allowed = {RunStatus.CANCELLED} if resume_cancelled else {RunStatus.FAILED, RunStatus.INTERRUPTED}
+            if snapshot.status not in allowed:
                 raise AuthorityStoreError("managed retry requires a failed run")
             if (
                 conn.execute(
@@ -992,8 +1159,8 @@ class SQLitePerRunAuthorityStore:
                 in {
                     StageStatus.RUNNING,
                     StageStatus.SUBMITTED,
-                    StageStatus.CANCELLED,
                 }
+                or (stage.status is StageStatus.CANCELLED and not resume_cancelled)
                 or any(
                     attempt.status in {StageStatus.RUNNING, StageStatus.SUBMITTED}
                     for attempt in stage.attempts
@@ -1009,7 +1176,7 @@ class SQLitePerRunAuthorityStore:
             )
             revision = self._next_revision(conn)
             for stage in snapshot.stages:
-                if stage.status is StageStatus.FAILED:
+                if stage.status is StageStatus.FAILED or (resume_cancelled and stage.status is StageStatus.CANCELLED):
                     ensure_stage_transition(
                         stage.status, StageStatus.STALE, intent=TransitionIntent.RESUME
                     )
@@ -1031,6 +1198,7 @@ class SQLitePerRunAuthorityStore:
                     _json_dumps(reason.to_dict()),
                 ),
             )
+            _update_run_timing(conn, RunStatus.PLANNED, revision)
             conn.execute(
                 "INSERT INTO metadata(key, value) VALUES (?, ?)",
                 (
@@ -1122,7 +1290,8 @@ class SQLitePerRunAuthorityStore:
                 epoch = cast(str, epoch_row["epoch"])
                 canonical_row = conn.execute(
                     "SELECT request_json FROM cancellation_epoch_receipts "
-                    "ORDER BY operation_id LIMIT 1"
+                    "WHERE json_extract(receipt_json, '$.epoch') = ? ORDER BY operation_id LIMIT 1",
+                    (epoch,),
                 ).fetchone()
                 if canonical_row is None:
                     raise AuthorityStoreError(
@@ -1156,7 +1325,8 @@ class SQLitePerRunAuthorityStore:
     ) -> CancellationEpochReceipt | None:
         """Read one durable cancellation receipt for the daemon status projection."""
         self._bind_run_uri(run_uri)
-        with self._connect(_authority_database_path(run_uri)) as conn:
+        with self._connect(_authority_database_path(run_uri, self._state_root)) as conn:
+            _raise_for_schema(conn)
             row = conn.execute(
                 "SELECT receipt_json FROM cancellation_epoch_receipts WHERE operation_id = ?",
                 (operation_id,),
@@ -1187,7 +1357,7 @@ class SQLitePerRunAuthorityStore:
             raise AuthorityStoreError("cancellation finalization run_uri conflicts")
         with self._transaction(run_uri) as conn:
             receipt_row = conn.execute(
-                "SELECT request_json FROM cancellation_epoch_receipts "
+                "SELECT request_json, receipt_json FROM cancellation_epoch_receipts "
                 "WHERE operation_id = ?",
                 (request.operation_id,),
             ).fetchone()
@@ -1200,6 +1370,12 @@ class SQLitePerRunAuthorityStore:
             )
             if installed != request:
                 raise AuthorityStoreError("cancellation finalization conflicts")
+            epoch = conn.execute(
+                "SELECT epoch FROM cancellation_epochs WHERE id = 1"
+            ).fetchone()
+            if epoch is None or epoch[0] != _json_loads(receipt_row["receipt_json"])["epoch"]:
+                # A committed explicit continuation superseded this exact old epoch.
+                return RunStatus.CANCELLED
             status = _require_run_status(conn)
             if status in {
                 RunStatus.SUCCEEDED,
@@ -1208,6 +1384,8 @@ class SQLitePerRunAuthorityStore:
                 RunStatus.INTERRUPTED,
             }:
                 return status
+            if conn.execute("SELECT 1 FROM action_producers WHERE active = 1 LIMIT 1").fetchone():
+                raise AuthorityStoreError("retained action producer remains live")
             live_binding = conn.execute(
                 "SELECT 1 FROM managed_attempt_bindings "
                 "WHERE state != 'terminal' LIMIT 1"
@@ -1297,10 +1475,12 @@ class SQLitePerRunAuthorityStore:
                     _json_dumps(reason.to_dict()),
                 ),
             )
+            _update_run_timing(conn, RunStatus.CANCELLED, revision)
             return RunStatus.CANCELLED
 
     def bind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
+        self, run_uri: str, *, assignment_id: str, attempt_id: str,
+        expected_revision: BackendRevision | None = None,
     ) -> None:
         self._bind_run_uri(run_uri)
         _non_empty(assignment_id, "assignment_id")
@@ -1323,7 +1503,10 @@ class SQLitePerRunAuthorityStore:
                 if row["attempt_id"] != attempt_id:
                     raise AuthorityStoreError("assignment binding conflicts")
                 return
-            _require_no_cancellation_epoch(conn)
+            _require_no_cancellation_epoch(conn, attempt_id=attempt_id)
+            rejection = AuthorityStoreError if expected_revision is None else PreparedAttemptBindRejected
+            if expected_revision is not None and expected_revision != _current_run_revision(conn):
+                raise PreparedAttemptBindRejected("stale authority revision for prepared binding")
             run_status = RunStatus(
                 cast(
                     str,
@@ -1341,16 +1524,20 @@ class SQLitePerRunAuthorityStore:
                 RunStatus.CANCELLED,
                 RunStatus.INTERRUPTED,
             }:
-                raise AuthorityStoreError("terminal run cannot bind prepared work")
+                raise rejection("terminal run cannot bind prepared work")
             attempt = conn.execute(
-                "SELECT stage_name, status FROM attempts WHERE attempt_id = ?",
+                "SELECT a.status FROM attempts a JOIN stages s "
+                "ON s.stage_name = a.stage_name "
+                "WHERE a.attempt_id = ? AND s.status = 'PENDING' "
+                "AND NOT EXISTS (SELECT 1 FROM attempts n WHERE "
+                "n.stage_name = a.stage_name AND n.attempt_number > a.attempt_number)",
                 (attempt_id,),
             ).fetchone()
             if (
                 attempt is None
                 or StageStatus(cast(str, attempt["status"])) is not StageStatus.PENDING
             ):
-                raise AuthorityStoreError("only a PENDING prepared attempt may bind")
+                raise rejection("only a PENDING prepared attempt may bind")
             receipt_row = conn.execute(
                 "SELECT request_json FROM prepared_attempt_receipts WHERE attempt_id = ?",
                 (attempt_id,),
@@ -1361,14 +1548,8 @@ class SQLitePerRunAuthorityStore:
                 _json_loads(cast(str, receipt_row["request_json"]))
             )
             for upstream_stage, commit_id in request.upstream_commits.items():
-                commit = conn.execute(
-                    "SELECT commit_id FROM commits WHERE stage_name = ? ORDER BY revision_sequence DESC LIMIT 1",
-                    (upstream_stage,),
-                ).fetchone()
-                if commit is None or commit["commit_id"] != commit_id:
-                    raise AuthorityStoreError(
-                        "prepared attempt upstream commit evidence is stale"
-                    )
+                if _latest_stage_commit_id(conn, upstream_stage) != commit_id:
+                    raise rejection("prepared attempt upstream commit evidence is stale")
             if (
                 conn.execute(
                     "SELECT 1 FROM managed_attempt_bindings WHERE attempt_id = ?",
@@ -1376,7 +1557,7 @@ class SQLitePerRunAuthorityStore:
                 ).fetchone()
                 is not None
             ):
-                raise AuthorityStoreError("prepared attempt is already bound")
+                raise rejection("prepared attempt is already bound")
             conn.execute(
                 "INSERT INTO managed_attempt_bindings "
                 "(assignment_id, attempt_id, state, fence, terminal_status, terminal_digest) "
@@ -1387,36 +1568,80 @@ class SQLitePerRunAuthorityStore:
     def unbind_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
     ) -> None:
+        self._unbind_prepared_attempt(run_uri, assignment_id, attempt_id, None)
+
+    def fail_prepared_attempt(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str, reason: LifecycleReason,
+    ) -> bool:
+        """Settle only the exact still-bound attempt. A grant that already won is preserved."""
+        return self._unbind_prepared_attempt(run_uri, assignment_id, attempt_id, reason)
+
+    def read_prepared_binding(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str
+    ) -> PreparedBindingObservation:
+        self._bind_run_uri(run_uri)
+        _non_empty(assignment_id, "assignment_id")
+        _non_empty(attempt_id, "attempt_id")
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            _require_run_status(conn)
+            row = _prepared_binding_row(conn, assignment_id, attempt_id)
+            return observe_binding(row, assignment_id, attempt_id, error=AuthorityStoreError)
+
+    def _unbind_prepared_attempt(
+        self, run_uri: str, assignment_id: str, attempt_id: str, reason: LifecycleReason | None,
+    ) -> bool:
         self._bind_run_uri(run_uri)
         with self._transaction(run_uri) as conn:
-            receipt = conn.execute(
-                "SELECT attempt_id FROM managed_attempt_unbind_receipts "
-                "WHERE assignment_id = ?",
-                (assignment_id,),
-            ).fetchone()
-            if receipt is not None:
-                if receipt["attempt_id"] != attempt_id:
-                    raise AuthorityStoreError("assignment unbind conflicts")
-                return
-            row = conn.execute(
-                "SELECT attempt_id, state FROM managed_attempt_bindings WHERE assignment_id = ?",
-                (assignment_id,),
-            ).fetchone()
-            if (
-                row is None
-                or row["attempt_id"] != attempt_id
-                or row["state"] != "bound"
-            ):
-                raise AuthorityStoreError("only the same ungranted binding may unbind")
+            row = _prepared_binding_row(conn, assignment_id, attempt_id)
+            prepared_without_owner = (
+                reason is None and row["owner"] is None
+                and row["bound_attempt"] is None and row["receipt_attempt"] is None
+                and conn.execute(
+                    "SELECT 1 FROM prepared_attempt_receipts WHERE attempt_id = ?",
+                    (attempt_id,),
+                ).fetchone() is not None
+            )
+            decision = decide_settlement(
+                row, assignment_id, attempt_id, reason,
+                prepared_without_owner=prepared_without_owner,
+                cancelled=_cancellation_covers(conn, attempt_id), error=AuthorityStoreError,
+            )
+            if decision is Settlement.ACCEPT_REPLAY:
+                return True
+            if decision is Settlement.DECLINE:
+                return False
+            if decision is Settlement.FAIL:
+                assert reason is not None
+                revision = self._next_revision(conn)
+                conn.execute(
+                    "UPDATE attempts SET status = ?, revision_sequence = ?, reason_json = ? "
+                    "WHERE attempt_id = ?",
+                    (StageStatus.FAILED.value, revision.sequence, _json_dumps(reason.to_dict()), attempt_id),
+                )
+                _upsert_stage(conn, stage_name=row["stage_name"], status=StageStatus.FAILED,
+                              revision=revision, reason=reason)
+                _touch_run(conn, revision=revision)
             conn.execute(
                 "INSERT INTO managed_attempt_unbind_receipts "
                 "(assignment_id, attempt_id) VALUES (?, ?)",
                 (assignment_id, attempt_id),
             )
+            if reason is not None and reason.detail.get("assignment_id") != assignment_id:
+                # An opaque failure reason cannot identify its owner if another
+                # assignment previously declined this attempt. Preserve the exact
+                # terminal owner as well as the ordinary unbind replay receipt.
+                conn.execute(
+                    "UPDATE managed_attempt_bindings SET state = 'terminal', terminal_status = 'FAILED' "
+                    "WHERE assignment_id = ?",
+                    (assignment_id,),
+                )
+                return True
             conn.execute(
                 "DELETE FROM managed_attempt_bindings WHERE assignment_id = ?",
                 (assignment_id,),
             )
+            return True
 
     def grant_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
@@ -1427,13 +1652,14 @@ class SQLitePerRunAuthorityStore:
                 "SELECT attempt_id, state, fence FROM managed_attempt_bindings WHERE assignment_id = ?",
                 (assignment_id,),
             ).fetchone()
-            if row is None or row["attempt_id"] != attempt_id:
+            if (row is None or row["attempt_id"] != attempt_id
+                    or (row["state"] == "terminal" and row["fence"] is None)):
                 raise AuthorityStoreError("prepared attempt is not bound to assignment")
             if row["state"] in {"granted", "running", "terminal"}:
                 return ExecutionFence(
                     assignment_id, attempt_id, cast(str, row["fence"])
                 )
-            _require_no_cancellation_epoch(conn)
+            _require_no_cancellation_epoch(conn, attempt_id=attempt_id)
             if row["state"] != "bound":
                 raise AuthorityStoreError("prepared attempt binding is not grantable")
             attempt = conn.execute(
@@ -1489,7 +1715,7 @@ class SQLitePerRunAuthorityStore:
                     ):
                         raise AuthorityStoreError("stale execution fence")
                 return
-            _require_no_cancellation_epoch(conn)
+            _require_no_cancellation_epoch(conn, attempt_id=fence.attempt_id)
             if row["state"] != "granted":
                 raise AuthorityStoreError("execution fence is not granted")
             attempt = conn.execute(
@@ -1508,8 +1734,8 @@ class SQLitePerRunAuthorityStore:
                 (fence.assignment_id,),
             )
             conn.execute(
-                "UPDATE attempts SET status = ?, revision_sequence = ? WHERE attempt_id = ?",
-                (StageStatus.RUNNING.value, revision.sequence, fence.attempt_id),
+                "UPDATE attempts SET status = ?, revision_sequence = ?, start_confirmed = 1, start_confirmed_at = COALESCE(start_confirmed_at, ?) WHERE attempt_id = ?",
+                (StageStatus.RUNNING.value, revision.sequence, self._now(), fence.attempt_id),
             )
             _upsert_stage(
                 conn,
@@ -1529,6 +1755,7 @@ class SQLitePerRunAuthorityStore:
                     "UPDATE run_state SET status = ? WHERE id = 1",
                     (RunStatus.RUNNING.value,),
                 )
+                _update_run_timing(conn, RunStatus.RUNNING, revision)
             _touch_run(conn, revision)
 
     def record_managed_attempt_terminal(
@@ -2427,6 +2654,22 @@ class SQLitePerRunAuthorityStore:
             )
             return OutputCommit(commit=commit, artifact_facts=facts)
 
+    def _read_committed_artifact(
+        self, run_uri: str, stage_name: str, commit_id: str, output_name: str,
+    ) -> ArtifactRef | None:
+        """Resolve one original output through the retained commit and fact indexes."""
+        self._bind_run_uri(run_uri)
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            _require_run_status(conn)
+            row = conn.execute(
+                "SELECT f.artifact_json FROM commits AS c JOIN artifact_facts AS f "
+                "ON f.commit_id = c.commit_id AND f.stage_name = c.stage_name "
+                "WHERE c.commit_id = ? AND c.stage_name = ? AND f.artifact_name = ?",
+                (commit_id, stage_name, output_name),
+            ).fetchone()
+            return None if row is None else ArtifactRef.from_dict(_json_loads(row["artifact_json"]))
+
     def list_output_commits(
         self, run_uri: str, *, stage_name: str | None = None
     ) -> tuple[OutputCommit, ...]:
@@ -2462,11 +2705,14 @@ class SQLitePerRunAuthorityStore:
         if not isinstance(event, PipelineEvent):
             raise AuthorityStoreError("event must be a PipelineEvent")
         with self._transaction(run_uri) as conn:
-            _ensure_audit_event_json_column(conn)
-            for row in conn.execute("SELECT * FROM audit_events ORDER BY sequence"):
-                existing = _audit_event_from_row(row, run_uri=run_uri)
+            for row in conn.execute(
+                "SELECT * FROM audit_events WHERE event_json IS NULL "
+                "OR json_extract(event_json, '$.event_id') = ? ORDER BY sequence",
+                (event.event_id,),
+            ):
+                existing = _audit_event_from_row(row)
                 if existing.event_id == event.event_id:
-                    if not _event_matches_record(event, existing):
+                    if not existing.matches_event(event):
                         raise AuthorityStoreError(
                             f"event_id {event.event_id!r} conflicts with an existing event"
                         )
@@ -2478,14 +2724,8 @@ class SQLitePerRunAuthorityStore:
                 thaw_plain_data(event.payload, path="event.payload"),
             )
             sequence = _next_audit_event_sequence(conn)
-            record = PipelineEventRecord(
-                run_uri=run_uri,
-                sequence=sequence,
-                timestamp=timestamp,
-                scope=event.scope,
-                event_type=event.event_type,
-                payload=payload,
-                event_id=event.event_id,
+            record = PipelineEventRecord.from_event(
+                event, run_uri=run_uri, sequence=sequence, occurred_at=timestamp
             )
             conn.execute(
                 """
@@ -2508,6 +2748,26 @@ class SQLitePerRunAuthorityStore:
             _touch_run(conn, revision)
             return record
 
+    def _find_audit_event(
+        self, run_uri: str, event_id: str
+    ) -> PipelineEventRecord | None:
+        """Look up native observer replay without decoding the run's history."""
+        self._bind_run_uri(run_uri)
+        with self._read_connection_for_run(run_uri) as conn:
+            _raise_for_schema(conn)
+            _require_run_status(conn)
+            rows = conn.execute(
+                "SELECT * FROM audit_events WHERE event_json IS NULL "
+                "OR json_extract(event_json, '$.event_id') = ? ORDER BY sequence",
+                (event_id,),
+            )
+            match = None
+            for row in rows:
+                record = _audit_event_from_row(row)
+                if record.event_id == event_id:
+                    match = record
+            return match
+
     def list_audit_events(self, run_uri: str) -> tuple[PipelineEventRecord, ...]:
         """Read retained event identities without changing run state."""
         self._bind_run_uri(run_uri)
@@ -2515,7 +2775,7 @@ class SQLitePerRunAuthorityStore:
             _raise_for_schema(conn)
             _require_run_status(conn)
             return tuple(
-                _audit_event_from_row(row, run_uri=run_uri)
+                _audit_event_from_row(row)
                 for row in conn.execute("SELECT * FROM audit_events ORDER BY sequence")
             )
 
@@ -3001,29 +3261,18 @@ class SQLitePerRunAuthorityStore:
 
     @contextmanager
     def _read_connection_for_run(self, run_uri: str) -> Iterator[sqlite3.Connection]:
-        database_path = _authority_database_path(run_uri)
+        database_path = _authority_database_path(run_uri, self._state_root)
         if not database_path.exists():
             raise AuthoritySchemaError("SQLite authority database is missing")
         with self._connect(database_path) as conn:
-            version = _stored_schema_version(conn)
-            needs_migration = version is not None and version < AUTHORITY_SCHEMA_VERSION
-        if needs_migration:
-            with self._write_connection(database_path, initialize=False) as conn:
-                _migrate_schema(conn)
-        with self._connect(database_path) as conn:
-            conn.execute("BEGIN")
-            try:
-                yield conn
-            finally:
-                conn.rollback()
+            yield conn
 
     @contextmanager
     def _transaction(self, run_uri: str) -> Iterator[sqlite3.Connection]:
-        database_path = _authority_database_path(run_uri)
+        database_path = _authority_database_path(run_uri, self._state_root)
         if not database_path.exists():
             raise AuthoritySchemaError("SQLite authority database is missing")
         with self._write_connection(database_path, initialize=False) as conn:
-            _migrate_schema(conn)
             _raise_for_schema(conn)
             _require_run_status(conn)
             yield conn
@@ -3032,7 +3281,9 @@ class SQLitePerRunAuthorityStore:
     def _write_connection(
         self, database_path: Path, *, initialize: bool
     ) -> Iterator[sqlite3.Connection]:
-        with self._connect(database_path) as conn:
+        if self._read_only:
+            raise AuthorityStoreError("retained authority is read-only")
+        with self._connect(database_path, initialize=initialize, write=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 if initialize:
@@ -3045,16 +3296,51 @@ class SQLitePerRunAuthorityStore:
                 conn.commit()
 
     @contextmanager
-    def _connect(self, database_path: Path) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(
-            database_path,
-            timeout=_SQLITE_TIMEOUT_SECONDS,
-            isolation_level=None,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
+    def _connect(
+        self, database_path: Path, *, initialize: bool = False, write: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        if self._read_only:
+            if initialize:
+                raise AuthorityStoreError("retained authority cannot initialize state")
+            for suffix in ("-wal", "-journal"):
+                sidecar = Path(str(database_path) + suffix)
+                if sidecar.exists() and sidecar.stat().st_size:
+                    raise AuthorityStoreError(
+                        "retained authority requires checkpointed state; recovery is unavailable"
+                    )
+            payload = database_path.read_bytes()
+            conn = sqlite3.connect(":memory:", isolation_level=None)
+            try:
+                # A checkpointed WAL database retains WAL header flags. The
+                # private memory copy uses rollback mode; retained bytes stay intact.
+                conn.deserialize(payload[:18] + b"\x01\x01" + payload[20:])
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+        if not initialize:
+            with inspect_sqlite_database(database_path, timeout=_SQLITE_TIMEOUT_SECONDS) as inspected:
+                if not write:
+                    yield inspected
+                    return
+                _raise_for_schema(inspected)
+        if self._sqlite_policy is None:
+            conn = sqlite3.connect(
+                database_path.resolve().as_uri() + ("?mode=rwc" if initialize else "?mode=rw"),
+                uri=True,
+                timeout=_SQLITE_TIMEOUT_SECONDS,
+                isolation_level=None,
+            )
+        else:
+            connect = initialize_database if initialize else connect_existing
+            conn = connect(database_path, policy=self._sqlite_policy, isolation_level=None)
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            if self._sqlite_policy is None:
+                conn.execute("PRAGMA journal_mode = WAL")
             yield conn
         finally:
             conn.close()
@@ -3084,8 +3370,12 @@ class SQLitePerRunAuthorityStore:
         return utc_timestamp(value)
 
 
-def _authority_database_path(run_uri: str) -> Path:
+def _authority_database_path(run_uri: str, state_root: Path | None = None) -> Path:
     run_root = run_uri_to_path(run_uri)
+    if state_root is not None:
+        canonical_uri = run_root.resolve().as_uri()
+        key = hashlib.sha256(canonical_uri.encode()).hexdigest()
+        return state_root / key / _AUTHORITY_DB_NAME
     return run_root / _AUTHORITY_DIR / _AUTHORITY_DB_NAME
 
 
@@ -3111,7 +3401,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             metadata_json TEXT NOT NULL,
             created_revision_sequence INTEGER NOT NULL,
             updated_revision_sequence INTEGER NOT NULL,
-            reason_json TEXT
+            reason_json TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            started_at_known INTEGER NOT NULL DEFAULT 0 CHECK(started_at_known IN (0, 1))
         )
         """,
         """
@@ -3132,6 +3425,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             revision_sequence INTEGER NOT NULL,
             reason_json TEXT,
+            input_bindings_json TEXT,
+            start_confirmed INTEGER,
+            start_confirmed_at TEXT,
             UNIQUE(stage_name, attempt_number)
         )
         """,
@@ -3179,6 +3475,19 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             operation_id TEXT PRIMARY KEY,
             request_json TEXT NOT NULL,
             receipt_json TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS action_result_bindings (
+            stage_name TEXT PRIMARY KEY,
+            binding_json TEXT NOT NULL,
+            revision_sequence INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS action_producers (
+            claim_id TEXT PRIMARY KEY, stage_name TEXT NOT NULL,
+            attempt_id TEXT NOT NULL UNIQUE, active INTEGER NOT NULL CHECK(active IN (0, 1))
         )
         """,
         """
@@ -3374,8 +3683,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     for statement in schema_statements:
         conn.execute(statement)
-    _ensure_audit_event_json_column(conn)
-    _migrate_schema(conn)
+    create_annotations_schema(conn)
     conn.execute(
         """
         INSERT INTO metadata(key, value)
@@ -3386,177 +3694,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def _ensure_audit_event_json_column(conn: sqlite3.Connection) -> None:
-    columns = {
-        cast(str, row["name"])
-        for row in conn.execute("PRAGMA table_info(audit_events)")
-    }
-    if "event_json" not in columns:
-        conn.execute("ALTER TABLE audit_events ADD COLUMN event_json TEXT")
-
-
-def _migrate_schema(conn: sqlite3.Connection) -> None:
-    row = conn.execute(
-        "SELECT value FROM metadata WHERE key = 'schema_version'"
-    ).fetchone()
-    if row is None:
-        return
-    try:
-        version = int(cast(str, row["value"]))
-    except (TypeError, ValueError):
-        return
-    tables = {
-        cast(str, table["name"])
-        for table in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
-    }
-    if version not in {1, 2, 3, 4, 5}:
-        return
-    historical_columns = dict(_REQUIRED_SCHEMA_COLUMNS)
-    if version < 3:
-        historical_columns.pop("prepared_attempt_receipts")
-    if version < 4:
-        historical_columns.pop("managed_attempt_bindings")
-    if version < 5:
-        historical_columns.pop("managed_attempt_unbind_receipts")
-    if version < 6:
-        historical_columns.pop("coordinator_admission_receipts")
-        historical_columns.pop("cancellation_epochs")
-        historical_columns.pop("cancellation_epoch_receipts")
-    if set(historical_columns) - tables:
-        raise AuthoritySchemaError(
-            f"SQLite authority v{version} schema is incomplete or invalid"
-        )
-    for table_name, expected_columns in historical_columns.items():
-        v1_columns = (
-            expected_columns - {"supersedes_commit_id"}
-            if version == 1 and table_name == "commits"
-            else expected_columns
-        )
-        actual_columns = {
-            cast(str, info["name"])
-            for info in conn.execute(f"PRAGMA table_info({table_name})")
-        }
-        if not v1_columns.issubset(actual_columns):
-            raise AuthoritySchemaError(
-                f"SQLite authority v{version} schema is incomplete or invalid"
-            )
-    if version == 1:
-        conn.execute("ALTER TABLE commits RENAME TO commits_v1")
-        conn.execute("""
-            CREATE TABLE commits (
-                commit_id TEXT PRIMARY KEY, stage_name TEXT NOT NULL,
-                attempt_id TEXT NOT NULL, committed_at TEXT NOT NULL,
-                revision_sequence INTEGER NOT NULL, output_names_json TEXT NOT NULL,
-                materialized_refs_json TEXT NOT NULL, supersedes_commit_id TEXT
-            )
-        """)
-        conn.execute("""
-            INSERT INTO commits (
-                commit_id, stage_name, attempt_id, committed_at, revision_sequence,
-                output_names_json, materialized_refs_json, supersedes_commit_id
-            ) SELECT commit_id, stage_name, attempt_id, committed_at, revision_sequence,
-                     output_names_json, materialized_refs_json, NULL FROM commits_v1
-        """)
-        conn.execute("DROP TABLE commits_v1")
-        version = 2
-
-    if "prepared_attempt_receipts" in tables:
-        columns = {
-            cast(str, row["name"])
-            for row in conn.execute("PRAGMA table_info(prepared_attempt_receipts)")
-        }
-        if not {"request_json", "receipt_json"}.issubset(columns):
-            row = conn.execute(
-                "SELECT COUNT(*) AS count FROM prepared_attempt_receipts"
-            ).fetchone()
-            if row is not None and cast(int, row["count"]) != 0:
-                raise AuthoritySchemaError(
-                    "legacy prepared attempts cannot be assigned synthetic evidence"
-                )
-            conn.execute("DROP TABLE prepared_attempt_receipts")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS prepared_attempt_receipts (
-            operation_id TEXT PRIMARY KEY,
-            request_digest TEXT NOT NULL,
-            readiness_generation TEXT NOT NULL,
-            stage_name TEXT NOT NULL,
-            attempt_id TEXT NOT NULL,
-            request_json TEXT NOT NULL,
-            receipt_json TEXT NOT NULL,
-            revision_sequence INTEGER NOT NULL,
-            UNIQUE(stage_name, readiness_generation)
-        )
-    """)
-    if "managed_attempt_bindings" in tables:
-        managed_columns = {
-            cast(str, row["name"])
-            for row in conn.execute("PRAGMA table_info(managed_attempt_bindings)")
-        }
-        if "terminal_status" not in managed_columns:
-            conn.execute(
-                "ALTER TABLE managed_attempt_bindings ADD COLUMN terminal_status TEXT"
-            )
-        if "terminal_digest" not in managed_columns:
-            conn.execute(
-                "ALTER TABLE managed_attempt_bindings ADD COLUMN terminal_digest TEXT"
-            )
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS managed_attempt_bindings (
-            assignment_id TEXT PRIMARY KEY,
-            attempt_id TEXT NOT NULL UNIQUE,
-            state TEXT NOT NULL,
-            fence TEXT,
-            terminal_status TEXT,
-            terminal_digest TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS managed_attempt_unbind_receipts (
-            assignment_id TEXT PRIMARY KEY,
-            attempt_id TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS coordinator_admission_receipts (
-            operation_id TEXT PRIMARY KEY,
-            request_json TEXT NOT NULL,
-            receipt_json TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS cancellation_epochs (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            epoch TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS cancellation_epoch_receipts (
-            operation_id TEXT PRIMARY KEY,
-            request_json TEXT NOT NULL,
-            receipt_json TEXT NOT NULL
-        )
-    """)
-    conn.execute(
-        "UPDATE metadata SET value = ? WHERE key = 'schema_version'",
-        (str(AUTHORITY_SCHEMA_VERSION),),
-    )
-
-
-def _stored_schema_version(conn: sqlite3.Connection) -> int | None:
-    try:
-        row = conn.execute(
-            "SELECT value FROM metadata WHERE key = 'schema_version'"
-        ).fetchone()
-    except sqlite3.DatabaseError:
-        return None
-    if row is None:
-        return None
-    try:
-        return int(cast(str, row["value"]))
-    except (TypeError, ValueError):
-        return None
-
-
 def _next_audit_event_sequence(conn: sqlite3.Connection) -> int:
     row = conn.execute(
         "SELECT COALESCE(MAX(sequence), 0) + 1 FROM audit_events"
@@ -3564,20 +3701,11 @@ def _next_audit_event_sequence(conn: sqlite3.Connection) -> int:
     return cast(int, row[0])
 
 
-def _audit_event_from_row(row: sqlite3.Row, *, run_uri: str) -> PipelineEventRecord:
+def _audit_event_from_row(row: sqlite3.Row) -> PipelineEventRecord:
     event_json = row["event_json"]
-    if event_json is not None:
-        return PipelineEventRecord.from_dict(_json_loads(cast(str, event_json)))
-    return PipelineEventRecord(
-        run_uri=run_uri,
-        sequence=cast(int, row["sequence"]),
-        timestamp=cast(str, row["timestamp"]),
-        scope=EventScope.from_dict(_json_loads(cast(str, row["scope_json"]))),
-        event_type=cast(str, row["event_type"]),
-        payload=cast(
-            Mapping[str, PlainData], _json_loads(cast(str, row["payload_json"]))
-        ),
-    )
+    if event_json is None:
+        raise AuthorityStoreError("stored audit event requires current event_json")
+    return PipelineEventRecord.from_dict(_json_loads(cast(str, event_json)))
 
 
 def _check_schema_connection(conn: sqlite3.Connection) -> AuthoritySchemaCheck:
@@ -3628,29 +3756,6 @@ def _check_schema_connection(conn: sqlite3.Connection) -> AuthoritySchemaCheck:
                 current_version=AUTHORITY_SCHEMA_VERSION,
             ),
         )
-    if version < AUTHORITY_SCHEMA_VERSION:
-        try:
-            tables = {
-                cast(str, row["name"])
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_schema WHERE type = 'table'"
-                )
-            }
-        except sqlite3.DatabaseError:
-            tables = set()
-        required_tables = set(_REQUIRED_SCHEMA_COLUMNS)
-        if version < 3:
-            required_tables.discard("prepared_attempt_receipts")
-        if version < 4:
-            required_tables.discard("managed_attempt_bindings")
-        if version < 5:
-            required_tables.discard("managed_attempt_unbind_receipts")
-        if required_tables - tables:
-            return AuthoritySchemaCheck(
-                current_version=AUTHORITY_SCHEMA_VERSION,
-                found_version=version,
-                failure=_invalid_schema_shape_failure(),
-            )
     if version < AUTHORITY_SCHEMA_VERSION:
         return AuthoritySchemaCheck(
             current_version=AUTHORITY_SCHEMA_VERSION,
@@ -3705,6 +3810,8 @@ def _schema_shape_failure(conn: sqlite3.Connection) -> AuthoritySchemaFailure | 
         if set(_REQUIRED_SCHEMA_COLUMNS) - existing_tables:
             return _invalid_schema_shape_failure()
         for table_name, expected_columns in _REQUIRED_SCHEMA_COLUMNS.items():
+            if table_name == "attempts":
+                expected_columns = expected_columns | {"input_bindings_json", "start_confirmed", "start_confirmed_at"}
             columns = {
                 cast(str, row["name"])
                 for row in conn.execute(f"PRAGMA table_info({table_name})")
@@ -3783,6 +3890,10 @@ def _snapshot(
     return AuthoritativeRunSnapshot(
         run_uri=run_uri,
         status=RunStatus(cast(str, run_row["status"])),
+        reason=_reason_from_json(cast(str | None, run_row["reason_json"])),
+        started_at=run_row["started_at"],
+        finished_at=run_row["finished_at"],
+        started_at_known=bool(run_row["started_at_known"]),
         schema_version=AUTHORITY_SCHEMA_VERSION,
         revision=revision,
         stages=stages,
@@ -3857,6 +3968,10 @@ def _stage_snapshot(
             (None if commit_row is None else commit_row["commit_id"],),
         )
     )
+    binding_row = conn.execute("SELECT binding_json FROM action_result_bindings WHERE stage_name = ?", (stage_name,)).fetchone()
+    binding = None if binding_row is None else ActionResultBinding.from_dict(_json_loads(str(binding_row["binding_json"])))
+    if binding is not None:
+        latest_commit, facts = binding.commit, binding.artifact_facts
     return StageLifecycleSnapshot(
         stage_name=stage_name,
         status=status,
@@ -3865,6 +3980,7 @@ def _stage_snapshot(
         active_lease=active_lease,
         latest_commit=latest_commit,
         artifact_facts=facts,
+        result_binding=binding,
         reliability_policy_facts=_reliability_policy_facts(
             conn,
             stage_name=stage_name,
@@ -3895,6 +4011,9 @@ def _attempt_from_row(
         revision=_revision_for(conn, cast(int, row["revision_sequence"])),
         created_at=cast(str, row["created_at"]),
         owner=cast(str | None, row["owner_id"]),
+        input_bindings=decode_bindings(None if row["input_bindings_json"] is None else _json_loads(row["input_bindings_json"])),
+        start_confirmed=None if row["start_confirmed"] is None else bool(row["start_confirmed"]),
+        start_confirmed_at=row["start_confirmed_at"],
         reason=_reason_from_json(cast(str | None, row["reason_json"])),
     )
 
@@ -4199,11 +4318,63 @@ def _require_run_status(conn: sqlite3.Connection) -> RunStatus:
     return RunStatus(cast(str, row["status"]))
 
 
-def _require_no_cancellation_epoch(conn: sqlite3.Connection) -> None:
-    """Fence lifecycle creation while the effective cancellation settles."""
+def _prepared_binding_row(
+    conn: sqlite3.Connection, assignment_id: str, attempt_id: str,
+) -> sqlite3.Row:
+    return conn.execute(
+        """
+        SELECT binding.attempt_id AS bound_attempt, binding.state AS binding_state, binding.fence,
+               receipt.attempt_id AS receipt_attempt, attempt.status AS attempt_status,
+               attempt.reason_json, attempt.stage_name, owner.assignment_id AS owner,
+               CASE WHEN receipt.attempt_id IS NOT NULL AND owner.assignment_id IS NULL
+                      AND attempt.status = 'FAILED'
+                      AND json_extract(attempt.reason_json, '$.detail.assignment_id') IS NULL THEN EXISTS (
+                    SELECT 1 FROM managed_attempt_unbind_receipts AS other
+                    WHERE other.attempt_id = :attempt_id AND other.assignment_id != :assignment_id
+               ) END AS other_receipt
+        FROM (SELECT 1)
+        LEFT JOIN managed_attempt_bindings AS binding
+            ON binding.assignment_id = :assignment_id
+        LEFT JOIN managed_attempt_unbind_receipts AS receipt
+            ON receipt.assignment_id = :assignment_id
+        LEFT JOIN attempts AS attempt
+            ON attempt.attempt_id = :attempt_id
+        LEFT JOIN managed_attempt_bindings AS owner
+            ON owner.attempt_id = :attempt_id
+        """,
+        {"assignment_id": assignment_id, "attempt_id": attempt_id},
+    ).fetchone()
 
-    if conn.execute("SELECT 1 FROM cancellation_epochs WHERE id = 1").fetchone():
+
+def _cancellation_covers(conn: sqlite3.Connection, attempt_id: str | None) -> bool:
+    if conn.execute("SELECT 1 FROM cancellation_epochs WHERE id = 1").fetchone() is None:
+        return False
+    return attempt_id is None or conn.execute(
+        "SELECT 1 FROM action_producers WHERE attempt_id = ? AND active = 1",
+        (attempt_id,),
+    ).fetchone() is None
+
+
+def _require_no_cancellation_epoch(conn: sqlite3.Connection, *, attempt_id: str | None = None) -> None:
+    """Fence lifecycle creation while effective cancellation settles."""
+
+    if _cancellation_covers(conn, attempt_id):
         raise AuthorityStoreError("run cancellation epoch is effective")
+
+
+
+def _update_run_timing(
+    conn: sqlite3.Connection, status: RunStatus, revision: BackendRevision
+) -> None:
+    row = conn.execute("SELECT started_at, started_at_known FROM run_state WHERE id = 1").fetchone()
+    started, finished = run_transition_timestamps(
+        started_at=row["started_at"], started_at_known=bool(row["started_at_known"]),
+        to_status=status, timestamp=cast(str, revision.created_at),
+    )
+    conn.execute(
+        "UPDATE run_state SET started_at = ?, finished_at = ? WHERE id = 1",
+        (started, finished),
+    )
 
 
 def _touch_run(conn: sqlite3.Connection, revision: BackendRevision) -> None:
@@ -4419,16 +4590,6 @@ def _admission_matches(
     } == dict(metadata)
 
 
-def _event_matches_record(event: PipelineEvent, record: PipelineEventRecord) -> bool:
-    if (
-        record.scope != event.scope
-        or record.event_type != event.event_type
-        or record.payload != event.payload
-    ):
-        return False
-    return event.timestamp is None or record.timestamp == event.timestamp
-
-
 def _validate_observer_fact_run_uri(actual: str, expected: str, label: str) -> None:
     if actual != expected:
         raise AuthorityStoreError(
@@ -4455,3 +4616,12 @@ def _positive_seconds(value: object) -> int:
 
 
 __all__ = ["SQLitePerRunAuthorityStore"]
+
+
+def _latest_stage_commit_id(conn: sqlite3.Connection, stage_name: str) -> str | None:
+    """Resolve the stage's original commit through its native result binding."""
+    binding = conn.execute("SELECT binding_json FROM action_result_bindings WHERE stage_name = ?", (stage_name,)).fetchone()
+    if binding is not None:
+        return ActionResultBinding.from_dict(_json_loads(str(binding["binding_json"]))).commit.commit_id
+    row = conn.execute("SELECT commit_id FROM commits WHERE stage_name = ? ORDER BY revision_sequence DESC LIMIT 1", (stage_name,)).fetchone()
+    return None if row is None else str(row["commit_id"])

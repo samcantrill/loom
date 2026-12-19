@@ -28,6 +28,7 @@ from loom.queue._remote_stage_execution import (
     REMOTE_EXECUTION_CAPABILITY,
     ResidentProfileDescriptor,
 )
+from loom.queue._agent_session_replacement import _build_replacement_projection
 from loom.queue.agent_sessions import (
     AgentOffer,
     AgentOfferRenewal,
@@ -48,7 +49,6 @@ from loom.queue.agent_sessions import (
     ScopedAuthorizer,
     TransportPrincipalPolicy,
     _REPLACEMENT_ASSIGNMENT_REFERENCE_CLASSES,
-    _build_replacement_projection,
     initialize_agent_session_schema,
 )
 from loom.queue.errors import QueueConflictError, QueueServiceError, QueueStorageError
@@ -871,8 +871,9 @@ def test_operator_control_scope_denial_happens_before_control_persistence(
         daemon.stop()
 
 
+@pytest.mark.parametrize("shared,administrative", [(False, False), (True, False), (True, True)])
 def test_remote_start_permit_serializes_with_cancellation_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool, administrative: bool
 ) -> None:
     capabilities = (
         "python",
@@ -890,6 +891,7 @@ def test_remote_start_permit_serializes_with_cancellation_request(
             ),
         )
     )
+    policy = replace(policy, principals=_policy().principals)
     config = _config(tmp_path, policy)
     LocalDaemon.initialize(config)
     daemon = LocalDaemon(config)
@@ -910,6 +912,12 @@ def test_remote_start_permit_serializes_with_cancellation_request(
                 retirement_verifier=_TEST_RETIREMENT_VERIFIER,
             )
         )
+        from loom.queue._action_results import ActionResults
+        actions = ActionResults(daemon._connection)
+        if shared:
+            actions.select(run_uri="run://cancelled", node="stage", scope={}, identity={"digest": "shared"}, attempt_id="attempt-assignment-cancelled")
+            actions.select(run_uri="run://waiting", node="renamed", scope={}, identity={"digest": "shared"})
+            actions.detach_graph("run://cancelled", "cancel-op")
         with daemon._connection() as conn:
             for assignment_id, run_uri in (
                 ("assignment-permitted", "run://permitted"),
@@ -937,7 +945,7 @@ def test_remote_start_permit_serializes_with_cancellation_request(
                 "accepted_at, authority_operation_id, run_priority, "
                 "enqueue_sequence, cancellation_operation_id) "
                 "VALUES ('admission-cancelled', 'item-cancelled', ?, "
-                "'run://cancelled', 'digest', 'managed-stage', 'CANCELLED', ?, "
+                "'run://cancelled', 'digest', 'managed-stage', 'CANCELLING', ?, "
                 "'authority-op', 0, 1, 'cancel-op')",
                 (str(handshake["coordinator_id"]), "2020-01-01T00:00:00Z"),
             )
@@ -958,11 +966,31 @@ def test_remote_start_permit_serializes_with_cancellation_request(
             "assignment-permitted",
             fence="fence-assignment-permitted",
         )
-        assert not _view(daemon).start_permit(
+        assert _view(daemon).start_permit(
             session.session_id,
             "assignment-cancelled",
             fence="fence-assignment-cancelled",
-        )
+        ) is shared
+        if shared:
+            assert calls.pop() == ("assignment-cancelled", "fence-assignment-cancelled")
+            if administrative:
+                control = AgentControl(
+                    operation_id="control-cancel-shared",
+                    kind=AgentControlKind.DRAIN,
+                    agent_id=session.agent_id,
+                    expected_session_id=session.session_id,
+                    expected_config_revision=session.config_revision,
+                    pool="default", cancel_active=True, reason="maintenance",
+                )
+                monkeypatch.setattr(execution, "cancellation_epoch_receipt", lambda *args: object())
+                with daemon._cycle_lock:
+                    daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR)).control_agent(control)
+                    assert not actions.producer_needed("run://cancelled", "stage")
+                    assert _view(daemon).next_control(session.session_id) == control
+                assert actions.select(run_uri="run://waiting", node="renamed", scope={}, identity={"digest": "shared"})["decision"] == "failed"
+            else:
+                actions.detach_graph("run://waiting", "cancel-final")
+            assert not _view(daemon).start_permit(session.session_id, "assignment-cancelled", fence="fence-assignment-cancelled")
         assert calls == [("assignment-permitted", "fence-assignment-permitted")]
         with daemon._connection() as conn:
             rows = dict(
@@ -972,8 +1000,132 @@ def test_remote_start_permit_serializes_with_cancellation_request(
             )
         assert rows == {
             "assignment-permitted": 1,
-            "assignment-cancelled": 0,
+            "assignment-cancelled": int(shared),
         }
+    finally:
+        daemon.stop()
+
+
+def test_scheduling_reload_enrolls_distinct_worker_without_fencing_live_session(
+    tmp_path: Path,
+) -> None:
+    policy = _policy()
+    config = _config(tmp_path, policy)
+    replacement = replace(
+        config,
+        agent_policy=replace(
+            policy,
+            agents=(
+                *policy.agents,
+                AgentPrincipalPolicy(
+                    "agent-b", "principal-b", "agent-b", ("default",), ("python",)
+                ),
+            ),
+            principals=(
+                replace(policy.principals[0], agent_ids=("agent-a", "agent-b")),
+            ),
+        ),
+    )
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        first = _register(daemon)
+        request = CoordinatorSchedulingReload(
+            operation_id="enroll-distinct-worker",
+            expected_scheduling_epoch=before.scheduling_epoch,
+            reason="add worker while existing session continues",
+        )
+        operator = daemon.operator_view(
+            LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR)
+        )
+        result = operator.reload_scheduling(request)
+        assert result["state"] == "applied"
+        assert result["configuration_revision"] == 2
+        assert result["scheduling_epoch"] != before.scheduling_epoch
+        assert operator.reload_scheduling(request) == result
+        # No reconciliation or session migration is needed for the old worker.
+        _view(daemon).publish_offer(
+            _offer(first.session_id, first.coordinator_epoch),
+            idempotency_key="existing-worker-after-enrollment",
+        )
+        second_view = daemon.agent_view(
+            LocalDaemonPrincipal("principal-b", LocalDaemonRole.AGENT, "agent-b")
+        )
+        second = second_view.register(
+            AgentRegistration(
+                idempotency_key="register-b",
+                coordinator_id=first.coordinator_id,
+                coordinator_epoch=first.coordinator_epoch,
+                agent_root_id="agent-root-b",
+                config_revision="config-1",
+                inventory_revision="inventory-1",
+                availability_revision="availability-1",
+                declared_pools=("default",),
+                declared_capabilities=("python",),
+                retirement_verifier=_TEST_RETIREMENT_VERIFIER,
+            )
+        )
+        assert second.agent_id == "agent-b"
+        assert second.policy_revision == first.policy_revision == policy.revision
+        second_view.publish_offer(
+            _offer(second.session_id, second.coordinator_epoch),
+            idempotency_key="new-worker-offer",
+        )
+        ScopedAuthorizer(daemon.config.agent_policy).require_operator(
+            LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR),
+            "drain",
+            agent_id="agent-b",
+            pool="default",
+        )
+    finally:
+        daemon.stop()
+
+
+@pytest.mark.parametrize("change", ["revision", "remove", "capability", "alias"])
+def test_live_enrollment_rejects_existing_worker_policy_mutations(
+    tmp_path: Path,
+    change: str,
+) -> None:
+    policy = _policy()
+    if change == "revision":
+        candidate = replace(policy, revision="policy-2")
+    elif change == "remove":
+        candidate = replace(policy, agents=())
+    elif change == "capability":
+        candidate = replace(
+            policy, agents=(replace(policy.agents[0], capabilities=()),)
+        )
+    else:
+        candidate = replace(
+            policy,
+            agents=(
+                *policy.agents,
+                replace(policy.agents[0], credential_id="rotated-credential"),
+            ),
+        )
+    config = _config(tmp_path, policy)
+    replacement = replace(config, agent_policy=candidate)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        first = _register(daemon)
+        result = daemon.operator_view(
+            LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR)
+        ).reload_scheduling(
+            CoordinatorSchedulingReload(
+                operation_id="reject-existing-worker-change",
+                expected_scheduling_epoch=before.scheduling_epoch,
+                reason="unsupported mutation during live enrollment",
+            )
+        )
+        assert result["code"] == "reload_rejected"
+        assert daemon.config is config
+        _view(daemon).publish_offer(
+            _offer(first.session_id, first.coordinator_epoch),
+            idempotency_key="old-policy-still-accepted",
+        )
     finally:
         daemon.stop()
 
@@ -1005,6 +1157,62 @@ def test_scheduling_reload_rejects_credential_change_for_a_live_agent_session(
         assert daemon.config is config
     finally:
         daemon.stop()
+
+
+@pytest.mark.parametrize("change", ["add", "open", "credential", "pool", "remove", "revision"])
+def test_maintenance_policy_addition_preserves_retained_session_scope(
+    tmp_path: Path, change: str,
+) -> None:
+    policy = _policy()
+    policy = replace(policy, principals=(replace(
+        policy.principals[0], actions=(*policy.principals[0].actions, "maintenance"),
+    ),))
+    rule = replace(policy.agents[0], capabilities=("python", "submitted-container-execution-v1"))
+    if change == "credential":
+        rule = replace(rule, credential_id="rotated-agent")
+    elif change == "pool":
+        rule = replace(rule, pools=("default", "extra"))
+    elif change == "remove":
+        rule = replace(rule, capabilities=("submitted-container-execution-v1",))
+    candidate = replace(policy, agents=(rule,))
+    if change == "revision":
+        candidate = replace(candidate, revision="policy-2")
+    config = _config(tmp_path, policy)
+    replacement = replace(config, agent_policy=candidate)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        session = _register(daemon)
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        if change != "open":
+            operator.maintenance({
+                "operation_id": "enable-policy-close", "maintenance_id": "enable-policy",
+                "maintenance_intent_digest": "enable-policy-intent", "action": "close",
+                "expected_revision": operator.observe_maintenance()["revision"], "check": None,
+            }, expected_coordinator_id=before.coordinator_id)
+            assert operator.observe_maintenance()["settled"]
+        request = CoordinatorSchedulingReload("enable-container-policy", before.scheduling_epoch, "Enable submitted images")
+        result = operator.reload_scheduling(request)
+        assert result["state"] == ("applied" if change == "add" else "failed")
+        assert operator.reload_scheduling(request) == result
+        # The pre-existing worker remains authorized but has gained no scope.
+        retained = _view(daemon).reconcile(session, session.coordinator_epoch, idempotency_key="unchanged-session")
+        assert retained == session
+        assert retained.capabilities == ("python",)
+        active = daemon.config
+    finally:
+        daemon.stop()
+    if change == "add":
+        restarted = LocalDaemon(active)
+        after = restarted.start()
+        try:
+            resumed = _view(restarted).reconcile(session, after.coordinator_epoch, idempotency_key="after-policy-restart")
+            assert resumed.capabilities == session.capabilities
+            assert resumed.session_id == session.session_id
+            assert restarted.config.agent_policy == candidate
+        finally:
+            restarted.stop()
 
 
 def test_policy_removal_fences_existing_session_and_overlap_reconciles(
@@ -1311,6 +1519,113 @@ def test_retirement_secret_rejects_before_mutation_and_is_redacted(
         daemon.stop()
 
 
+def test_owned_restart_indexes_current_offers_and_preserves_receipts(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    from loom.queue.agent_sessions import invalidate_current_offers
+    from loom.queue.local_daemon import _open_root
+
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda daemon: daemon._stop.wait())
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        session = _register(daemon)
+        view = _view(daemon)
+        offer = view.publish_offer(
+            _offer(session.session_id, session.coordinator_epoch),
+            idempotency_key="offer",
+        )
+        view.wait_for_work(
+            session.session_id,
+            session.availability_revision,
+            sequence=1,
+            wait_timeout_ms=1,
+        )
+    finally:
+        daemon.stop()
+
+    lookup = (
+        "SELECT expires_at FROM agent_offers WHERE session_id=? AND coordinator_epoch=? "
+        "AND availability_revision=? AND current=1"
+    )
+    key = (session.session_id, session.coordinator_epoch, session.availability_revision)
+
+    def rows(conn, table):
+        return conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+
+    def history(conn, ids):
+        conn.executemany(
+            "INSERT INTO agent_offers SELECT ?,session_id,coordinator_epoch,availability_revision,"
+            "offer_json,accepted_at,'2000-01-01T00:00:00Z',0 FROM agent_offers WHERE offer_id=?",
+            ((f"old-{i}", offer["offer_id"]) for i in ids),
+        )
+
+    with sqlite3.connect(config.control_database) as conn:
+        conn.execute("DROP INDEX agent_offers_current_session")
+        conn.execute("DROP INDEX agent_offers_session_revision")
+        conn.execute("DROP INDEX agent_offers_session")
+        conn.execute("DROP INDEX agent_controls_session")
+        history(conn, range(100))
+        expected = conn.execute(lookup, key).fetchall()
+        original = rows(conn, "agent_sessions"), rows(conn, "agent_poll_state")
+        assert expected and original[1][0][-1] is not None
+    _open_root(config.coordinator_root, role="coordinator")
+    with sqlite3.connect(config.control_database) as conn:
+        assert "SCAN agent_offers" in str(
+            conn.execute("EXPLAIN QUERY PLAN " + lookup, key).fetchall()
+        )
+        version = conn.execute("PRAGMA user_version").fetchone()
+    costs = []
+    for retained in (100, 10000):
+        daemon = LocalDaemon(config)
+        daemon.start()
+        daemon.stop()
+        with sqlite3.connect(config.control_database) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone() == version
+            assert (
+                rows(conn, "agent_sessions"),
+                rows(conn, "agent_poll_state"),
+            ) == original
+            assert (
+                conn.execute("SELECT COUNT(*) FROM agent_offers").fetchone()[0]
+                == retained + 1
+            )
+            plan = str(conn.execute("EXPLAIN QUERY PLAN " + lookup, key).fetchall())
+            assert (
+                "SEARCH agent_offers USING INDEX agent_offers_current_session" in plan
+            )
+            steps = []
+            conn.set_progress_handler(lambda: steps.append(1), 1)
+            assert conn.execute(lookup, key).fetchall() == expected
+            conn.set_progress_handler(None, 0)
+            costs.append(len(steps))
+            for table, index, predicate, args in (
+                ("agent_offers", "agent_offers_session_revision",
+                 "session_id=? AND availability_revision=?", (session.session_id, "absent")),
+                ("agent_offers", "agent_offers_session", "session_id=? ORDER BY rowid DESC LIMIT 1",
+                 (session.session_id,)),
+                ("agent_controls", "agent_controls_session", "session_id=? ORDER BY rowid DESC LIMIT 1",
+                 (session.session_id,)),
+            ):
+                plan = conn.execute(
+                    f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {predicate}", args
+                ).fetchall()
+                assert any(f"USING INDEX {index} (" in row[-1] for row in plan), plan
+                assert not any("TEMP B-TREE" in row[-1] for row in plan)
+            conn.execute("SAVEPOINT withdraw")
+            before = conn.total_changes
+            invalidate_current_offers(conn, session.session_id)
+            assert conn.total_changes == before + 1
+            conn.execute("ROLLBACK TO withdraw")
+            conn.execute("RELEASE withdraw")
+            if retained == 100:
+                history(conn, range(100, 10000))
+    assert costs[0] == costs[1]
+
+
 def test_offer_renewal_is_sequenced_replayed_and_retains_one_offer(
     tmp_path: Path,
 ) -> None:
@@ -1455,6 +1770,38 @@ def test_offer_wire_shape_uses_bounded_exact_capacity_atoms() -> None:
             "granularity": {"numerator": 1, "denominator": 1},
         },
     ]
+
+
+@pytest.mark.parametrize("ceiling", [1, 2, 1024])
+def test_offer_assignment_ceiling_preserves_default_wire_and_decision(
+    ceiling: int,
+) -> None:
+    original = _offer("session-1", "epoch-1")
+    current = original.value()
+    assert "max_concurrent_assignments" not in current
+    assert AgentOffer.from_value(current).max_concurrent_assignments == 1
+    explicit = {**current, "max_concurrent_assignments": ceiling}
+    decoded = AgentOffer.from_value(explicit)
+    assert decoded == replace(original, max_concurrent_assignments=ceiling)
+    if ceiling == 1:
+        assert json.dumps(decoded.value(), sort_keys=True) == json.dumps(
+            current, sort_keys=True
+        )
+        assert decoded.decision_value() == original.decision_value()
+    else:
+        assert decoded.value() == explicit
+        assert decoded.decision_value()["max_concurrent_assignments"] == ceiling
+
+
+@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "2", 1025])
+def test_offer_assignment_ceiling_rejects_invalid_wire(value: object) -> None:
+    with pytest.raises(QueueServiceError, match="max_concurrent_assignments"):
+        AgentOffer.from_value(
+            {
+                **_offer("session-1", "epoch-1").value(),
+                "max_concurrent_assignments": value,
+            }
+        )
 
 
 def test_gpu_offer_has_one_strict_exact_round_trip_without_private_binding() -> None:
@@ -1728,6 +2075,279 @@ def test_poll_sequence_rejects_stale_and_gap_and_keeps_one_replay_row(
         daemon.stop()
 
 
+@pytest.mark.parametrize("predecessor", [0, 2])
+@pytest.mark.parametrize("restart", [False, True])
+def test_recovery_proves_next_poll_absence_and_refuses_retired_gaps(tmp_path, predecessor, restart):
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        session = _register(daemon)
+        view = _view(daemon)
+        view.publish_offer(
+            _offer(session.session_id, session.coordinator_epoch),
+            idempotency_key="offer",
+        )
+        for sequence in range(1, predecessor + 1):
+            view.wait_for_work(
+                session.session_id, session.availability_revision,
+                sequence=sequence, wait_timeout_ms=1,
+            )
+        sequence = predecessor + 1
+        if restart:
+            daemon.stop()
+            daemon = LocalDaemon(config)
+            daemon.start()
+            view = _view(daemon)
+        before = _sqlite_snapshot(config.control_database)
+        with pytest.raises(QueueConflictError, match="history is unavailable|sequence has a gap"):
+            view.recover_poll(
+                session.session_id, session.availability_revision,
+                sequence=predecessor + 5, wait_timeout_ms=1,
+                coordinator_epoch=session.coordinator_epoch,
+            )
+        assert _sqlite_snapshot(config.control_database) == before
+        assert view.recover_poll(
+            session.session_id, session.availability_revision,
+            sequence=sequence, wait_timeout_ms=1,
+            coordinator_epoch=session.coordinator_epoch,
+        ) == {"state": "absent", "predecessor_sequence": predecessor}
+        if restart:
+            session = view.reconcile(session, str(view.handshake()["coordinator_epoch"]), idempotency_key="reconcile")
+            view.publish_offer(
+                _offer(session.session_id, session.coordinator_epoch), idempotency_key="restarted-offer",
+            )
+        assert view.wait_for_work(
+            session.session_id, session.availability_revision,
+            sequence=predecessor + 1, wait_timeout_ms=1,
+        )["sequence"] == predecessor + 1
+    finally:
+        daemon.stop()
+
+
+def test_current_epoch_recovery_preserves_exact_receipt_and_active_owner(tmp_path):
+    from loom.queue.agent_sessions import AgentPollActiveError, AgentSessionService
+
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        session = _register(daemon)
+        view = _view(daemon)
+        view.publish_offer(_offer(session.session_id, session.coordinator_epoch), idempotency_key="offer")
+        receipt = view.wait_for_work(session.session_id, session.availability_revision, sequence=1, wait_timeout_ms=1)
+        assert view.recover_poll(
+            session.session_id, session.availability_revision, sequence=1,
+            wait_timeout_ms=1, coordinator_epoch=session.coordinator_epoch,
+        ) == {**receipt, "state": "committed"}
+        with pytest.raises(QueueConflictError, match="identity conflicts"):
+            view.recover_poll(
+                session.session_id, session.availability_revision, sequence=1,
+                wait_timeout_ms=2, coordinator_epoch=session.coordinator_epoch,
+            )
+        service = AgentSessionService(daemon, LocalDaemonPrincipal("principal-a", LocalDaemonRole.AGENT, "agent-a"))
+        # Reserve through the native owner boundary but leave the live poll held.
+        service._begin_work_poll(session.session_id, session.availability_revision, sequence=2, wait_timeout_ms=1000)
+        for sequence in (2, 7):
+            with pytest.raises(AgentPollActiveError):
+                view.recover_poll(
+                    session.session_id, session.availability_revision, sequence=sequence,
+                    wait_timeout_ms=1000, coordinator_epoch=session.coordinator_epoch,
+                )
+    finally:
+        daemon.stop()
+
+
+def _delivery_journal(root):
+    from loom.queue.agent_session_transport import _RemoteAgentJournal
+
+    LocalDaemon.initialize_agent_root(root)
+    journal = _RemoteAgentJournal(root)
+    registration = journal.persist_registration_intent(AgentRegistration(
+        "register", "coordinator", "epoch", journal.root_id,
+        "config", "inventory", "availability", ("default",), ("python",),
+    ))
+    session = replace(
+        _replacement_projection_session(), session_id="session-1",
+        agent_root_id=journal.root_id,
+    )
+    journal.persist_session("register", registration.value(), session)
+    return journal, session
+
+
+def _prepare_delivery_poll(journal, session, sequence):
+    value = {
+        "session_id": session.session_id,
+        "availability_revision": session.availability_revision,
+        "sequence": sequence,
+        "wait_timeout_ms": 1,
+    }
+    return journal.prepare_poll(
+        session.session_id, session.availability_revision, sequence, value,
+    )
+
+
+@pytest.mark.parametrize("forms", [("inline", "inline"), ("shared", "shared"), ("inline", "shared")])
+def test_delivery_requests_survive_next_poll_and_restart(tmp_path, forms):
+    from loom.queue._shared_assignment import publish
+    from loom.queue.agent_session_transport import _RemoteAgentJournal
+    from loom.serialization import thaw_plain_data
+    from tests.unit.loom.queue.test_remote_stage_execution import _assignment_reference_fixture
+
+    profile, first, _, _, _ = _assignment_reference_fixture(tmp_path)
+    requests = (first, replace(first, assignment_id="assignment-2", attempt_id="attempt-2"))
+    root = tmp_path / "agent"
+    journal, session = _delivery_journal(root)
+    wires = []
+    try:
+        for sequence, (form, request) in enumerate(zip(forms, requests), 1):
+            wire = request.to_dict()
+            if form == "shared":
+                wire = publish(json.dumps(wire, sort_keys=True, separators=(",", ":")), request,
+                    root_id="control", roots=profile.shared_roots,
+                    session_id=session.session_id, issuer_epoch=session.coordinator_epoch)
+            wires.append(wire)
+            assert _prepare_delivery_poll(journal, session, sequence) is None
+            # An exchange lost before local commit leaves the exact intent pending.
+            assert journal.pending_poll() == (session.session_id, session.availability_revision, sequence)
+            assert _prepare_delivery_poll(journal, session, sequence) is None
+            result = {"result": "assignment", "request": wire, "sequence": sequence}
+            if form == "shared":
+                with pytest.raises(QueueConflictError, match="another session"):
+                    journal.complete_poll(session.session_id, sequence, {
+                        **result, "request": {**wire, "session_id": "another-session"},
+                    })
+                assert journal.delivery_request(session.session_id, request.assignment_id) is None
+            if sequence == 1:
+                with sqlite3.connect(root / "control.sqlite") as conn:
+                    conn.execute("CREATE TRIGGER interrupt_completion BEFORE UPDATE ON agent_poll_state_local "
+                        "BEGIN SELECT RAISE(ABORT, 'completion interrupted'); END")
+                with pytest.raises(sqlite3.IntegrityError, match="completion interrupted"):
+                    journal.complete_poll(session.session_id, sequence, result)
+                assert journal.delivery_request(session.session_id, request.assignment_id) is None
+                assert journal.unresolved_assignment_references() == ()
+                assert journal.pending_poll() == (session.session_id, session.availability_revision, sequence)
+                with sqlite3.connect(root / "control.sqlite") as conn:
+                    conn.execute("DROP TRIGGER interrupt_completion")
+            journal.complete_poll(session.session_id, sequence, result)
+            # A response lost after commit replays without a second delivery.
+            assert thaw_plain_data(_prepare_delivery_poll(journal, session, sequence)) == result
+            journal.complete_poll(session.session_id, sequence, result)
+            with pytest.raises(QueueConflictError, match="different result"):
+                journal.complete_poll(session.session_id, sequence, {**result, "sequence": sequence + 1})
+        assert not (root / "assignments").exists()
+    finally:
+        journal.close()
+    journal = _RemoteAgentJournal(root)
+    try:
+        assert journal.unresolved_assignment_references() == tuple(
+            sorted((session.session_id, request.assignment_id) for request in requests)
+        )
+        for request, wire in zip(requests, wires):
+            assert journal.delivery_request(session.session_id, request.assignment_id) == wire
+        with sqlite3.connect(root / "control.sqlite") as conn:
+            assert conn.execute("SELECT COUNT(*), sequence FROM agent_poll_state_local").fetchone() == (1, 2)
+            assert conn.execute("PRAGMA user_version").fetchone() == (12,)
+            assert conn.execute("SELECT COUNT(*) FROM agent_session_references").fetchone() == (2,)
+            assert dict(conn.execute("SELECT reference_id, reference_json FROM agent_session_references")) == {
+                request.assignment_id: json.dumps(wire, sort_keys=True, separators=(",", ":"))
+                for request, wire in zip(requests, wires)
+            }
+        # The per-assignment owner also rejects a conflicting request in a later poll.
+        _prepare_delivery_poll(journal, session, 3)
+        changed = {**wires[0], "issuer_epoch": "another-epoch"} if forms[0] == "shared" else {
+            **wires[0], "prepared_at": "2020-01-02T00:00:00Z",
+        }
+        with pytest.raises(QueueConflictError, match="different request"):
+            journal.complete_poll(session.session_id, 3, {"result": "assignment", "request": changed})
+        assert journal.delivery_request(session.session_id, first.assignment_id) == wires[0]
+        assert journal.pending_poll() == (session.session_id, session.availability_revision, 3)
+        journal.complete_poll(session.session_id, 3, {"result": "assignment", "request": wires[0]})
+        assert len(journal.unresolved_assignment_references()) == 2
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_confirmed_recovery_retains_delivery_racing_current_control(tmp_path, shared):
+    from loom.queue._shared_assignment import publish
+    from tests.unit.loom.queue.test_remote_stage_execution import _assignment_reference_fixture
+
+    profile, assignment, *_ = _assignment_reference_fixture(tmp_path)
+    journal, session = _delivery_journal(tmp_path / "agent")
+    wire = assignment.to_dict()
+    if shared:
+        wire = publish(
+            json.dumps(wire, sort_keys=True, separators=(",", ":")), assignment,
+            root_id="control", roots=profile.shared_roots,
+            session_id=session.session_id, issuer_epoch=session.coordinator_epoch,
+        )
+    try:
+        _prepare_delivery_poll(journal, session, 1)
+        journal.prepare_control(AgentControl(
+            operation_id="drain-delivery", kind=AgentControlKind.DRAIN,
+            agent_id=session.agent_id, expected_session_id=session.session_id,
+            expected_config_revision=session.config_revision,
+            pool="default", cancel_active=False, reason="maintenance",
+        ))
+        from loom.queue.agent_sessions import AgentPollActiveError
+
+        with pytest.raises(AgentPollActiveError, match="outcome is unresolved"):
+            _prepare_delivery_poll(journal, session, 2)
+        assert journal.pending_poll() == (session.session_id, session.availability_revision, 1)
+        result = {"result": "assignment", "sequence": 1, "request": wire}
+        with pytest.raises(QueueConflictError, match="was fenced"):
+            journal.complete_poll(session.session_id, 1, result)
+        journal.complete_poll(session.session_id, 1, result, recovered=True)
+        assert journal.delivery_request(session.session_id, assignment.assignment_id) == wire
+        assert journal.unresolved_assignment_references() == ((session.session_id, assignment.assignment_id),)
+        assert journal.recovery_poll(1) is None
+    finally:
+        journal.close()
+
+
+def test_rejected_poll_rewind_requires_original_predecessor_delivery(tmp_path):
+    from loom.queue.agent_session_transport import _canonical_digest
+    from tests.unit.loom.queue.test_remote_stage_execution import _assignment_reference_fixture
+
+    _, assignment, *_ = _assignment_reference_fixture(tmp_path)
+    journal, session = _delivery_journal(tmp_path / "agent")
+    predecessor = {"result": "assignment", "sequence": 1, "request": assignment.to_dict()}
+    delivery: PlainData = {"assignment_id": assignment.assignment_id, "request_digest": _canonical_digest(assignment.to_dict())}
+    try:
+        _prepare_delivery_poll(journal, session, 1)
+        journal.complete_poll(session.session_id, 1, predecessor)
+        _prepare_delivery_poll(journal, session, 2)
+        pending = journal.pending_poll()
+        before = journal.delivery_request(session.session_id, assignment.assignment_id)
+        with pytest.raises(QueueConflictError, match="delivery is not retained"):
+            journal.discard_absent_poll(
+                session.session_id, 2, predecessor_sequence=1,
+                predecessor_delivery={**delivery, "request_digest": "0" * 64},
+            )
+        assert journal.pending_poll() == pending
+        assert journal.delivery_request(session.session_id, assignment.assignment_id) == before
+        for absent_or_gap in (None, 0):
+            with pytest.raises(QueueServiceError, match="predecessor is invalid"):
+                journal.discard_absent_poll(
+                    session.session_id, 2, predecessor_sequence=absent_or_gap,
+                    predecessor_delivery=delivery,
+                )
+            assert journal.pending_poll() == pending
+            assert journal.delivery_request(session.session_id, assignment.assignment_id) == before
+        journal.discard_absent_poll(
+            session.session_id, 2, predecessor_sequence=1, predecessor_delivery=delivery,
+        )
+        assert journal.pending_poll() is None
+        assert journal.recovery_poll(1) is None
+        assert journal.next_poll_sequence(session.session_id) == 2
+        assert journal.delivery_request(session.session_id, assignment.assignment_id) == assignment.to_dict()
+    finally:
+        journal.close()
+
+
 def test_poll_identity_and_cleanup_are_scoped_to_the_principal(tmp_path: Path) -> None:
     policy = AgentPolicyConfig(
         agents=(
@@ -1986,6 +2606,30 @@ def test_every_agent_operation_is_causally_outside_execution_owners(
         daemon.stop()
 
 
+def test_resource_projections_require_current_wire_fields(tmp_path: Path) -> None:
+    from loom.queue.local_daemon import AgentProjection, DaemonStatus
+
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        _register(daemon)
+        for projection, reader, field in (
+            (daemon.status(), DaemonStatus.from_dict, "local_resource_status"),
+            (daemon.agent("agent-a"), AgentProjection.from_dict, "resource_status"),
+        ):
+            current = projection.to_dict()
+            assert reader(current) == projection
+            retired = dict(current)
+            del retired[field]
+            with pytest.raises(QueueServiceError):
+                reader(retired)
+            assert projection.to_dict() == current
+    finally:
+        daemon.stop()
+
+
 def test_gpu_availability_update_is_atomic_replayable_and_inspectable(
     tmp_path: Path,
 ) -> None:
@@ -2088,16 +2732,157 @@ def test_gpu_availability_update_is_atomic_replayable_and_inspectable(
             "observation_stale"
         }
         assert not any(item.available for item in expired.resource_status)
-        legacy = initial.value()
-        legacy.pop("resource_status")
-        historical = AgentOffer.from_value(legacy)
-        assert historical.gpu_devices == devices
-        assert historical.gpu_atoms == ()
-        assert not any(
-            atom.owner_resource_kind == "gpu" for atom in historical.capacity_atoms
-        )
-        assert {item.reason_code for item in historical.resource_status} == {
-            "observation_unavailable"
-        }
+        from loom.queue.agent_session_transport import _dispatch
+
+        before = _sqlite_snapshot(config.control_database)
+        for omitted in ("resource_status", "external_slurm_profiles"):
+            retired = initial.value()
+            retired.pop(omitted)
+            with pytest.raises(QueueServiceError, match="agent offer is invalid"):
+                _dispatch(_view(daemon), "offer", {
+                    "offer": retired,
+                    "idempotency_key": "retired-offer",
+                    "expected_availability_revision": None,
+                })
+            assert _sqlite_snapshot(config.control_database) == before
     finally:
         daemon.stop()
+
+
+@pytest.mark.parametrize(("reference_capable", "restart_before_poll"), [(True, False), (False, False), (True, True)])
+def test_shared_reference_target_publication_poll_and_restart(tmp_path, monkeypatch, reference_capable, restart_before_poll):
+    from tests.unit.loom.queue.test_remote_stage_execution import _assignment_reference_fixture, _agent_provider_descriptors
+    from loom.queue.agent_sessions import _target_remote_delivery
+    from loom.queue._remote_stage_execution import REMOTE_EXECUTION_CAPABILITY, REGULAR_FILE_RELAY_CAPABILITY
+    import loom.queue._shared_assignment as payloads
+    from loom.serialization import thaw_plain_data
+    profile, request, encoded, orphan_ref, path = _assignment_reference_fixture(tmp_path)
+    capabilities = ("python", REMOTE_EXECUTION_CAPABILITY, REGULAR_FILE_RELAY_CAPABILITY, "shared-execution-v1", payloads.CAPABILITY)
+    policy = _policy()
+    policy = replace(policy, agents=(replace(policy.agents[0], capabilities=capabilities),))
+    config = replace(_config(tmp_path), agent_policy=policy,
+        shared_roots=profile.shared_roots, assignment_payload_root_id="control")
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        view = _view(daemon)
+        handshake = view.handshake()
+        registration = AgentRegistration("shared-register", str(handshake["coordinator_id"]), str(handshake["coordinator_epoch"]),
+            "shared-agent-root", "config-1", "inventory-1", "availability-1", ("default",), capabilities if reference_capable else capabilities[:-1],
+            retirement_verifier=_TEST_RETIREMENT_VERIFIER)
+        session = view.register(registration)
+        view.publish_offer(AgentOffer(session.session_id, session.coordinator_epoch, "config-1", "inventory-1", "availability-1",
+            1, 1, 30, _agent_provider_descriptors("cpu", "memory"), resident_profiles=(profile.descriptor,)), idempotency_key="shared-offer")
+        source = tmp_path / "source"
+        source.write_bytes(b"input")
+        def target():
+            _target_remote_delivery(daemon, session_id=session.session_id, availability_revision="availability-1",
+                request=request, run_uri="file:///run", input_paths={"input-1": source})
+        if not reference_capable:
+            with pytest.raises(QueueServiceError, match="shared-assignment-reference-v1"):
+                target()
+            with sqlite3.connect(config.control_database) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM agent_deliveries").fetchone()[0] == 0
+            return
+        real_publish = payloads.publish
+        def interrupted(*args, **kwargs):
+            real_publish(*args, **kwargs)
+            raise OSError("after publication before commit")
+        monkeypatch.setattr(payloads, "publish", interrupted)
+        with pytest.raises(OSError, match="before commit"):
+            target()
+        with sqlite3.connect(config.control_database) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM agent_deliveries").fetchone()[0] == 0
+        assert path.read_bytes() == encoded.encode()
+        monkeypatch.setattr(payloads, "publish", real_publish)
+        target()
+        target()
+        issuer_epoch = session.coordinator_epoch
+        if restart_before_poll:
+            daemon.stop()
+            daemon = LocalDaemon(config)
+            daemon.start()
+            view = _view(daemon)
+            session = view.reconcile(session, str(view.handshake()["coordinator_epoch"]), idempotency_key="target-reconcile")
+            view.publish_offer(AgentOffer(session.session_id, session.coordinator_epoch, "config-1", "inventory-1", "availability-1",
+                1, 1, 30, _agent_provider_descriptors("cpu", "memory"), resident_profiles=(profile.descriptor,)), idempotency_key="restarted-offer")
+        delivered = view.wait_for_work(session.session_id, "availability-1", sequence=1, wait_timeout_ms=1)
+        ref = thaw_plain_data(delivered["request"])
+        assert isinstance(ref, dict)
+        assert ref["sha256"] == hashlib.sha256(encoded.encode()).hexdigest()
+        assert ref["issuer_epoch"] == issuer_epoch
+        assert view.wait_for_work(session.session_id, "availability-1", sequence=1, wait_timeout_ms=1) == delivered
+        assert view.recover_poll(
+            session.session_id, "availability-1", sequence=1, wait_timeout_ms=1,
+            coordinator_epoch=session.coordinator_epoch,
+        ) == {**delivered, "state": "committed"}
+        assert view.recover_poll(
+            session.session_id, "availability-1", sequence=2, wait_timeout_ms=1,
+            coordinator_epoch=session.coordinator_epoch,
+        ) == {
+            "state": "absent", "predecessor_sequence": 1,
+            "predecessor_delivery": {
+                "assignment_id": ref["assignment_id"],
+                "request_digest": hashlib.sha256(json.dumps(
+                    thaw_plain_data(delivered["request"]), sort_keys=True, separators=(",", ":"),
+                ).encode()).hexdigest(),
+            },
+        }
+        with sqlite3.connect(config.control_database) as conn:
+            assert conn.execute("SELECT request_json FROM agent_deliveries").fetchone()[0] == encoded
+        daemon.stop()
+        daemon = LocalDaemon(config)
+        daemon.start()
+        recovered = _view(daemon).recover_poll(session.session_id, "availability-1", sequence=1, wait_timeout_ms=1, coordinator_epoch=session.coordinator_epoch)
+        assert recovered["state"] == "committed"
+        assert recovered["request"] == delivered["request"]
+        assert path.read_bytes() == encoded.encode()
+    finally:
+        daemon.stop()
+    other = replace(config, assignment_payload_root_id=None)
+    with pytest.raises(QueueConflictError, match="durable deployment binding"):
+        LocalDaemon(other).start()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_assignment_root_reload_binds_before_activation_and_restart(tmp_path, monkeypatch, interrupt):
+    from tests.unit.loom.queue.test_remote_stage_execution import _assignment_reference_fixture
+    profile, *_ = _assignment_reference_fixture(tmp_path)
+    roots = dict(profile.shared_roots)
+    roots["alternate"] = roots["control"]
+    config = replace(_config(tmp_path), shared_roots=roots)
+    replacement = replace(config, assignment_payload_root_id="control")
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        if interrupt:
+            original = daemon._record_scheduling_reload_intent
+            def after_acceptance(**kwargs):
+                original(**kwargs)
+                raise RuntimeError("after accepted reload intent")
+            monkeypatch.setattr(daemon, "_record_scheduling_reload_intent", after_acceptance)
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        request = CoordinatorSchedulingReload("select-assignment-root", before.scheduling_epoch, "select protected control root")
+        if interrupt:
+            with pytest.raises(RuntimeError, match="accepted reload intent"):
+                operator.reload_scheduling(request)
+        else:
+            assert operator.reload_scheduling(request)["state"] == "applied"
+        with sqlite3.connect(config.control_database) as conn:
+            assert conn.execute("SELECT value FROM root_metadata WHERE key = 'assignment_payload_root_id'").fetchone() == ("control",)
+            assert conn.execute("SELECT COUNT(*) FROM agent_deliveries").fetchone()[0] == 0
+    finally:
+        daemon.stop()
+    for rejected in (config, replace(replacement, assignment_payload_root_id="alternate")):
+        with pytest.raises(QueueConflictError, match="durable deployment binding"):
+            LocalDaemon(rejected).start()
+    restarted = LocalDaemon(replacement)
+    restarted.start()
+    try:
+        with sqlite3.connect(config.control_database) as conn:
+            assert conn.execute("SELECT value FROM root_metadata WHERE key = 'assignment_payload_root_id'").fetchone() == ("control",)
+            assert conn.execute("SELECT state FROM scheduling_reloads WHERE operation_id = 'select-assignment-root'").fetchone() == ("applied",)
+    finally:
+        restarted.stop()

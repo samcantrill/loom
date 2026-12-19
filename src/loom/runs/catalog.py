@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from loom.pipeline.stores import PerRunAuthorityStore
 
 from .models import CatalogIndexResult, ListRunsResult, RunComparison, RunFilter
+from .query import RunQuery
+from ._query_page import QueryPage
 
 
 class RunCatalog:
@@ -30,12 +36,16 @@ class RunCatalog:
 
         return cls(path)
 
-    def rebuild(self) -> CatalogIndexResult:
-        """Rebuild the derived catalog from authoritative run-store metadata."""
+    def rebuild(self, *, discovery_only: bool = False) -> CatalogIndexResult:
+        """Refresh external imports/deletions; optionally rebuild only discovery.
+
+        Discovery stores membership and creation time, never lifecycle status.
+        The default also retains the existing full summary-catalog rebuild.
+        """
 
         from ._sqlite import rebuild_catalog
 
-        return rebuild_catalog(self.collection_path)
+        return rebuild_catalog(self.collection_path, discovery_only=discovery_only)
 
     def scan_current(self) -> ListRunsResult:
         """Directly scan the local collection for current run summaries."""
@@ -63,6 +73,25 @@ class RunCatalog:
             right_run_uri=right,
             warnings=current.warnings,
         )
+
+    def search(
+        self,
+        query: RunQuery,
+        *,
+        authority_factory: Callable[[str], PerRunAuthorityStore] | None = None,
+    ) -> QueryPage:
+        """Search this explicit local collection with bounded live pages and coverage.
+
+        Requires CollectionScope; authority absence stays unavailable rather than
+        promoting materialized lifecycle state into current truth.
+        A trusted local caller may bind the authority selected by its protected
+        deployment through ``authority_factory``. The factory receives each
+        candidate run URI from this collection; it does not widen collection
+        membership or replace lifecycle facts with discovery-index metadata.
+        """
+        from ._query_local import search_collection
+
+        return search_collection(self.collection_path, query, authority_factory=authority_factory)
 
 
 __all__ = ["RunCatalog"]

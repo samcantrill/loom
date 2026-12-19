@@ -1,5 +1,93 @@
 # `loom.pipeline.stores.run_store` Specification
 
+## Current lifecycle status and historical evidence
+
+Native execution reads and transitions lifecycle state through authority. The
+execution adapter and managed preparation no longer refresh run or stage
+`status.json` files. Legacy `LocalRunStore` status methods remain explicit
+historical file readers/writers for portable imports and older bundles; they do
+not provide current lifecycle truth. Resume uses the authority-backed adapter.
+The adapter returned by `create_authority_backed_serial_run_store` also uses a
+single authoritative snapshot for `inspect_run_state()`, combining its run/stage
+status and attempts with retained local failure, input/output and log evidence.
+Worker requests, results, logs and output facts remain retained. Managed request
+preparation uses the admitted attempt number, including after a failed retry,
+and never infers identity from the latest status file.
+
+`inspect_run_status` and backend inspection use the selected live authority.
+Without an explicitly configured service, a stopped run with a checkpointed
+run-local SQLite authority can be inspected read-only. This path reads retained
+bytes into a private memory database and requires the current SQLite schema
+(v11). Retained files are never migrated or repaired. It does not start a service or claim work. The source
+includes `reference_source: retained_read_only`; the backend result includes the
+committed revision. Retained WAL/journal requiring recovery, unsupported schemas,
+and absent authority produce unavailable diagnostics rather than a pending state
+or a stale status-file fallback. No application should query the private SQL.
+
+`write_offline_evidence_manifest(..., authority_store=...)` explicitly captures
+historical evidence. When authority is selected, status comes from one snapshot;
+`state_source.details` records `historical`, `observed_at`, and
+`authority_revision`. Later transitions do not refresh that export. Unavailable
+authority is recorded as incomplete evidence with a reason. Legacy manifests and
+projection-bearing historical imports retain their existing admission checks and
+remain non-authoritative. The layout and local status APIs described below also
+cover that historical format.
+
+Coordinators can read the committed outcome of one prepared binding by run URI,
+assignment ID and attempt ID. An exact read reports an absent binding, a pending
+binding, an unbind, a granted fence or a pre-start failure reason. A conflicting
+attempt or unavailable authority raises an error. Reading these facts leaves the
+run revision unchanged.
+
+For a service-backed Slurm deployment, upgrade the authority service before
+enabling the coordinator. A coordinator with Slurm profiles requires the per-run
+fencing capability in `/ready` to advertise `read_prepared_binding: true`.
+Reload also checks this capability while retired Slurm profiles still own work.
+Resident-only coordinators can continue using an earlier service or a custom
+adapter. The service authorizes receipt reads against the coordinator principal
+for the admitted run. Embedded authority and its coordinator ship together.
+
+Run lifecycle timing is retained transactionally by both authority backends.
+`AuthoritativeRunSnapshot.started_at` records the first authoritative transition
+to `RUNNING`, including managed worker start confirmation, and survives recovery.
+Admission directly as `RUNNING` records the admission time. Creation, planning,
+submission, and attempt allocation do not imply a start. `finished_at` records
+the current transition to `SUCCEEDED`, `FAILED`, or `CANCELLED`; reopening clears
+that finish. Cancellation before execution has a finish and no start.
+`INTERRUPTED` retains unfinished, recoverable timing semantics. Audit, cleanup,
+and other revision updates do not alter either lifecycle timestamp. The execution
+status adapter projects these facts without substituting creation/revision times.
+
+Stage execution timing uses the latest attempt's confirmed start and its own
+successful output commit. Query, catalogue and execution status use the same
+`StageLifecycleSnapshot.execution_timing(run_uri)` interpretation. Preparation
+is not execution; a reused producer commit is not a new consumer execution
+finish. Failed, cancelled or otherwise terminal stages without a retained finish
+witness expose an unknown finish rather than their last revision timestamp.
+
+Current run and stage snapshot wire payloads contain every member emitted by
+their writers, including explicit null timing and empty reliability collections.
+Missing members are rejected instead of converted into unknown timing or known
+empty evidence. The current result-binding member remains conditional on a
+binding being present. Object-construction defaults do not admit incomplete
+wire payloads, and the current serialized shape is unchanged.
+
+New runs have `started_at_known=True`; a null start then means never started.
+An unknown start remains `started_at_known=False` when admitted evidence lacks
+that fact; retrying must not invent its original start. The embedded authority
+and workspace coordination require schema 11; the service repository requires
+schema 12. Fresh initialization creates the complete current schema. Existing
+databases must already have the current schema, metadata and required columns.
+Reads, writes and service startup refuse older, newer or incomplete state without
+upgrading or repairing it. Preserve unsupported roots and initialize fresh state
+with the current runtime. Current SQLite transaction recovery remains supported.
+
+New authority-backed offline exports preserve the lifecycle timestamps in
+`run_status` and record `state_source.details.run_timing.started_at_known`.
+Offline import retains timing only when this knowledge declaration is present;
+older status projections may have substituted unrelated times and are admitted
+with unknown run timing. Import time is never substituted for execution time.
+
 ## 1. Purpose
 
 The run store is the persistent state layer for `loom` pipeline runs.
@@ -47,28 +135,41 @@ private; status files, artifact indexes, events, and catalogs remain payload,
 audit, or projection surfaces unless a backend contract records them as
 authoritative facts.
 
-V9-post starts the public naming transition. The root
-`loom.pipeline.stores.RunStore` export now means the authority-backed run
+The root `loom.pipeline.stores.RunStore` export is the authority-backed run
 lifecycle surface produced by `create_run_store(...)`, with scoped
 `StageStore` handles for stage lifecycle, attempts, leases, submitted
 operations, fenced output commits, snapshots, recovery, and cleanup facts. An
 explicit checksum-repair rerun appends a successor output commit naming the
 current predecessor; snapshots project only the successor facts while authority
 history retains both immutable commits. Ordinary changed-config reruns do not
-receive replacement authority. The
-older path-shaped aggregate in `loom.pipeline.stores.run_store` is named
-`LegacyRunStore` while runtime callers are migrated in later phases. Local run
-files remain useful for materialization and projections, but they must not
-satisfy the public authority `RunStore` contract.
+receive replacement authority. Runtime consumers take existing narrow owners
+for stage state, plans, prepared runs, configuration, artifact indexes, events,
+reliability, workspaces and local paths. The former path-shaped aggregate and
+its compatibility constructor are removed. `RuntimeServices` remains the
+explicit executor-factory service bundle. Local run files remain useful for
+materialization and projections, but do not satisfy the authority `RunStore`
+contract.
+
+`prepare_stage_attempt` receives these owners explicitly and takes `run_status`
+from the caller's admitted lifecycle context. Managed callers preserve the
+authority-issued attempt and input bindings; standalone callers can allocate
+from their stage-state owner. Protected project metadata still loads through
+the checked report, prepared-run, captured-configuration and artifact-path
+owners before request persistence.
+
+`RunStatusStore.write_run_status(..., intent=TransitionIntent.NORMAL)` is the
+single status-write contract. Authority-backed writes apply the intent through
+guarded transitions. `LocalRunStore` writes ordinary evidence projections and
+rejects recovery/resume intent without changing files. Reliability helpers take
+an explicit run status and required `RunReliabilityStore`; a missing persistence
+capability is an error, never a reason to omit a required transaction.
 
 The output-commit history is available through the backend-neutral
-`list_output_commits` read as commit/fact composites in revision order. Local
-authority schema v1 migrates atomically to v2, and the authority-service
-repository migrates its known v3 output table to v4. Complete older stores keep
-their commit and artifact facts; invalid or unknown layouts fail without a
-partial table replacement.
+`list_output_commits` read as commit/fact composites in revision order. Current
+authority stores retain commit and artifact facts across reopen. Unsupported
+layouts are refused without table replacement or conversion.
 
-V9-post also splits local file/materialization access behind
+Local file/materialization access is available through
 `RunArtifactStore` and `StageArtifactStore`. These surfaces expose paths,
 config snapshots, provenance documents, logs, worker handoff files, generated
 files, workspaces, and artifact payload roots only. They intentionally do not
@@ -127,6 +228,25 @@ pipeline, execution, provenance, and resume state can be inspected without
 domain tooling.
 
 ---
+
+### Original action result bindings
+
+A native action consumer may be `SUCCEEDED` with no local attempt or new commit.
+Its `StageLifecycleSnapshot.result_binding` records the original producer commit,
+artifact facts, claim/execution identities and candidate-bound verification. The
+snapshot's `latest_commit` and `artifact_facts` project those original facts.
+Downstream readiness and prepared-attempt binding accept that original commit;
+run/node aliases do not become producer identities. Binding is immutable and
+idempotent, and a fresh binding cannot cross a cancellation epoch.
+
+The coordinator authority also retains exact producer continuation permission
+for a shared claim. This permission is distinct from graph demand and physical
+assignment ownership. Revoking it does not prove process containment; normal
+fencing, terminal-winner behavior and release checks still apply. Only trusted
+coordinator mutations bind/release this permission. Current per-run SQLite and
+authority-service schemas retain result bindings and producer permissions
+together. Coordinator control schema 20 retains claims, demands and detachments.
+Startup requires the complete current schema. See [action lifecycle](agent-preparation.md#verified-action-results-across-graphs).
 
 ## 2. Core Position
 
@@ -230,10 +350,9 @@ machine-readable unsupported-capability diagnostics. Capability declarations are
 correctness inputs for later explicit parallel, shared-filesystem, remote, or
 cross-run coordination requests.
 
-`loom.pipeline.stores.schema_policy` defines the v9 active-state schema policy:
+`loom.pipeline.stores.schema_policy` defines the v11 active-state schema policy:
 current schema is accepted, unsupported older and newer active-state schemas
-fail loudly, and automatic destructive migration is out of scope until a future
-roadmap phase explicitly designs it.
+fail loudly. No authority or coordination schema migration is supported.
 
 `loom.pipeline.stores.coordination` defines `WorkspaceCoordinationStore`, which
 owns only workspace/sweep identity, trial references, trial/resource leases,
@@ -272,6 +391,23 @@ cross-run, or global-counter behavior remains capability-gated and must fail
 loudly until a backend provides those guarantees.
 
 ### 3.2.3 V9 SQLite Workspace Coordination Backend
+
+The private SQLite stores accept an optional `sqlite_policy` from
+`loom._sqlite_policy.SQLitePolicy`. Unconfigured stores preserve their existing
+connection behavior. Explicit policy selects `wal` or `delete` journaling,
+`full` or `extra` synchronization, and a connection-local busy timeout of
+1–300000 milliseconds. For example, `SQLitePolicy("delete", "extra", 30000)`
+requests rollback journaling with strict SQLite synchronization; it does not
+certify shared storage. The embedded coordinator authority factory passes the
+same selection to its per-run stores and retains it in its protected identity.
+
+Only explicit initialization creates files or selects a mode on empty state.
+Opening existing state uses SQLite `mode=rw`, verifies the selected journal
+mode, and refuses missing databases or mode mismatches. Converting populated
+state requires a separate stopped-owner migration. Read-only inspection keeps
+its existing no-mutation contract. These options do not advertise multi-host
+authority or general shared-filesystem safety; deployment owner locking,
+role-wide policy plumbing and filesystem qualification remain separate duties.
 
 `SQLiteWorkspaceCoordinationStore` is separate from runtime service authority
 and from the private legacy per-run SQLite implementation. It may coordinate
@@ -1474,6 +1610,16 @@ remove temp file on failure
 
 ### 12.3 Partial Writes
 
+The atomic byte/text/JSON helpers accept keyword-only
+`durability="best_effort"` (the existing default) or `durability="strict"`.
+Strict writes create an exclusive mode-0600 sibling, flush and fsync its bytes,
+replace the target, then fsync its containing directory. Newly created parent
+directories are private and their publication is synchronized too. Fsync errors
+are reported as `AtomicWriteError`; an error after replacement does **not** mean
+the target is unchanged. Recovery must inspect the same retained operation.
+`replace_file(..., durability="strict")` synchronizes replacement metadata;
+its caller is responsible for synchronizing the source file before calling it.
+
 On reading state files:
 
 ```text
@@ -1642,12 +1788,9 @@ stubs only.
 Should read:
 
 ```text
-run.json
-status.json
-plan.json
-stages/*/status.json
-artifacts.json
-failure.json files for failed stages
+authoritative run and stage snapshots, attempts and output facts
+run.json and plan.json as supporting metadata
+failure.json and worker results as diagnostic evidence
 ```
 
 Should show:
@@ -1888,3 +2031,8 @@ domain-specific assumptions
 
 This gives `loom.pipeline` a durable operational foundation without turning the
 runtime into a heavyweight orchestration service.
+
+When a failed or interrupted graph abandons a prepared action, producer settlement
+marks the exact unstarted attempt and stage failed in the authority transaction.
+It requires no live execution binding, preserves the abandoned attempt's history,
+and permits the existing explicit retry path to create a successor.

@@ -12,7 +12,7 @@ from loom.state_sources import (
     local_materialization_source,
     unavailable_authority_source,
 )
-from loom.pipeline.status import RunStatus, RunStatusRecord, StageStatus, StageStatusRecord
+from loom.pipeline.status import RunStatusRecord, StageStatusRecord
 from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.pipeline.stores import (
     AuthoritativeReadOptions,
@@ -39,7 +39,10 @@ from loom.pipeline.stores.read_models import (
 from loom.serialization import PlainData
 from loom.timestamps import utc_timestamp
 
-from ._extract import CurrentRunSummary, extract_current_summary_with_warning_record
+from ._extract import (
+    CurrentRunSummary,
+    extract_current_summary_with_warning_record,
+)
 from .models import CatalogWarning, CatalogWarningCode, ListRunsResult
 
 _CATALOG_SIDECAR_DIR = ".loom_catalog"
@@ -251,11 +254,8 @@ class _AuthoritativeSummaryStore:
             status=snapshot.status,
             created_at=created_at,
             updated_at=updated_at,
-            started_at=created_at if snapshot.status is not RunStatus.CREATED else None,
-            finished_at=updated_at
-            if snapshot.status
-            in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}
-            else None,
+            started_at=snapshot.started_at,
+            finished_at=snapshot.finished_at,
         )
 
     def read_runtime_metadata(self, run_uri: str) -> dict[str, PlainData] | None:
@@ -265,9 +265,6 @@ class _AuthoritativeSummaryStore:
         self, run_uri: str
     ) -> dict[str, PlainData] | None:
         return self._local_store.read_composition_manifest(run_uri)
-
-    def read_plan(self, run_uri: str) -> dict[str, PlainData] | None:
-        return self._local_store.read_plan(run_uri)
 
     def read_provenance_document(
         self, run_uri: str, name: str
@@ -286,14 +283,15 @@ class _AuthoritativeSummaryStore:
         attempt = stage.attempts[-1].attempt if stage.attempts else 1
         updated_at = stage.revision.created_at or utc_timestamp()
         reason = stage.reason
+        started_at, finished_at = stage.execution_timing(run_uri)
         return StageStatusRecord(
             run_uri=run_uri,
             stage_name=stage.stage_name,
             status=stage.status,
             attempt=attempt,
             updated_at=updated_at,
-            started_at=_stage_started_at(stage),
-            finished_at=_stage_finished_at(stage, updated_at),
+            started_at=started_at,
+            finished_at=finished_at,
             message=None if reason is None else reason.message,
             metadata={} if reason is None else dict(reason.detail),
         )
@@ -304,10 +302,7 @@ class _AuthoritativeSummaryStore:
         return self._local_store.read_stage_fingerprint(run_uri, stage_name)
 
     def read_artifact_index(self, run_uri: str) -> dict[str, ArtifactRef]:
-        try:
-            index = dict(self._local_store.read_artifact_index(run_uri))
-        except Exception:
-            index = {}
+        index: dict[str, ArtifactRef] = {}
         for stage in self._snapshot(run_uri).stages:
             for fact in stage.artifact_facts:
                 index[format_artifact_key(stage.stage_name, fact.artifact_name)] = (
@@ -322,7 +317,8 @@ class _AuthoritativeSummaryStore:
 
     def summary_state_source(self, _run_uri: str) -> dict[str, PlainData]:
         return authoritative_service_source(
-            backend_name=self._authority_store.capabilities().backend_name
+            backend_name=self._authority_store.capabilities().backend_name,
+            reference_source="retained_read_only" if getattr(self._authority_store, "_read_only", False) else None,
         )
 
     def _snapshot(self, run_uri: str) -> AuthoritativeRunSnapshot:
@@ -352,25 +348,6 @@ def _run_created_at(
         return fallback or utc_timestamp()
     created_at = document.get("created_at")
     return created_at if isinstance(created_at, str) else fallback or utc_timestamp()
-
-
-def _stage_started_at(stage: StageLifecycleSnapshot) -> str | None:
-    if not stage.attempts:
-        return None
-    return stage.attempts[-1].created_at
-
-
-def _stage_finished_at(stage: StageLifecycleSnapshot, updated_at: str) -> str | None:
-    if stage.status is StageStatus.SUCCEEDED and stage.latest_commit is not None:
-        return stage.latest_commit.committed_at
-    if stage.status in {
-        StageStatus.FAILED,
-        StageStatus.BLOCKED,
-        StageStatus.SKIPPED,
-        StageStatus.CANCELLED,
-    }:
-        return updated_at
-    return None
 
 
 def _warning_for_store_exception(
@@ -432,7 +409,18 @@ def _authority_store_for_candidate(
                             ),
                         },
                     )
-                return None, None
+                try:
+                    from loom.diagnostics.backend import _default_authority_store
+                    retained = _default_authority_store(run_uri=run_uri)
+                    retained.snapshot(run_uri)
+                    return retained, None
+                except Exception as exc:
+                    return None, _warning(
+                        CatalogWarningCode.PARTIAL_RUN,
+                        "retained authority is unavailable",
+                        path=candidate,
+                        details={"state_source": unavailable_authority_source(reason=str(exc))},
+                    )
             return None, _warning(
                 CatalogWarningCode.PARTIAL_RUN,
                 "configured authority service is unavailable",

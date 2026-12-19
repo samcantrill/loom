@@ -1,5 +1,9 @@
 # loom Run Catalog, Comparison, and Export Specification
 
+Structured native queries, current annotations and bounded live pages are
+documented in [run discovery](run-discovery.md). Existing exact-filter,
+unpaginated catalog APIs retain their envelopes and behavior.
+
 ## Purpose
 
 The run catalog is a lightweight index over many local `loom` run directories.
@@ -61,6 +65,23 @@ cleanup policy
 
 The run store remains authoritative for an individual run.
 
+Live summaries take lifecycle timestamps and committed artifact facts from the
+current authority snapshot. Attempt creation is preparation evidence, not an
+execution start; revision changes are not stage completion timestamps. Stage
+completion time is available only for a successful current-attempt commit owned
+by that run and stage. Uncommitted entries in a local artifact index do not appear
+as authoritative outputs. Authored run/runtime metadata retain their own meaning;
+mutable annotations remain owned by the run-annotation API.
+
+Configuration identity comes from the retained composition manifest's
+`artifact_safe_config` fingerprint record. Git and stage identities use their
+current `commit` and `fingerprint` members. Flat historical aliases are not
+interpreted. There is no native whole-pipeline fingerprint, summary member or
+`--pipeline-fingerprint` filter; compare the current configuration and individual
+stage fingerprints. List and diff JSON responses use `loom.cli.runs.list.v2`
+and `loom.cli.runs.diff.v2`. The disposable catalogue cache is rebuilt from current run
+sources when its schema changes, without converting retained run products.
+
 ## Design Goals
 
 The design should:
@@ -118,7 +139,6 @@ created_at
 started_at
 finished_at
 config fingerprint
-pipeline fingerprint
 git commit when available
 tags
 notes summary
@@ -164,7 +184,6 @@ class RunSummary:
     started_at: str | None
     finished_at: str | None
     config_fingerprint: str | None
-    pipeline_fingerprint: str | None
     git_commit: str | None
     tags: Mapping[str, str]
     stage_counts: Mapping[str, int]
@@ -192,7 +211,6 @@ Useful filters:
 run status
 tag
 config fingerprint
-pipeline fingerprint
 git commit
 stage status
 logical artifact identity
@@ -201,8 +219,9 @@ executor
 backend
 ```
 
-Time-range filters, pagination, sorting controls, and a general query language
-are deferred.
+This exact-filter API remains unpaginated. Time predicates, immutable sorting,
+bounded pages and the finite structured predicate language are available through
+the separate [discovery query API](run-discovery.md).
 
 ## Catalog Consistency
 
@@ -235,7 +254,6 @@ Comparison should include:
 run status
 resolved config summaries
 config fingerprints
-pipeline fingerprints
 stage actions and statuses
 stage fingerprints
 input artifact identities
@@ -484,6 +502,15 @@ record historical-only resume readiness blockers
 ```
 
 Import should not execute project code.
+
+Completed-run metadata must contain every member emitted by the current bundle
+writer, including explicit empty evidence lists and the nullable
+`lineage_evidence` member. Missing members are not interpreted as empty or
+unknown evidence. Unsupported or malformed metadata, including invalid
+reliability-policy facts, refuses before creating a run or refreshing the target
+catalog; re-export the source run with the current writer. The current writer's
+format is unchanged. Source policy facts remain historical bundle evidence and
+are not installed as reliability policy for the target run.
 
 For Stage 15 summaries, import preserves the manifest extension in import
 provenance and keeps imported artifact refs metadata-only unless payloads were

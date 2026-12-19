@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+from pathlib import Path
 import re
 import time
 from typing import TYPE_CHECKING, cast
@@ -23,9 +24,11 @@ from loom.diagnostics.models import (
 from loom.serialization import PlainData
 
 from ._resident_probe import MAX_RESIDENT_PROBE_TIMEOUT_SECONDS, run_resident_probe
+from ._phase_timing import phase
 
 if TYPE_CHECKING:
-    from ._remote_stage_execution import ResidentExecutionProfile
+    from ._agent_process_supervisor import ResidentWorkerLaunchProfile
+    from ._remote_stage_execution import ResidentExecutionProfile, ResidentProfileDescriptor
 
 
 _HANDSHAKE = r"""
@@ -51,6 +54,34 @@ if request.get("preparation_staged", False):
         result["preparation_staged_available"] = callable(resolve_staged_input)
     except Exception:
         result["preparation_staged_available"] = False
+if request.get("shared_execution", False):
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from loom.queue.shared_execution import SHARED_EXECUTION_CAPABILITY
+        result["shared_execution_available"] = SHARED_EXECUTION_CAPABILITY == "shared-execution-v1"
+    except Exception:
+        result["shared_execution_available"] = False
+if request.get("shared_publication", False):
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from loom.queue._shared_publication import CAPABILITY
+        result["shared_publication_available"] = CAPABILITY == "shared-artifact-publication-v1"
+    except Exception:
+        result["shared_publication_available"] = False
+if request.get("input_directories", False):
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from loom.queue.shared_execution import INPUT_DIRECTORY_CAPABILITY
+        result["input_directories_available"] = INPUT_DIRECTORY_CAPABILITY == "input-directory-v1"
+    except Exception:
+        result["input_directories_available"] = False
+if request.get("trusted_shared_publication", False):
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from loom.queue._shared_publication import TRUSTED_CAPABILITY
+        result["trusted_shared_publication_available"] = TRUSTED_CAPABILITY == "trusted-shared-artifact-publication-v1"
+    except Exception:
+        result["trusted_shared_publication_available"] = False
 for name in request["imports"]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
@@ -92,8 +123,9 @@ for root_name in request["source_roots"]:
         result["sources"].append(None)
         continue
     digest = hashlib.sha256()
-    # Bind contents to their project-relative location before combining roots.
-    location = pathlib.Path(os.path.relpath(root.resolve(), pathlib.Path.cwd())).as_posix().encode()
+    # Shared images use fixed installed paths; native profiles retain their
+    # project-relative identity independently of private project prefixes.
+    location = (root.resolve().as_posix() if request.get("shared_container", False) else pathlib.Path(os.path.relpath(root.resolve(), pathlib.Path.cwd())).as_posix()).encode()
     digest.update(len(location).to_bytes(8, "big") + location)
     excluded = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", "datasets", "caches", "runs", "build", "dist"}
     for directory, names, files in members:
@@ -113,6 +145,51 @@ lockfile = pathlib.Path(request["lockfile"])
 if lockfile.is_file(): result["lockfile"] = hashlib.sha256(lockfile.read_bytes()).hexdigest()
 print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 """
+
+
+_STAGING_CONTINUATION = r"""
+import contextlib, json, sys
+available = False
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        from loom.queue.shared_execution import STAGING_CONTINUATION_CAPABILITY, assignment_requires_staging_continuation
+        from loom.queue._shared_staging_continuation import validate_binding
+        from loom.queue.preparation import PreparationChildInput
+    available = (
+        STAGING_CONTINUATION_CAPABILITY == "released-output-staging-v1"
+        and callable(assignment_requires_staging_continuation)
+        and callable(validate_binding)
+        and "staging_continuation_stages" in PreparationChildInput.__dataclass_fields__
+    )
+except Exception:
+    pass
+print(json.dumps({"capability": "released-output-staging-v1", "available": available}))
+"""
+
+
+def require_staging_continuation_support(
+    profile: ResidentWorkerLaunchProfile, fingerprint: Mapping[str, PlainData], *, _verified_image=None,
+) -> None:
+    """Check a selected environment before a new stage launch, never on replay.
+
+    Session capability covers the native host. Submitted image support can only
+    be observed in that image; installed workers use the same contained probe.
+    This fixed probe imports native contracts only and receives no project config.
+    """
+    from .errors import QueueServiceError
+    from .shared_execution import STAGING_CONTINUATION_CAPABILITY, assignment_requires_staging_continuation
+
+    if not assignment_requires_staging_continuation(fingerprint):
+        return
+    result = run_resident_probe(profile, _STAGING_CONTINUATION, {}, timeout_seconds=30, **(
+        {"_verified_image": _verified_image} if _verified_image is not None else {}))
+    if result.failure or not result.contained or result.payload != {
+        "capability": STAGING_CONTINUATION_CAPABILITY, "available": True,
+    }:
+        raise QueueServiceError(
+            f"selected worker lacks {STAGING_CONTINUATION_CAPABILITY} qualification"
+            + (f": {result.failure}" if result.failure else "")
+        )
 
 
 def readiness_check(
@@ -254,11 +331,16 @@ class ResidentReadinessRequirements:
 
 @dataclass(frozen=True, slots=True)
 class ResidentReadinessResult:
-    """Ephemeral findings and the observed portable software descriptor fields."""
+    """Ephemeral findings and the observed portable software descriptor fields.
+
+    ``image_sha256`` is the image digest consumed by this qualification, when
+    present. It is an observation for this boundary, not a persistent cache.
+    """
 
     checks: tuple[PreflightCheckResult, ...]
     identity: str | None
     fingerprints: Mapping[str, str] = field(default_factory=dict)
+    image_sha256: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -299,6 +381,34 @@ def _digest(value: object) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def _container_software_identity(profile: ResidentExecutionProfile, *, deadline: float | None = None) -> object:
+    binding = profile.container
+    if binding is None or not profile.shared_roots:
+        return binding
+    container = dict(cast(Mapping[str, PlainData], binding["container"]))
+    image = cast(Mapping[str, PlainData], container["image"])
+    identity = image["reference"]
+    if binding["kind"] == "apptainer":
+        digest = hashlib.sha256()
+        with phase("qualification_image_hash"), Path(str(identity)).open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("resident readiness caller deadline elapsed")
+                digest.update(chunk)
+        identity = "sha256:" + digest.hexdigest()
+    container["image"] = {"reference": identity}
+    # Shared mounts and executable/image host prefixes belong to the protected
+    # launch binding. The installed image and container-visible contract define
+    # portable software identity; selected data has its own qualification.
+    from ._container_worker import portable_container_settings
+
+    portable = portable_container_settings(
+        container, cast(Mapping[str, PlainData], binding["options"]),
+    )
+    return {"kind": binding["kind"], **portable,
+            "python_executable": binding["python_executable"]}
 
 
 def qualify_resident_profile(
@@ -350,12 +460,13 @@ def qualify_resident_profile(
             )
         )
 
-    response = run_resident_probe(
-        profile.launch_profile,
-        _HANDSHAKE,
-        {},
-        timeout_seconds=probe_timeout(),
-    )
+    with phase("interpreter_probe"):
+        response = run_resident_probe(
+            profile.launch_profile,
+            _HANDSHAKE,
+            {},
+            timeout_seconds=probe_timeout(),
+        )
     probe_timeout()
     python = response.payload
     valid = (
@@ -452,14 +563,27 @@ def qualify_resident_profile(
     }
     if preparation:
         request["preparation"] = True
+    if profile.shared_roots:
+        from .shared_execution import has_input_directories
+        request["shared_execution"] = True
+        request["input_directories"] = has_input_directories(profile.shared_roots)
+        request["shared_publication"] = any("publication" in cast(Mapping[str, PlainData], root) for root in profile.shared_roots.values())
+        from loom.pipeline.stores.shared_artifacts import publication_policy, TRUSTED_SHARED_STORAGE
+        request["trusted_shared_publication"] = any(
+            "publication" in root and publication_policy(root["publication"]) == TRUSTED_SHARED_STORAGE
+            for root in cast(Mapping[str, Mapping[str, PlainData]], profile.shared_roots).values()
+        )
+        if profile.container is not None:
+            request["shared_container"] = True
     if requirements.preparation_staged:
         request["preparation_staged"] = True
-    response = run_resident_probe(
-        profile.launch_profile,
-        _INSTALLATION,
-        request,
-        timeout_seconds=probe_timeout(),
-    )
+    with phase("installation_probe"):
+        response = run_resident_probe(
+            profile.launch_profile,
+            _INSTALLATION,
+            request,
+            timeout_seconds=probe_timeout(),
+        )
     probe_timeout()
     observed = response.payload
     valid = (
@@ -535,6 +659,26 @@ def qualify_resident_profile(
             "distributions": len(requirements.distributions),
         },
     )
+    if profile.shared_roots:
+        add("packages.shared_execution", PreflightGroup.PACKAGES,
+            observed.get("shared_execution_available") is True,
+            "Selected installation supports shared-execution-v1." if observed.get("shared_execution_available") is True else "Selected installation lacks shared-execution-v1.",
+            "Install a compatible Loom in the selected interpreter or image.")
+    if request.get("shared_publication"):
+        add("packages.shared_publication", PreflightGroup.PACKAGES,
+            observed.get("shared_publication_available") is True,
+            "Selected installation supports shared artifact publication." if observed.get("shared_publication_available") is True else "Selected installation lacks shared artifact publication.",
+            "Install a compatible Loom in the selected interpreter or image.")
+    if request.get("input_directories"):
+        add("packages.input_directories", PreflightGroup.PACKAGES,
+            observed.get("input_directories_available") is True,
+            "Selected installation supports input directories." if observed.get("input_directories_available") is True else "Selected installation lacks input-directory-v1.",
+            "Install a compatible Loom in the selected interpreter or image.")
+    if request.get("trusted_shared_publication"):
+        add("packages.trusted_shared_publication", PreflightGroup.PACKAGES,
+            observed.get("trusted_shared_publication_available") is True,
+            "Selected installation supports trusted shared publication." if observed.get("trusted_shared_publication_available") is True else "Selected installation lacks trusted shared publication.",
+            "Install a compatible Loom in the selected interpreter or image.")
     environment_ok = observed["environment"] == {
         name: True for name in requirements.required_environment
     } and observed["programs"] == {
@@ -565,6 +709,14 @@ def qualify_resident_profile(
     )
     if any(check.status is PreflightCheckStatus.FAIL for check in checks):
         return ResidentReadinessResult(tuple(checks), None)
+    container_identity = (
+        _container_software_identity(profile, deadline=_deadline)
+        if profile.container is not None else None
+    )
+    image_sha256 = None
+    if profile.container is not None and profile.shared_roots and profile.container["kind"] == "apptainer":
+        assert isinstance(container_identity, dict)
+        image_sha256 = container_identity["container"]["image"]["reference"].removeprefix("sha256:")
     fingerprints = {
         "project_fingerprint": _digest(
             {"imports": imports, "sources": sorted(cast(list[str], sources))}
@@ -576,7 +728,7 @@ def qualify_resident_profile(
             {
                 "worker": "loom.queue._resident_stage_worker",
                 "protocol": "resident-v3",
-                **({"container": profile.container} if profile.container is not None else {}),
+                **({"container": container_identity} if profile.container is not None else {}),
                 "python": python,
             }
         ),
@@ -590,10 +742,19 @@ def qualify_resident_profile(
         "Requalify a new profile/deployment after retained work settles if this identity changes.",
         {
             "identity": identity,
-            "descriptor": {**profile.descriptor.to_dict(), **fingerprints},
+            "descriptor": _qualified_descriptor(profile, fingerprints).to_dict(),
         },
     )
-    return ResidentReadinessResult(tuple(checks), identity, fingerprints)
+    return ResidentReadinessResult(tuple(checks), identity, fingerprints, image_sha256)
+
+
+def _qualified_descriptor(
+    profile: ResidentExecutionProfile, fingerprints: Mapping[str, str],
+) -> ResidentProfileDescriptor:
+    return replace(
+        profile.descriptor, **dict(fingerprints),
+        action_reuse_qualified=bool(profile.readiness_requirements.source_roots),
+    )
 
 
 def qualified_resident_profile(
@@ -604,7 +765,7 @@ def qualified_resident_profile(
     result = qualify_resident_profile(profile, _deadline=_deadline)
     descriptor = profile.descriptor
     if result.ok:
-        descriptor = replace(descriptor, **dict(result.fingerprints))
+        descriptor = _qualified_descriptor(profile, result.fingerprints)
     return replace(
         profile,
         descriptor=descriptor,

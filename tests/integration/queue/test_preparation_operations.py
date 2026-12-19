@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.support.preparation_reports import load_report
+
 from dataclasses import replace
 from collections.abc import Mapping
 import json
@@ -22,7 +24,7 @@ from loom.artifacts import ArtifactRef
 from loom.serialization import ensure_plain_data, stable_json_bytes
 from loom.pipeline.stores import LocalArtifactStore, LocalRunStore
 from loom.io.uris import uri_to_path
-from loom.pipeline.execution.models import StageWorkerResult
+from loom.pipeline.execution.models import ExecutionFailure, StageWorkerResult
 from loom.pipeline.cleanup import (
     CleanupManagedRoot,
     CleanupSafetyReason,
@@ -31,14 +33,8 @@ from loom.pipeline.cleanup import (
     assess_local_target_safety,
 )
 from loom.preparation import CoordinatorPreparation
-from loom.queue import (
-    CoordinatorSchedulingReload,
-    LocalDaemon,
-    LocalDaemonAdmissionRequest,
-    LocalDaemonOperation,
-    LocalDaemonSocketClient,
-    LocalDaemonSocketServer,
-)
+from loom.queue import CoordinatorSchedulingReload, LocalDaemon, LocalDaemonAdmissionRequest, LocalDaemonOperation, LocalDaemonSocketServer
+from loom.coordinator import CoordinatorOperatorClient
 from loom.queue.deployment import load_coordinator_service_config
 from loom.queue.preparation import PreparationSource, PrepareRunRequest
 from loom.queue._remote_stage_execution import ResidentProfileDescriptor
@@ -214,11 +210,12 @@ def _request(mode: str = "shared") -> PrepareRunRequest:
     )
 
 
-@pytest.mark.parametrize("restart_after_authority_commit", (False, True))
+@pytest.mark.parametrize(("restart_after_authority_commit", "late_cancellation"), ((False, False), (True, False), (False, True), (True, True)))
 def test_prepared_native_failed_admission_explicit_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restart_after_authority_commit: bool,
+    late_cancellation: bool,
 ) -> None:
     from weave import compose_config
     from loom.pipeline.status import StageStatus
@@ -266,11 +263,45 @@ def test_prepared_native_failed_admission_explicit_retry(
     server.start()
     store = LocalRunStore(service.daemon.run_store_root)
     authority = SQLitePerRunAuthorityStore(prepared.run_uri)
+    if late_cancellation:
+        from loom.queue import _coordinator_run_progress as progress
+        from loom.queue.local_daemon import LocalDaemonAdmissionState
+
+        failure_committed, allow_settlement = Event(), Event()
+        settle = progress._settled_terminal_outcome
+
+        def delay_terminal_observation(execution, uri, terminal, **kwargs):
+            outcome = settle(execution, uri, terminal, **kwargs)
+            if uri == prepared.run_uri and outcome.state is LocalDaemonAdmissionState.FAILED and not allow_settlement.is_set():
+                failure_committed.set()
+                return progress.LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.ACTIVE, "action result settlement remains in flight")
+            return outcome
+
+        monkeypatch.setattr(progress, "_settled_terminal_outcome", delay_terminal_observation)
     ordinary = LocalDaemonAdmissionRequest("retry-item", prepared.run_uri)
     try:
         with CoordinatorClient.from_unix_socket(service.daemon.endpoint) as client:
             admitted = client.submit(ordinary)
+            if late_cancellation:
+                assert failure_committed.wait(20)
+                cancellation = client.cancel("retry-item")
+                assert cancellation.cancellation_operation_id
+                allow_settlement.set()
             failed = client.wait("retry-item", timeout_seconds=25)
+            if late_cancellation:
+                assert failed.cancellation_operation_id == cancellation.cancellation_operation_id
+                assert failed.blocked_reason == "authority_terminal_before_cancellation"
+                assert authority.read_cancellation_epoch_receipt(prepared.run_uri, cancellation.cancellation_operation_id) is None
+                with monkeypatch.context() as active_epoch:
+                    active_epoch.setattr(LocalDaemonExecution, "cancellation_epoch_receipt", lambda *args: object())
+                    with pytest.raises(CoordinatorClientError):
+                        client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, resume_cancelled_revision=failed.revision))
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, retry_failed_revision=failed.revision))
+            else:
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, resume_cancelled_revision=failed.revision))
+
             assert failed.state.value == "FAILED", failed
             snapshot = authority.open_run(prepared.run_uri)
             first_attempt = next(
@@ -307,7 +338,7 @@ def test_prepared_native_failed_admission_explicit_retry(
             request = LocalDaemonAdmissionRequest(
                 "retry-item",
                 prepared.run_uri,
-                retry_failed_revision=failed.revision,
+                **({"resume_cancelled_revision": failed.revision} if late_cancellation else {"retry_failed_revision": failed.revision}),
             )
             if restart_after_authority_commit:
                 resume = LocalDaemonExecution.resume_failed_admission
@@ -324,13 +355,25 @@ def test_prepared_native_failed_admission_explicit_retry(
                     client.submit(request)
                 server.stop()
                 daemon.stop()
-                monkeypatch.setattr(
-                    LocalDaemonExecution, "resume_failed_admission", resume
-                )
+                replay_entered, allow_replay = Event(), Event()
+
+                def pause_background_replay(self, *args, **kwargs):
+                    replay_entered.set()
+                    assert allow_replay.wait(10)
+                    return resume(self, *args, **kwargs)
+
+                monkeypatch.setattr(LocalDaemonExecution, "resume_failed_admission", pause_background_replay)
                 daemon = LocalDaemon(service.daemon)
                 server = LocalDaemonSocketServer(daemon, service.daemon.endpoint)
                 daemon.start()
                 server.start()
+                with ThreadPoolExecutor(max_workers=1) as controls:
+                    try:
+                        assert replay_entered.wait(5)
+                        controls.submit(daemon.reconcile_once).result(timeout=5)
+                        assert daemon._admission(admitted.admission_id).state.value == "FAILED"
+                    finally:
+                        allow_replay.set()
 
         def submit_retry():
             with CoordinatorClient.from_unix_socket(
@@ -352,6 +395,9 @@ def test_prepared_native_failed_admission_explicit_retry(
                 daemon._service_error,
             )
             assert client.submit(request) == completed
+            if late_cancellation:
+                with pytest.raises(CoordinatorClientError):
+                    client.submit(LocalDaemonAdmissionRequest("retry-item", prepared.run_uri, retry_failed_revision=failed.revision))
             assert client.submit(ordinary) == completed
         final = authority.open_run(prepared.run_uri)
         final_stages = {item.stage_name: item for item in final.stages}
@@ -360,6 +406,7 @@ def test_prepared_native_failed_admission_explicit_retry(
             2,
         ]
         assert final_stages["produce"].attempts[0] == first_attempt
+        assert not list(uri_to_path(prepared.run_uri).rglob("status.json"))
         assert len(final_stages["other"].attempts) == 1
         assert final_stages["other"].status is StageStatus.SUCCEEDED
         assert workspace.request() == retained_request
@@ -573,9 +620,13 @@ def test_unqualified_or_different_profile_cannot_take_preparation_but_runs_ordin
             daemon.reconcile_once()
             operation = client.operation("prepare-1")
             assert operation.state == "pending"
-            child = client.admission(
-                _result(operation)["preparation_admission_id"]
-            ).admission
+            child_id = _result(operation)["preparation_admission_id"]
+            deadline = monotonic() + 25
+            child = client.admission(child_id).admission
+            while child.state.value == "PENDING_AUTHORITY":
+                assert monotonic() < deadline, child
+                sleep(0.02)
+                child = client.admission(child_id).admission
             # Admission projection can be ACTIVE between scheduling passes;
             # native assignments establish whether an ineligible worker ran it.
             assert child.state.value in {"ACTIVE", "WAITING"}, child
@@ -610,14 +661,78 @@ def test_unqualified_or_different_profile_cannot_take_preparation_but_runs_ordin
         daemon.stop()
 
 
-@pytest.mark.parametrize("mode", ("shared", "staged"))
+def _damaged_native_report_environment(root: Path, fault: str) -> dict[str, str]:
+    installed = root / "damaged-report-producer"
+    installed.mkdir()
+    (installed / "sitecustomize.py").write_text(
+        "import os\n"
+        "from dataclasses import replace\n"
+        "from loom.diagnostics import PreflightResult, PreflightCheckStatus\n"
+        "import loom.preparation as preparation\n"
+        "import loom._preparation_report as reports\n"
+        "encode = preparation.stable_json_bytes\n"
+        "def encoded(obj, **kwargs):\n"
+        "    if os.environ['LOOM_TEST_REPORT_FAULT'] == 'malformed_json' and isinstance(obj, dict) and 'input_manifest_digest' in obj:\n"
+        "        return b'{invalid json'\n"
+        "    return encode(obj, **kwargs)\n"
+        "preparation.stable_json_bytes = encoded\n"
+        "save = reports.save_composition_evidence\n"
+        "def changed(value, path):\n"
+        "    fault = os.environ['LOOM_TEST_REPORT_FAULT']\n"
+        "    if fault == 'profile':\n"
+        "        value['profile_descriptor']['revision'] = 'another-installation'\n"
+        "    elif fault == 'requirements':\n"
+        "        value['execution_requirements']['produce']['environment_fingerprint'] = 'another-environment'\n"
+        "    elif fault == 'missing_requirement':\n"
+        "        value['execution_requirements'] = {}\n"
+        "    elif fault == 'malformed_preflight':\n"
+        "        value['preflight']['checks'] = None\n"
+        "    elif fault == 'malformed_requirements':\n"
+        "        value['execution_requirements']['produce']['environment_fingerprint'] = None\n"
+        "    elif fault == 'malformed_pipeline':\n"
+        "        value['composition']['resolved']['pipeline']['stages'] = None\n"
+        "    elif fault == 'malformed_runtime':\n"
+        "        value['composition']['resolved']['runtime'] = {'invalid_field': True}\n"
+        "    elif fault == 'required_unavailable':\n"
+        "        preflight = PreflightResult.from_dict(value['preflight'])\n"
+        "        checks = (replace(preflight.checks[0], status=PreflightCheckStatus.SKIP, details={'applicability': 'required'}), *preflight.checks[1:])\n"
+        "        value['preflight'] = PreflightResult(checks, preflight.groups).to_dict()\n"
+        "    primary = save(value, path)\n"
+        "    if fault == 'malformed_companion':\n"
+        "        path.write_bytes(b'{invalid companion')\n"
+        "    return primary\n"
+        "reports.save_composition_evidence = changed\n"
+    )
+    return {"PYTHONPATH": str(installed), "LOOM_TEST_REPORT_FAULT": fault}
+
+
+@pytest.mark.parametrize("mode,fault", (("shared", None), ("staged", None), ("shared", "malformed_companion"), ("staged", "malformed_json")))
 def test_https_prepares_on_one_worker_then_executes_on_another(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    fault: str | None,
 ) -> None:
     import loom.queue.agent_session_transport as transport
 
+    from loom.queue.agent_sessions import AgentSessionService
+    original_declare = AgentSessionService.declare_outputs
+    def declare_native_pair(owner, session_id, assignment_id, *, fence, authorization_id, authorization_revision, report):
+        if report.output_kind == "preparation_report":
+            downgraded = replace(report, output_kind="relay", outputs=tuple(replace(item, preparation_report_transfer=None) for item in report.outputs))
+            with pytest.raises(QueueConflictError, match="native preparation transfer capability"):
+                original_declare(owner, session_id, assignment_id, fence=fence, authorization_id=authorization_id, authorization_revision=authorization_revision, report=downgraded)
+        return original_declare(owner, session_id, assignment_id, fence=fence, authorization_id=authorization_id, authorization_revision=authorization_revision, report=report)
+    monkeypatch.setattr(AgentSessionService, "declare_outputs", declare_native_pair)
+    original_commit = AgentSessionService.commit_result
+    def commit_complete_pair(owner, session_id, assignment_id, *, fence):
+        root = owner._daemon.config.coordinator_root / "remote-relay" / assignment_id / "outputs"
+        if (root / "report").is_file():
+            pair = root / "report-publication"
+            assert (pair / "report.json").is_file()
+            assert (pair / "report.composition.json").is_file()
+        return original_commit(owner, session_id, assignment_id, fence=fence)
+    monkeypatch.setattr(AgentSessionService, "commit_result", commit_complete_pair)
     _service(tmp_path, mode=mode)
     prepare_request = _request(mode)
     if mode == "staged":
@@ -640,6 +755,7 @@ def test_https_prepares_on_one_worker_then_executes_on_another(
     preparer = qualified_resident_profile(
         replace(
             base,
+            environment={} if fault is None else _damaged_native_report_environment(tmp_path, fault),
             preparation_shared_roots={"projects": tmp_path / "snapshots"} if mode == "shared" else {},
             readiness_requirements=replace(base.readiness_requirements, preparation_staged=mode == "staged"),
         )
@@ -958,6 +1074,28 @@ def test_https_prepares_on_one_worker_then_executes_on_another(
                 )
             assert result["state"] == "RELEASED", result
             prepared = client.wait_operation("prepare-1", timeout_seconds=25).operation
+            if fault is not None:
+                assert (prepared.state, prepared.code) == ("failed", "preparation_child_failed"), prepared
+                assert _result(prepared)["prepared_run"] is None
+                assert not (service.daemon.run_store_root / "target-1").exists()
+                child = client.admission(_result(prepared)["preparation_admission_id"]).admission
+                assert child.state.value == "FAILED"
+                assert agents[0].resume_retained_work() == ()
+                with sqlite3.connect(service.daemon.execution_database) as conn:
+                    assert conn.execute("SELECT COUNT(*) FROM coordinator_assignments WHERE state != 'released'").fetchone()[0] == 0
+                stored = LocalRunStore(service.daemon.run_store_root).read_stage_worker_result(child.run_uri, "prepare", attempt=1)
+                assert stored is not None
+                failure = StageWorkerResult.from_dict(stored).failure
+                assert isinstance(failure, ExecutionFailure)
+                assert failure.details["worker_result"] == "invalid_preparation_report_closure"
+                assert "preparation" in failure.message.lower()
+                actual = list((agent_configs[0].agent_root / "assignments").rglob("worker-result.json"))
+                assert len(actual) == 1
+                original = StageWorkerResult.from_dict(json.loads(actual[0].read_text()))
+                assert original.status.value == "SUCCEEDED"
+                primary = uri_to_path(original.outputs["report"].uri)
+                assert (primary.read_bytes() == b"{invalid json") if fault == "malformed_json" else ((primary.parent / "report.composition.json").read_bytes() == b"{invalid companion")
+                return
             assert prepared.state == "applied", prepared
             assert _result(prepared)["input_receipt"]["mode"] == mode
             if mode == "staged":
@@ -967,6 +1105,16 @@ def test_https_prepares_on_one_worker_then_executes_on_another(
                 _result(prepared)["preparation_admission_id"]
             ).admission
             assert child.state.value == "SUCCEEDED"
+            from loom.preparation import load_preparation_report
+            published = ArtifactRef.from_dict(dict(_result(prepared)["report_ref"]))
+            published_path = uri_to_path(published.uri)
+            assert (published_path.parent / "report.composition.json").is_file()
+            worker_results = list((agent_configs[0].agent_root / "assignments").rglob("worker-result.json"))
+            assert len(worker_results) == 1
+            original = StageWorkerResult.from_dict(json.loads(worker_results[0].read_text())).outputs["report"]
+            assert replace(original, uri=published.uri) == published
+            assert load_preparation_report(published, published_path) == load_preparation_report(original, uri_to_path(original.uri))
+            assert "preparation_report_transfer" not in published.metadata
             assert len(client.admissions().admissions) == 1
             target_uri = _result(prepared)["prepared_run"]["run_uri"]
             client.submit(LocalDaemonAdmissionRequest("remote-target", target_uri))
@@ -1132,6 +1280,28 @@ def test_running_preparation_cancellation_waits_for_native_resource_release(
     LocalDaemon.initialize_deployment(service.daemon)
     daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
     daemon.start()
+    execution = daemon._execution
+    assert execution is not None
+    assignments = execution.coordinator
+    read_releases = assignments.child_assignments_released
+    sample_read, allow_sample = Event(), Event()
+    rechecked, allow_recheck = Event(), Event()
+    scans = []
+    # The outer run control collects its group after its own child has settled.
+    sampled_index = 2 if run_intent else 1
+
+    def pause_sample(uris):
+        value = read_releases(uris)
+        scans.append((uris, value))
+        if len(scans) == sampled_index:
+            sample_read.set()
+            assert allow_sample.wait(20)
+        elif len(scans) == sampled_index + 1:
+            rechecked.set()
+            assert allow_recheck.wait(20)
+        return value
+
+    monkeypatch.setattr(assignments, "child_assignments_released", pause_sample)
     server = LocalDaemonSocketServer(daemon, service.daemon.endpoint)
     server.start()
     connection = None
@@ -1151,6 +1321,17 @@ def test_running_preparation_cancellation_waits_for_native_resource_release(
             cancellation = client.cancel_run_operation("prepare-1") if run_intent else client.cancel_preparation("prepare-1")
             assert cancellation.state == "pending"
             assert release_entered.wait(25)
+            from loom.queue.local_daemon import _request_admission_cancellation
+            with daemon._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                before = conn.execute(
+                    "SELECT state, revision, cancellation_operation_id FROM managed_admissions WHERE admission_id=?",
+                    (child.admission_id,),
+                ).fetchone()
+                assert before[0] in {"CANCELLATION_REQUESTED", "CANCELLING"}
+                replay = _request_admission_cancellation(conn, child.queue_item_id, principal_id="repeat-observer")
+                assert (replay.state.value, replay.revision, replay.cancellation_operation_id) == tuple(before)
+                conn.commit()
             observation = client.wait_operation("prepare-1", timeout_seconds=0)
             assert observation.operation.state == "pending"
             assert client.operation(cancellation.operation_id).state == "pending"
@@ -1163,7 +1344,27 @@ def test_running_preparation_cancellation_waits_for_native_resource_release(
                     == 1
                 )
             assert not (service.daemon.run_store_root / "target-1").exists()
+            with sqlite3.connect(service.daemon.execution_database) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                assert not read_releases((child.run_uri,))
             allow_release.set()
+            try:
+                assert sample_read.wait(20)
+                assert scans[-1] == ((child.run_uri,), True)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(daemon.reconcile_once).result(timeout=4)
+                # A real new reference commits during the physical-owner read.
+                # Keep its own capture from starting before its cancellation.
+                with daemon._preparations._reconcile_lock:
+                    client.prepare_run(replace(_request(), operation_id="peer-proof", run_name="peer-proof"))
+                    client.cancel_preparation("peer-proof")
+                allow_sample.set()
+                assert rechecked.wait(15)
+                observed = client.operation(cancellation.operation_id)
+                assert observed.state == "pending"
+            finally:
+                allow_sample.set()
+                allow_recheck.set()
             cancelled = client.wait_operation("prepare-1", timeout_seconds=25).operation
             assert cancelled.state == "cancelled"
             if run_intent:
@@ -1184,6 +1385,8 @@ def test_running_preparation_cancellation_waits_for_native_resource_release(
             )
             assert len(client.admissions().admissions) == 1
     finally:
+        allow_sample.set()
+        allow_recheck.set()
         allow_release.set()
         if connection is not None:
             connection.close()
@@ -1192,7 +1395,7 @@ def test_running_preparation_cancellation_waits_for_native_resource_release(
         daemon.stop()
 
 
-def test_upgrade_reopens_real_nonterminal_admission_and_retained_worker_journal(
+def test_restart_reopens_real_nonterminal_admission_and_retained_worker_journal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1273,43 +1476,11 @@ def test_upgrade_reopens_real_nonterminal_admission_and_retained_worker_journal(
             service.daemon.agent_root / "control.sqlite",
         )
     }
-    # Prior formats are unchanged: create the exact predecessor control shape
-    # only after real native admissions, claims and a worker process exist.
-    with sqlite3.connect(service.daemon.control_database) as conn:
-        assert (
-            conn.execute("SELECT COUNT(*) FROM preparation_operations").fetchone()[0]
-            == 0
-        )
-        conn.execute("DROP TABLE preparation_cancellations")
-        conn.execute("DROP TABLE preparation_operations")
-        conn.execute("PRAGMA user_version = 12")
-        before = {
-            row[0]: tuple(conn.execute(f'SELECT * FROM "{row[0]}"'))
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-    upgraded = _cli_result("daemon-upgrade", str(config_path))["result"]
-    assert upgraded == {"coordinator_id": coordinator_id, "schema_version": 16}
-    with sqlite3.connect(service.daemon.control_database) as conn:
-        assert {
-            name: tuple(conn.execute(f'SELECT * FROM "{name}"')) for name in before
-        } == before
     assert {path: path.read_bytes() for path in worker_files} == worker_files
     assert (
-        SQLiteAgentJournal(
-            service.daemon.agent_journal, _allow_initialize=False
-        ).retained_claim_commands()
+        SQLiteAgentJournal(service.daemon.agent_journal, _allow_initialize=False).retained_claim_commands()
         == retained
     )
-    assert LocalDaemon.upgrade_coordinator_root(service.daemon) == (coordinator_id, 16)
-    (backup,) = service.daemon.coordinator_root.glob("*.backup")
-    with sqlite3.connect(backup) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
-        assert (
-            tuple(conn.execute("SELECT * FROM managed_admissions"))
-            == before["managed_admissions"]
-        )
 
     entered = Event()
     resume = LocalDaemonExecution.resume_retained_local_work
@@ -1482,7 +1653,7 @@ def test_restart_reuses_capture_and_replays_a_claimed_complete_target(
         config_data = json.loads(config_path.read_text())
         config_data.pop("preparation")
         config_path.write_text(json.dumps(config_data))
-        reloaded = LocalDaemonSocketClient(service.daemon.endpoint).reload_scheduling(
+        reloaded = CoordinatorOperatorClient.from_unix_socket(service.daemon.endpoint, expected_coordinator_id=daemon.status().coordinator_id).reload_scheduling(
             CoordinatorSchedulingReload(
                 "disable-preparation",
                 daemon.status().scheduling_epoch,
@@ -1495,16 +1666,30 @@ def test_restart_reuses_capture_and_replays_a_claimed_complete_target(
         daemon.stop()
     store = LocalRunStore(service.daemon.run_store_root)
     target = service.daemon.run_store_root / "target-1"
+    authority_path = Path(".loom/authority.sqlite3")
+    authority_files = {authority_path, Path(str(authority_path) + "-wal"), Path(str(authority_path) + "-shm")}
+
+    def lifecycle_rows():
+        from contextlib import closing
+
+        with closing(sqlite3.connect(target / authority_path)) as conn:
+            return {
+                table: tuple(conn.execute(f'SELECT * FROM "{table}"'))
+                for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                if table != "run_annotations"
+            }
+
+    authority_before = lifecycle_rows() if boundary in {"published", "report_unavailable"} else None
     before = {
         path.relative_to(target): (path.read_bytes(), path.stat().st_mtime_ns)
         for path in target.rglob("*")
-        if path.is_file()
+        if path.is_file() and path.relative_to(target) not in authority_files
     }
     (tmp_path / "projects" / "pipeline.yaml").write_text(
         "invalid edited authoring bytes"
     )
     with sqlite3.connect(service.daemon.control_database) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 20
     assert service.daemon.agent_root is not None
     with sqlite3.connect(service.daemon.agent_root / "control.sqlite") as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
@@ -1538,7 +1723,10 @@ def test_restart_reuses_capture_and_replays_a_claimed_complete_target(
         receipt = _result(completed)["prepared_run"]
         snapshot = store.read_config_snapshot(receipt["run_uri"], "resolved")
         assert snapshot is not None
-        assert json.loads(snapshot)["pipeline"]["stages"][0]["config"] == {"value": 41}
+        from loom.serialization.configuration import read_configuration_json
+
+        resolved = read_configuration_json(snapshot)
+        assert cast(Any, resolved)["pipeline"]["stages"][0]["config"] == {"value": 41}
         with sqlite3.connect(service.daemon.control_database) as conn:
             assert (
                 conn.execute("SELECT COUNT(*) FROM managed_admissions").fetchone()[0]
@@ -1548,8 +1736,17 @@ def test_restart_reuses_capture_and_replays_a_claimed_complete_target(
             assert {
                 path.relative_to(target): (path.read_bytes(), path.stat().st_mtime_ns)
                 for path in target.rglob("*")
-                if path.is_file()
+                if path.is_file() and path.relative_to(target) not in authority_files
             } == before
+            # Initialization after the lost publication response is the sole
+            # permitted authority change; lifecycle/provenance rows are intact.
+            assert lifecycle_rows() == authority_before
+            factory = service.daemon.coordinator_authority_factory
+            assert factory is not None
+            annotations = factory(receipt["run_uri"]).read_run_annotations(receipt["run_uri"])
+            assert annotations is not None
+            assert annotations.revision == 1
+            assert annotations.initializer_operation_id == "prepare-1"
         managed_root = CleanupManagedRoot(
             "fixture",
             str(tmp_path),
@@ -1597,7 +1794,8 @@ def test_restart_reuses_capture_and_replays_a_claimed_complete_target(
         ("malformed_pipeline", "invalid_preparation_report"),
         ("malformed_runtime", "invalid_preparation_report"),
         ("malformed_worker_result", "invalid_preparation_report"),
-        ("malformed_json", "invalid_preparation_report"),
+        ("malformed_json", "preparation_child_failed"),
+        ("malformed_companion", "preparation_child_failed"),
         ("worker_result", "invalid_preparation_report"),
         ("checksum", "invalid_preparation_report"),
         ("required_unavailable", "preflight_failed"),
@@ -1620,6 +1818,12 @@ def test_child_failure_or_inconsistent_evidence_never_publishes(
         stage["config"] = {"input_path": str(tmp_path / "worker-private")}
     source.write_text(json.dumps(authored))
 
+    if fault == "malformed_companion":
+        config = json.loads((tmp_path / "agent.json").read_text())
+        config["resident_profiles"][0]["environment"] = _damaged_native_report_environment(tmp_path, fault)
+        (tmp_path / "agent.json").write_text(json.dumps(config))
+        service = load_coordinator_service_config(tmp_path / "coordinator.json")
+
     if fault in {
         "profile",
         "requirements",
@@ -1631,53 +1835,10 @@ def test_child_failure_or_inconsistent_evidence_never_publishes(
         "malformed_runtime",
         "malformed_json",
     }:
-        # A selected installed Python writes an inconsistent report before its
-        # native artifact checksum and authoritative output commit are created.
-        installed = tmp_path / "report-producer"
-        installed.mkdir()
-        (installed / "sitecustomize.py").write_text(
-            "import os\n"
-            "from dataclasses import replace\n"
-            "from loom.pipeline.context import StageContext\n"
-            "from loom.diagnostics import PreflightResult, PreflightCheckStatus\n"
-            "from loom.io.codecs.json_codec import JSONCodec\n"
-            "encode = JSONCodec.encode\n"
-            "def encoded(self, obj, **kwargs):\n"
-            "    if os.environ['LOOM_TEST_REPORT_FAULT'] == 'malformed_json' and isinstance(obj, dict) and 'input_manifest_digest' in obj:\n"
-            "        return b'{invalid json'\n"
-            "    return encode(self, obj, **kwargs)\n"
-            "JSONCodec.encode = encoded\n"
-            "save = StageContext.save_artifact\n"
-            "def changed(self, name, value, **kwargs):\n"
-            "    if name == 'report' and self.stage_name == 'prepare':\n"
-            "        fault = os.environ['LOOM_TEST_REPORT_FAULT']\n"
-            "        if fault == 'profile':\n"
-            "            value['profile_descriptor']['revision'] = 'another-installation'\n"
-            "        elif fault == 'requirements':\n"
-            "            value['execution_requirements']['produce']['environment_fingerprint'] = 'another-environment'\n"
-            "        elif fault == 'missing_requirement':\n"
-            "            value['execution_requirements'] = {}\n"
-            "        elif fault == 'malformed_preflight':\n"
-            "            value['preflight']['checks'] = None\n"
-            "        elif fault == 'malformed_requirements':\n"
-            "            value['execution_requirements']['produce']['environment_fingerprint'] = None\n"
-            "        elif fault == 'malformed_pipeline':\n"
-            "            value['composition']['resolved']['pipeline']['stages'] = None\n"
-            "        elif fault == 'malformed_runtime':\n"
-            "            value['composition']['resolved']['runtime'] = {'invalid_field': True}\n"
-            "        elif fault == 'required_unavailable':\n"
-            "            preflight = PreflightResult.from_dict(value['preflight'])\n"
-            "            checks = (replace(preflight.checks[0], status=PreflightCheckStatus.SKIP, details={'applicability': 'required'}), *preflight.checks[1:])\n"
-            "            value['preflight'] = PreflightResult(checks, preflight.groups).to_dict()\n"
-            "    return save(self, name, value, **kwargs)\n"
-            "StageContext.save_artifact = changed\n"
-        )
+        # Corrupt the native report before its artifact checksum and output commit.
         agent_path = tmp_path / "agent.json"
         config = json.loads(agent_path.read_text())
-        config["resident_profiles"][0]["environment"] = {
-            "PYTHONPATH": str(installed),
-            "LOOM_TEST_REPORT_FAULT": fault,
-        }
+        config["resident_profiles"][0]["environment"] = _damaged_native_report_environment(tmp_path, fault)
         agent_path.write_text(json.dumps(config))
         service = load_coordinator_service_config(tmp_path / "coordinator.json")
 
@@ -1715,7 +1876,18 @@ def test_child_failure_or_inconsistent_evidence_never_publishes(
         assert _result(failed)["prepared_run"] is None
         assert not (service.daemon.run_store_root / "target-1").exists()
         child = daemon._admission(_result(failed)["preparation_admission_id"])
-        assert child.state.value == ("FAILED" if fault == "compose" else "SUCCEEDED")
+        assert child.state.value == ("FAILED" if fault in {"compose", "malformed_json", "malformed_companion"} else "SUCCEEDED")
+        if fault in {"malformed_json", "malformed_companion"}:
+            from loom.queue._managed_local import SQLiteAgentJournal
+            assert SQLiteAgentJournal(service.daemon.agent_journal, _allow_initialize=False).retained_claim_commands() == ()
+            with sqlite3.connect(service.daemon.execution_database) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM coordinator_assignments WHERE state != 'released'").fetchone()[0] == 0
+            stored = LocalRunStore(service.daemon.run_store_root).read_stage_worker_result(child.run_uri, "prepare", attempt=1)
+            assert stored is not None
+            failure = StageWorkerResult.from_dict(stored).failure
+            assert isinstance(failure, ExecutionFailure)
+            assert failure.details["worker_result"] == "invalid_preparation_report_closure"
+            assert "preparation" in failure.message.lower()
         if fault == "checks":
             assert _result(failed)["preflight_status"] == "FAIL"
             assert _result(failed)["report_ref"] is not None
@@ -1728,6 +1900,127 @@ def test_child_failure_or_inconsistent_evidence_never_publishes(
             )
         assert len(daemon.admissions().admissions) == 1
     finally:
+        daemon.stop()
+
+
+def test_preparation_rechecks_slurm_identity_after_an_off_guard_read(tmp_path, monkeypatch):
+    from loom.queue.errors import QueueConflictError
+    from tests.unit.loom.queue.test_slurm_admission import ReservationFixture
+
+    service = _service(tmp_path)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    sampled, resume = Event(), Event()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        fixture_root = tmp_path / "reservation"
+        fixture_root.mkdir()
+        fixture = ReservationFixture(fixture_root)
+        fixture.work = execution.stage_work_store
+        assignment, args = fixture.candidate("competing-stage", 0)
+        store = execution.slurm_assignments
+        query = store.has_operation
+        observations = []
+
+        def pause(identity):
+            value = query(identity)
+            if identity == assignment.operation_id:
+                observations.append(value)
+                if len(observations) == 1:
+                    sampled.set()
+                    assert resume.wait(10)
+            return value
+
+        monkeypatch.setattr(store, "has_operation", pause)
+        def reserve(candidate, options):
+            record = fixture.work.find_stage_work(candidate.stage_work_id)
+            assert record is not None
+            store.reserve(candidate, **{**options, "max_reserved_gpus": None},
+                          _reservation_transaction=lambda: execution._reservation_transaction(
+                              record, (daemon._epoch, daemon._scheduling_epoch), slurm_operation_id=candidate.operation_id,
+                          ))
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            pending = workers.submit(
+                daemon.prepare_run, replace(_request(), operation_id=assignment.operation_id), principal_id="caller",
+            )
+            try:
+                assert sampled.wait(5)
+                workers.submit(reserve, assignment, args).result(timeout=4)
+            finally:
+                resume.set()
+            with pytest.raises(QueueConflictError, match="identity is ambiguous"):
+                pending.result(timeout=5)
+        assert observations == [False, True]
+        with daemon._connection() as conn:
+            assert not conn.execute("SELECT 1 FROM preparation_operations WHERE operation_id=?",
+                                    (assignment.operation_id,)).fetchone()
+        next_assignment, options = fixture.candidate("public-first", 0)
+        daemon.prepare_run(replace(_request(), operation_id=next_assignment.operation_id), principal_id="caller")
+        with pytest.raises(QueueConflictError, match="owned by a preparation"):
+            reserve(next_assignment, options)
+        assert not query(next_assignment.operation_id)
+    finally:
+        resume.set()
+        daemon.stop()
+
+
+def test_run_cancellation_yields_to_peer_reads_and_replays_without_external_probe(tmp_path, monkeypatch):
+    from loom.queue import _coordinator_transactions
+
+    service = _service(tmp_path)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    retry, contended = Event(), Event()
+    sampled, resume = Event(), Event()
+    try:
+        accepted = daemon.start_run(RunRequest(_request(), "target"), principal_id="caller")
+        execution = daemon._execution
+        assert execution is not None
+        original = execution.slurm_assignments.has_operation
+        probed = []
+
+        def lookup(identity):
+            value = original(identity)
+            probed.append(identity)
+            sampled.set()
+            assert resume.wait(8)
+            return value
+
+        def wait_to_retry(_seconds):
+            contended.set()
+            assert retry.wait(8)
+
+        monkeypatch.setattr(execution.slurm_assignments, "has_operation", lookup)
+        monkeypatch.setattr(_coordinator_transactions, "sleep", wait_to_retry)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            try:
+                with daemon._connection() as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    pending = workers.submit(daemon.cancel_run_operation, accepted.operation_id, principal_id="caller")
+                    assert contended.wait(4)
+                    assert workers.submit(daemon.operation, accepted.operation_id).result(timeout=3).state == "pending"
+                    writer.rollback()
+                retry.set()
+                assert sampled.wait(4)
+                assert workers.submit(daemon.operation, accepted.operation_id).result(timeout=3).state == "pending"
+            finally:
+                resume.set()
+                retry.set()
+            receipt = pending.result(timeout=5)
+        assert receipt.state == "pending"
+        assert daemon.cancel_run_operation(accepted.operation_id, principal_id="caller") == receipt
+        assert probed == [receipt.operation_id]
+        with daemon._connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM preparation_cancellations").fetchone()[0] == 1
+    finally:
+        resume.set()
+        retry.set()
         daemon.stop()
 
 
@@ -1745,7 +2038,7 @@ def test_preparation_rejects_other_operation_ids_and_public_child_submission(
     server = LocalDaemonSocketServer(daemon, service.daemon.endpoint)
     server.start()
     try:
-        occupied = LocalDaemonSocketClient(service.daemon.endpoint).reload_scheduling(
+        occupied = CoordinatorOperatorClient.from_unix_socket(service.daemon.endpoint, expected_coordinator_id=daemon.status().coordinator_id).reload_scheduling(
             CoordinatorSchedulingReload(
                 "occupied-id",
                 daemon.status().scheduling_epoch,
@@ -1805,6 +2098,117 @@ def test_partial_target_is_preserved_as_a_publication_conflict(tmp_path: Path) -
             daemon.cancel_preparation("prepare-1", principal_id="caller") == completed
         )
     finally:
+        daemon.stop()
+
+
+def test_peer_finishes_while_cancelled_child_authority_read_is_held(tmp_path, monkeypatch):
+    from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
+
+    service = _service(tmp_path)
+    entered, release, returned = Event(), Event(), Event()
+    original = SQLitePerRunAuthorityStore.read_revision_status
+    held_uri = []
+
+    def hold_first_child_read(store, uri):
+        observed = original(store, uri)
+        if not held_uri and "loom-preparation-" in uri:
+            held_uri.append(uri)
+            entered.set()
+            assert release.wait(90)
+            returned.set()
+        return observed
+
+    monkeypatch.setattr(SQLitePerRunAuthorityStore, "read_revision_status", hold_first_child_read)
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    try:
+        daemon.prepare_run(_request(), principal_id="caller")
+        assert entered.wait(30), daemon.operation("prepare-1")
+        peer = replace(_request(), operation_id="prepare-peer", run_name="peer")
+        daemon.start_run(RunRequest(peer, "execute-peer"), principal_id="caller")
+        completed = daemon.wait_operation("prepare-peer", timeout=40).operation
+        assert completed.state == "applied", completed
+        admission = daemon._wait("execute-peer", timeout_seconds=30)
+        assert admission.state.value == "SUCCEEDED", admission
+        store = LocalRunStore(service.daemon.run_store_root)
+        worker = StageWorkerResult.from_dict(store.read_stage_worker_result(admission.run_uri, "produce", attempt=1))
+        assert LocalArtifactStore(store.local_artifact_root(admission.run_uri)).load(worker.outputs["data"]) == {"value": 41}
+
+        daemon.cancel_preparation("prepare-1", principal_id="caller")
+        cancelled = daemon.wait_operation("prepare-1", timeout=10).operation
+        assert cancelled.state == "cancelled", cancelled
+        assert not returned.is_set()
+        release.set()
+        assert returned.wait(5)
+        daemon.reconcile_once()
+        assert daemon.operation("prepare-1") == cancelled
+        assert not (service.daemon.run_store_root / "target-1").exists()
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_validated_reports_survive_publication_capacity_wait(tmp_path, monkeypatch):
+    from collections import Counter
+
+    service = _service(tmp_path)
+    reads, submissions, publications = Counter(), Counter(), Counter()
+    reads_at_first_offer: dict[str, int] = {}
+    blocked, release = Event(), Event()
+    requests = [
+        replace(_request(), operation_id=f"capacity-{i}", run_name=f"capacity-{i}")
+        for i in range(2)
+    ]
+
+    class CountedPreparation(CoordinatorPreparation):
+        def read_report(self, config, admission, request, binding):
+            reads[request.operation_id] += 1
+            return super().read_report(config, admission, request, binding)
+
+        def publish_target(self, config, request, report):
+            # Contention for the renderer can defer an attempt before any target write.
+            receipt = super().publish_target(config, request, report)
+            publications[request.operation_id] += 1
+            return receipt
+
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=CountedPreparation(service))
+    daemon.start()
+    bulk = daemon._result_verifications.bulk
+    submit = bulk.submit
+
+    def limited(operation_id, action, function, *args, **kwargs):
+        if action == "preparation_target_publication" and not release.is_set():
+            reads_at_first_offer.setdefault(operation_id, reads[operation_id])
+            submissions[operation_id] += 1
+            if all(submissions[r.operation_id] >= 3 for r in requests):
+                blocked.set()
+            return None
+        return submit(operation_id, action, function, *args, **kwargs)
+
+    monkeypatch.setattr(bulk, "submit", limited)
+    try:
+        for request in requests:
+            daemon.prepare_run(request, principal_id="caller")
+        assert blocked.wait(45), (reads, submissions)
+        expected = {request.operation_id: 1 for request in requests}
+        # A new child authority revision may require a fresh read before
+        # publication is first offered. Repeated capacity refusals must reuse it.
+        assert reads_at_first_offer.keys() == expected.keys()
+        assert all(count >= 1 for count in reads_at_first_offer.values())
+        assert reads == reads_at_first_offer
+        release.set()
+        daemon._wake.set()
+        for request in requests:
+            completed = daemon.wait_operation(
+                request.operation_id, timeout=25
+            ).operation
+            assert completed.state == "applied", completed
+            assert daemon.prepare_run(request, principal_id="caller") == completed
+        assert publications == expected
+    finally:
+        release.set()
         daemon.stop()
 
 
@@ -1894,7 +2298,7 @@ def test_native_report_projection_omits_large_checks_and_rejects_large_receipts_
         reference = ArtifactRef.from_dict(
             ensure_plain_data(_result(completed)["report_ref"])
         )
-        report = LocalArtifactStore(service.daemon.run_store_root).load(reference)
+        report = load_report(service.daemon.run_store_root, reference)
         assert isinstance(report, dict)
         assert report["preflight"]["status"] == "PASS"
         if large == "preflight":
@@ -2111,7 +2515,7 @@ def test_reuse_only_plan_completes_from_planned_without_new_attempt(
     run_uri = path_to_run_uri(service.daemon.run_store_root / "reusable")
     store.create_run(run_uri)
     composed = compose_config(tmp_path / "projects" / "pipeline.yaml")
-    pipeline = PipelineSpec.from_config(composed.resolved["pipeline"])
+    pipeline = PipelineSpec.from_config(composed.cfg.pipeline)
     stage = pipeline.get_stage("produce")
     artifacts = LocalArtifactStore(store.local_artifact_root(run_uri))
     output = artifacts.save(
@@ -2140,7 +2544,9 @@ def test_reuse_only_plan_completes_from_planned_without_new_attempt(
     plan = plan_pipeline(
         pipeline,
         run_uri=run_uri,
-        run_store=store,
+        stage_state=store,
+        artifact_index=store,
+        plans=store,
         artifact_store=artifacts,
         persist=True,
     )
@@ -2253,9 +2659,9 @@ def test_native_local_file_graph_is_bound_from_preparation_to_execution(
             child_intent = load_managed_local_intent(service.daemon, child.run_uri)
             binding = PreparationChildInput.from_dict(child_intent.pipeline.get_stage("prepare").stage_config)
             report_ref = ArtifactRef.from_dict(dict(_result(operation)["report_ref"]))
-            report = LocalArtifactStore(LocalRunStore(service.daemon.run_store_root).local_artifact_root(child.run_uri)).load(report_ref)
+            report = load_report(LocalRunStore(service.daemon.run_store_root).local_artifact_root(child.run_uri), report_ref)
             assert isinstance(report, dict)
-            assert report["schema_version"] == 3
+            assert report["schema_version"] == 10
             decode_preparation_report(report, expected=binding)
             stale = deepcopy(report)
             stale["local_scope"]["agent_id"] = "other-agent"
@@ -2295,8 +2701,10 @@ def test_native_local_file_graph_is_bound_from_preparation_to_execution(
 
 
 @pytest.mark.parametrize("local", (False, True), ids=("portable", "local"))
+@pytest.mark.parametrize("indirect", (False, True), ids=("literal", "interpolated"))
+@pytest.mark.parametrize("pipeline_reference", (False, True))
 def test_preparation_preserves_redacted_output_declarations(
-    tmp_path: Path, local: bool,
+    tmp_path: Path, local: bool, indirect: bool, pipeline_reference: bool,
 ) -> None:
     from loom.queue.preparation import LOCAL_PREPARATION_SCOPE
 
@@ -2307,6 +2715,14 @@ def test_preparation_preserves_redacted_output_declarations(
     stage["factory"]["_target_"] = "tests.support.pipeline_execution_stages.TokenizeStage"
     stage["config"] = {"text": "one two"}
     stage["outputs"]["tokens"] = stage["outputs"].pop("data")
+    if indirect:
+        authored["desired_placement"] = {}
+        authored["desired_fingerprint"] = {"api_token": "qualification-only-secret"}
+        stage["placement"] = "${desired_placement}"
+        stage["fingerprint"] = "${desired_fingerprint}"
+    if pipeline_reference:
+        authored["matrix"] = {"pipeline": authored["pipeline"]}
+        authored["pipeline"] = "${matrix.pipeline}"
     path.write_text(json.dumps(authored))
     LocalDaemon.initialize_deployment(service.daemon)
     daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
@@ -2321,17 +2737,27 @@ def test_preparation_preserves_redacted_output_declarations(
             result = _result(operation)
             child = client.admission(result["preparation_admission_id"]).admission
             store = LocalRunStore(service.daemon.run_store_root)
-            report = LocalArtifactStore(store.local_artifact_root(child.run_uri)).load(
-                ArtifactRef.from_dict(dict(result["report_ref"]))
-            )
+            report = load_report(store.local_artifact_root(child.run_uri), ArtifactRef.from_dict(dict(result["report_ref"])))
             assert isinstance(report, dict)
             resolved = report["composition"]["resolved"]["pipeline"]["stages"][0]
-            redacted = report["composition"]["redacted"]["pipeline"]["stages"][0]
+            diagnostic = report["composition"]["redacted"]
+            if pipeline_reference:
+                assert diagnostic["pipeline"] == "${matrix.pipeline}"
+                redacted = diagnostic["matrix"]["pipeline"]["stages"][0]
+            else:
+                redacted = diagnostic["pipeline"]["stages"][0]
             assert resolved["outputs"]["tokens"] == {
                 "artifact_type": "json", "codec_key": "json.v1",
             }
             assert redacted["outputs"]["tokens"] == "***REDACTED***"
-            if local:
+            if indirect:
+                assert redacted["placement"] == "${desired_placement}"
+                assert redacted["fingerprint"] == "${desired_fingerprint}"
+                assert "qualification-only-secret" not in json.dumps(report["composition"]["redacted"])
+                if local:
+                    assert resolved["placement"]["target"] == "coordinator"
+                    assert resolved["fingerprint"][LOCAL_PREPARATION_SCOPE]["agent_id"] == "coordinator"
+            elif local and not pipeline_reference:
                 assert redacted["placement"] == resolved["placement"]
                 assert redacted["fingerprint"][LOCAL_PREPARATION_SCOPE] == resolved[
                     "fingerprint"
@@ -2357,7 +2783,7 @@ def test_preparation_preserves_redacted_output_declarations(
     ("shared", "73", "installation"), ("shared", "73", "capability"),
     ("shared", "73", "no_key"),
 ])
-def test_installed_project_checks_final_invocation_and_publishes_recovery(
+def test_installed_project_checks_final_invocation_and_binds_execution(
     tmp_path: Path, mode: str, value: str, fault: str | None,
 ) -> None:
     from copy import deepcopy
@@ -2373,7 +2799,7 @@ from copy import deepcopy
 from loom.pipeline.context import StageContext
 
 def inspect(request):
-    assert request['schema_version'] == 1
+    assert request['schema_version'] == 3 and request['operation'] == 'prepare'
     composition = deepcopy(request['composition'])
     config = composition['resolved']['pipeline']['stages'][0]['config']
     value = config['value']
@@ -2382,33 +2808,32 @@ def inspect(request):
     assert request['effective_run_options']['tags']['final'] == 'explicit'
     assert request['invocation']['overrides'][-1].endswith(str(value))
     evidence = {'checked_value': value, 'installed': __file__}
-    binding = request['project_preparation']
-    recovery = {'run_uri': binding['target_run_uri'],
-                'resume_fingerprint': 'checked-resume',
-                'environment_fingerprint': request['profile_descriptor']['environment_fingerprint']}
-    for view in ('resolved', 'redacted'):
-        composition[view]['scientific_evidence'] = evidence if view == 'resolved' else {'checked_value': value, 'installed': '<redacted>'}
-        composition[view]['pipeline']['stages'][0]['config']['recovery'] = dict(recovery)
-    composition['redacted']['pipeline']['stages'][0]['config']['recovery']['run_uri'] = '<redacted>'
     fault = config.get('fault')
     if fault == 'mutation':
         config['value'] += 1
     elif fault == 'target':
-        config['recovery']['run_uri'] += '-other'
+        config['recovery'] = {'run_uri': request['project_preparation']['target_run_uri'] + '-other'}
     elif fault == 'root':
-        config['recovery']['run_uri'] = 'file:///another-root/target-1'
+        config['recovery'] = {'run_uri': 'file:///another-root/target-1'}
     elif fault == 'installation':
-        config['recovery']['environment_fingerprint'] = 'another-installation'
-    return {'schema_version': 99 if fault == 'capability' else 1,
+        config['recovery'] = {'environment_fingerprint': 'another-installation'}
+    return {'schema_version': 99 if fault == 'capability' else 3,
             'composition': composition,
             'evidence': {'namespace': 'example', 'payload': evidence},
+            'stage_contracts': {'produce': {'semantic_key': None, 'payload': evidence}},
             'reconciliation_key': None if fault == 'no_key' else {'namespace': 'example', 'version': 1, 'digest': 'a' * 64}}
 
 class Consumer:
     def run(self, context: StageContext, inputs):
-        assert context.stage_config['recovery']['run_uri'].startswith('file:///')
-        assert context.stage_config['recovery']['run_uri'] != context.run_uri
-        return {'data': context.save_artifact('data', dict(context.stage_config), artifact_type='json', codec_key='json.v1')}
+        evidence = context.metadata['loom.project_contract']['payload']
+        assert evidence['checked_value'] == context.stage_config['value']
+        binding = context.metadata['loom.execution_binding']
+        assert binding['origin_node_id'] == context.stage_name
+        assert binding['run_state_root'] is not None
+        assert context.run_uri.startswith('loom-agent:')
+        assert 'recovery' not in context.stage_config
+        payload = {'value': evidence['checked_value'], 'binding': dict(binding)}
+        return {'data': context.save_artifact('data', payload, artifact_type='json', codec_key='json.v1')}
 ''')
     agent_path = tmp_path / "agent.json"
     agent = json.loads(agent_path.read_text())
@@ -2417,8 +2842,8 @@ class Consumer:
     coordinator_path = tmp_path / "coordinator.json"
     coordinator = json.loads(coordinator_path.read_text())
     coordinator["preparation"]["profiles"]["existing-project"]["project_processor"] = {
-        "schema_version": 1, "callable": "installed_inspector:inspect",
-        "evidence_namespace": "example", "recovery_stage": "produce",
+        "schema_version": 3, "callable": "installed_inspector:inspect",
+        "evidence_namespace": "example", "target_prefix": "example-",
     }
     coordinator_path.write_text(json.dumps(coordinator))
     service = load_coordinator_service_config(coordinator_path)
@@ -2445,15 +2870,21 @@ class Consumer:
         assert result["report_ref"] is not None, operation.to_dict()
         child = daemon.admission(result["preparation_admission_id"]).admission
         store = LocalRunStore(service.daemon.run_store_root)
-        report = LocalArtifactStore(store.local_artifact_root(child.run_uri)).load(
-            ArtifactRef.from_dict(dict(result["report_ref"])))
+        report = load_report(store.local_artifact_root(child.run_uri), ArtifactRef.from_dict(dict(result["report_ref"])))
         assert isinstance(report, dict), operation.to_dict()
-        assert report["schema_version"] == 4
+        assert report["schema_version"] == 10
         if value == "false" or fault not in (None, "no_key"):
             assert operation.state == "failed", operation.to_dict()
             assert report["project_result"] is None
             assert report["preflight"]["status"] == "FAIL"
             assert "private-path-do-not-expose" not in json.dumps(report)
+            if value == "false":
+                assert service.daemon.agent_root is not None
+                logs = list((service.daemon.agent_root / "assignments").glob("*/logs/stderr.log"))
+                diagnostic = "\n".join(path.read_text() for path in logs)
+                assert "Traceback (most recent call last)" in diagnostic
+                assert "installed_inspector.py" in diagnostic
+                assert "ValueError: private-path-do-not-expose" in diagnostic
             assert request.run_name is not None
             assert not (service.daemon.run_store_root / request.run_name).exists()
             return
@@ -2466,7 +2897,7 @@ class Consumer:
             assert report["project_result"]["reconciliation_key"]["digest"] == "a" * 64
         assert report["requested_composition"]["resolved"]["pipeline"]["stages"][0]["config"]["value"] == 73
         for changed in ("schema_version", "project_preparation", "composition", "invocation",
-                        "recovery_target", "recovery_environment", "options", "project_check", "result_version"):
+                        "target", "environment", "options", "project_check", "result_version"):
             stale = deepcopy(report)
             if changed == "schema_version":
                 stale[changed] = 99
@@ -2476,9 +2907,10 @@ class Consumer:
                 stale[changed]["resolved"]["pipeline"]["stages"][0]["config"]["value"] = 1
             elif changed == "invocation":
                 stale[changed]["overrides"] = []
-            elif changed in {"recovery_target", "recovery_environment"}:
-                recovery = stale["composition"]["resolved"]["pipeline"]["stages"][0]["config"]["recovery"]
-                recovery["run_uri" if changed == "recovery_target" else "environment_fingerprint"] = "another-binding"
+            elif changed == "target":
+                stale["project_preparation"]["target_run_uri"] += "-other"
+            elif changed == "environment":
+                stale["profile_descriptor"]["environment_fingerprint"] = "another-installation"
             elif changed == "options":
                 stale["effective_run_options"]["tags"]["final"] = "changed"
             elif changed == "project_check":
@@ -2491,9 +2923,13 @@ class Consumer:
             prepare_managed_run(service, composed, "another-target", execution_requirements=requirements)
         uri = result["prepared_run"]["run_uri"]
         intent = load_managed_local_intent(service.daemon, uri)
-        assert cast(dict[str, Any], intent.pipeline.get_stage("produce").stage_config["recovery"])["run_uri"] == uri
-        resolved = json.loads(store.read_config_snapshot(uri, "resolved") or "{}")
-        assert resolved["scientific_evidence"]["checked_value"] == 73
+        assert "recovery" not in intent.pipeline.get_stage("produce").stage_config
+        from loom.serialization.configuration import read_configuration_json
+
+        resolved = read_configuration_json(store.read_config_snapshot(uri, "resolved") or "{}")
+        assert "scientific_evidence" not in resolved
+        assert report["composition"] == report["requested_composition"]
+        assert report["project_contracts"]["produce"]["payload"]["checked_value"] == 73
         with CoordinatorClient.from_unix_socket(service.daemon.endpoint) as client:
             client.submit(LocalDaemonAdmissionRequest("execute-checked", uri))
             assert client.wait("execute-checked", timeout_seconds=25).state.value == "SUCCEEDED"
@@ -2501,7 +2937,146 @@ class Consumer:
         delivered = LocalArtifactStore(store.local_artifact_root(uri)).load(worker.outputs["data"])
         assert isinstance(delivered, dict)
         assert delivered["value"] == 73
-        assert delivered["recovery"]["run_uri"] == uri
+        assert delivered["binding"]["origin_run_id"] == request.run_name
+        assert delivered["binding"]["origin_node_id"] == "produce"
+        assert Path(delivered["binding"]["run_state_root"]).as_uri() == uri
+        assert delivered["binding"]["environment_fingerprint"] == report["profile_descriptor"]["environment_fingerprint"]
     finally:
         server.stop()
         daemon.stop()
+
+
+def _held_report_renderer(entered, release, render, args):
+    entered.touch()
+    deadline = monotonic() + 35
+    while not release.exists():
+        if monotonic() >= deadline:
+            raise TimeoutError("renderer barrier timed out")
+        sleep(0.02)
+    return render(*args)
+
+
+def test_external_target_lock_and_renderer_leave_capacity_for_image_admission_and_cancel(tmp_path, monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ProcessPoolExecutor
+    import fcntl
+    from weave import compose_config
+    from loom.queue.local_daemon import LocalDaemonPrincipal, LocalDaemonRole
+    from loom.queue.errors import _PreparationTargetBusy
+    from loom.pipeline.cleanup.preparation_pins import preparation_path_is_retained
+    from tests.unit.loom.queue.test_submitted_execution import _policy, _capability, _execution
+
+    service = _service(tmp_path)
+    policy = service.daemon.preparation_policy
+    assert policy is not None
+    submitted = _policy(tmp_path).profiles["shared-container"]
+    service = replace(service, daemon=replace(service.daemon,
+        preparation_policy=replace(policy, profiles={**policy.profiles, "shared-container": submitted}),
+        container_capabilities=(_capability(tmp_path),)))
+    image = tmp_path / "workloads/images/aaa/image.sif"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"x" * 1024)
+    image.chmod(0o444)
+    ordinary = prepare_managed_run(service, compose_config(tmp_path / "projects/pipeline.yaml"), "ordinary",
+                                  execution_requirements={"produce": ExecutionRequirement("project", "environment", "executor")})
+    lock_seen = Event()
+    reads, applied = Counter(), Counter()
+
+    class Preparation(CoordinatorPreparation):
+        def read_report(self, config, admission, request, binding):
+            reads[request.operation_id] += 1
+            return super().read_report(config, admission, request, binding)
+
+        def publish_target(self, config, request, report):
+            try:
+                result = super().publish_target(config, request, report)
+            except _PreparationTargetBusy:
+                if request.operation_id == "locked":
+                    lock_seen.set()
+                raise
+            applied[request.operation_id] += 1
+            return result
+
+    entered, release = tmp_path / "rendering", tmp_path / "release-renderer"
+    submit = ProcessPoolExecutor.submit
+
+    def controlled_submit(pool, function, *args, **kwargs):
+        if function.__name__ == "_decode_publication" and args[4] == "rendering":
+            return submit(pool, _held_report_renderer, entered, release, function, args)
+        return submit(pool, function, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessPoolExecutor, "submit", controlled_submit)
+    LocalDaemon.initialize_deployment(service.daemon)
+    daemon = LocalDaemon(service.daemon, preparation=Preparation(service))
+    daemon.start()
+    client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+    lock_path = service.daemon.run_store_root / ".loom/preparation-locks/locked.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    locked = replace(_request(), operation_id="locked", run_name="locked")
+    try:
+        with lock_path.open("a+b") as other_publisher:
+            fcntl.flock(other_publisher.fileno(), fcntl.LOCK_EX)
+            client.prepare_run(locked)
+            assert lock_seen.wait(30), daemon.operation("locked")
+            client.prepare_run(replace(_request(), operation_id="render", run_name="rendering"))
+            deadline = monotonic() + 30
+            while not entered.exists() and monotonic() < deadline:
+                sleep(0.02)
+            assert entered.exists(), daemon.operation("render")
+            client.prepare_run(replace(_request(), operation_id="pin", run_name="pin",
+                                       preparation_profile="shared-container", execution=_execution()))
+            deadline = monotonic() + 10
+            while not preparation_path_is_retained(image) and monotonic() < deadline:
+                sleep(0.02)
+            assert preparation_path_is_retained(image), daemon.operation("pin")
+            admitted = client.submit(LocalDaemonAdmissionRequest("ordinary", ordinary.run_uri))
+            assert client.cancel("ordinary").cancellation_operation_id is not None
+            assert client.wait("ordinary", timeout_seconds=10).state.value == "CANCELLED", admitted
+            client.cancel_preparation("pin")
+            assert daemon.wait_operation("pin", timeout=10).operation.state == "cancelled"
+            assert not (service.daemon.run_store_root / "locked").exists()
+            assert not release.exists()
+        release.touch()
+        done = daemon.wait_operation("locked", timeout=30).operation
+        assert done.state == "applied", done
+        assert client.prepare_run(locked) == done
+        assert reads["locked"] == applied["locked"] == 1
+        assert daemon.wait_operation("render", timeout=30).operation.state == "applied"
+    finally:
+        release.touch()
+        daemon.stop()
+
+
+def test_direct_admission_creator_survives_replay_from_another_transport(tmp_path):
+    import os
+    from weave import compose_config
+    from tests.integration.mcp.test_stdio import _coordinator
+
+    with _coordinator(tmp_path, https=True) as (service, daemon, _):
+        local = LocalDaemonSocketServer(daemon, service.daemon.endpoint)
+        local.start()
+        try:
+            with (CoordinatorClient.from_connection_file(tmp_path / "client.json") as https,
+                  CoordinatorClient.from_unix_socket(service.daemon.endpoint) as unix):
+                profile = service.daemon.resident_worker_launch_profile
+                assert profile is not None
+                descriptor = profile.descriptor
+                execution = ExecutionRequirement(
+                    cast(str, descriptor["project_fingerprint"]),
+                    cast(str, descriptor["environment_fingerprint"]),
+                    cast(str, descriptor["executor_fingerprint"]),
+                )
+                pipeline = compose_config(tmp_path / "projects" / "pipeline.yaml")
+                creators = ((https, unix, "remote", "client"), (unix, https, "local", f"uid:{os.getuid()}"))
+                for creator, observer, name, principal in creators:
+                    prepared = prepare_managed_run(service, pipeline, name, execution_requirements={"produce": execution})
+                    request = LocalDaemonAdmissionRequest(name, prepared.run_uri)
+                    first = creator.submit(request)
+                    replayed = observer.submit(request)
+                    assert replayed.admission_id == first.admission_id
+                    assert "admitted_by" not in replayed.to_dict()
+                    page = observer.list_queue(principal=principal, include_terminal=True)
+                    rows = cast(list[dict[str, Any]], page["admissions"])
+                    assert [(row["queue_item_id"], row["admitted_by"]) for row in rows] == [(name, principal)]
+        finally:
+            local.stop()

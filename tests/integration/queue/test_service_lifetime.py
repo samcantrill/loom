@@ -9,6 +9,7 @@ import time
 import pytest
 
 import loom
+from loom._proc_stat import read_process_stat
 from loom.coordinator import RunRequest
 from loom.deployment import _bind, load_deployment
 from loom.queue.errors import QueueConflictError
@@ -48,8 +49,32 @@ def _selection(tmp_path: Path, *, lifetime: str = "run") -> Path:
     return path
 
 
-def test_cold_run_reopen_and_actual_owned_exit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rollback_storage", (False, True))
+def test_cold_run_reopen_and_actual_owned_exit(
+    tmp_path: Path, rollback_storage: bool,
+) -> None:
     selection = _selection(tmp_path)
+    # Exercise the selected source tree in the execution-only child as well.
+    # The test interpreter may have an older non-editable Loom installed.
+    agent_source = tmp_path / "agent.json"
+    agent_value = json.loads(agent_source.read_text())
+    repository = Path(__file__).resolve().parents[3]
+    agent_value["resident_profiles"][0]["environment"] = {
+        "PYTHONPATH": f"{repository / 'src'}:{repository}",
+    }
+    agent_source.write_text(json.dumps(agent_value))
+    if rollback_storage:
+        import socket
+        source = tmp_path / "coordinator.json"
+        value = json.loads(source.read_text())
+        (tmp_path / "authority").mkdir(mode=0o700)
+        value["authority"] = {"kind": "embedded", "state_root": "authority"}
+        value["storage"] = {
+            "owner_host": socket.gethostname(),
+            "sqlite": {"journal_mode": "delete", "synchronous": "extra", "busy_timeout_ms": 1234},
+            "durable_files": "strict",
+        }
+        source.write_text(json.dumps(value))
     request = RunRequest(_request(), "target-queue")
     result = loom.run(request, deployment=selection)
     assert result.observation.admission is not None
@@ -64,6 +89,20 @@ def test_cold_run_reopen_and_actual_owned_exit(tmp_path: Path) -> None:
     )
     assert _cleanup_state(again, "coordinator") == "stopped"
     assert json.loads((tmp_path / "binding.json").read_text()) == identity
+    if rollback_storage:
+        from loom.queue._remote_stage_execution import _ResidentAssignmentWorkspace
+        workspaces = tuple((tmp_path / "deployment/agent/assignments").glob("*/resident.sqlite"))
+        assert workspaces
+        for database in workspaces:
+            workspace = _ResidentAssignmentWorkspace(
+                database.parent.parent.parent, database.parent.name,
+                _allow_initialize=False,
+            )
+            assert workspace.durable_files == "strict"
+            with workspace._connect() as conn:
+                assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+                assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+                assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
 
 
 def test_bound_root_loss_never_initializes_replacement(tmp_path: Path) -> None:
@@ -178,16 +217,16 @@ def _stop_fixture_process(root: Path) -> None:
         return
     state = json.loads(row[0])
     try:
-        process = Path(f"/proc/{state['pid']}/stat").read_text().split()
-        if process[21] == state["started"] and process[2] != "Z":
+        process = read_process_stat(state["pid"])
+        if process.start_ticks == state["started"] and process.state != "Z":
             os.kill(state["pid"], signal.SIGINT)
     except FileNotFoundError:
         return
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
-            process = Path(f"/proc/{state['pid']}/stat").read_text().split()
-            if process[21] != state["started"] or process[2] == "Z":
+            process = read_process_stat(state["pid"])
+            if process.start_ticks != state["started"] or process.state == "Z":
                 return
         except FileNotFoundError:
             return
@@ -200,8 +239,21 @@ def _stop_fixture_process(root: Path) -> None:
     [("persistent", "run"), ("run", "persistent"), ("run", "run")],
 )
 def test_independent_mixed_lifetimes(
-    tmp_path: Path, coordinator_lifetime: str, agent_lifetime: str
+    tmp_path: Path, coordinator_lifetime: str, agent_lifetime: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import signal
+    import loom.deployment as deployment_module
+
+    launched = []
+    original_launch = deployment_module._launch
+
+    def launch(selection, role):
+        process = original_launch(selection, role)
+        launched.append(process)
+        return process
+
+    monkeypatch.setattr(deployment_module, "_launch", launch)
     path = _mixed_selection(tmp_path, coordinator_lifetime, agent_lifetime)
     try:
         outcome = loom.run(
@@ -216,6 +268,14 @@ def test_independent_mixed_lifetimes(
             "stopped" if agent_lifetime == "run" else "persistent/borrowed"
         )
     finally:
+        # A reconnect may launch a second contender before the first owner exits.
+        # A journal row names only the published owner, not that pending starter.
+        for process in launched:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+        for process in launched:
+            process.wait(timeout=15)
+            assert process.returncode is not None
         _stop_fixture_process(tmp_path / "outbound")
         _stop_fixture_process(tmp_path / "deployment/coordinator")
         _stop_fixture_supervisor(tmp_path / "outbound")
@@ -266,6 +326,16 @@ def test_waiting_preparation_survives_detach_without_local_worker(
         assert client.operation(_request().operation_id).state == "pending"
         state = client._native_call("service_lifetime", {})
         assert state["retained"] is True
+        from loom.queue.service_upgrade import inspect_coordinator_result_recovery
+
+        recovery = inspect_coordinator_result_recovery(
+            tmp_path / "deployment/coordinator",
+            expected_root_id=outcome.observation.connection.coordinator_id,
+            agent_results=[],
+        )
+        assert recovery.availability == "unavailable"
+        assert recovery.reason is not None
+        assert "coordinator mutation remains active" in recovery.reason
         with sqlite3.connect(
             tmp_path / "deployment/coordinator/control.sqlite"
         ) as conn:
@@ -872,7 +942,7 @@ def test_startup_qualification_timeout_is_not_applied_and_creates_no_roots(tmp_p
 
 @pytest.mark.parametrize("existing", ["cold", "initialized", "bound"])
 def test_wrong_run_owner_precedes_binding_and_startup_mutations(tmp_path, existing):
-    from loom._run import run
+    from loom import run
     from loom.coordinator import CoordinatorClientError
     from loom.queue import LocalDaemon
     from loom.queue.deployment import load_coordinator_service_config
@@ -919,3 +989,43 @@ def test_matching_owner_binds_preinitialized_native_root(tmp_path):
             "SELECT value FROM daemon_metadata WHERE key=?",
             ("startup-attachment:matching-owner",),
         ).fetchone() is not None
+
+
+@pytest.mark.parametrize('change', ['captured', 'legacy', 'root', 'sibling', 'include', 'mode', 'profile', 'config'])
+def test_submitted_capture_stays_within_deployment_source_before_dispatch(tmp_path, change):
+    from dataclasses import replace
+    from loom.coordinator import CoordinatorClientError
+    from loom.queue.errors import QueueConfigError
+    from loom.queue.preparation import PreparationSource
+    from tests.unit.loom.queue.test_submitted_execution import _execution
+
+    path = _selection(tmp_path)
+    payload = json.loads(path.read_text())
+    selected = PreparationSource('shared', _request().source.root, 'captures', ('configs',))
+    payload['preparation']['source'] = selected.to_dict()
+    path.write_text(json.dumps(payload))
+    source = replace(selected, path='captures/aaa/configuration')
+    if change == 'root':
+        source = replace(source, root='another-source')
+    elif change == 'sibling':
+        source = replace(source, path='captures-other/aaa/configuration')
+    elif change == 'include':
+        source = replace(source, include=('.',))
+    elif change == 'mode':
+        source = replace(source, mode='staged')
+    request = RunRequest(replace(
+        _request(), source=source, execution=None if change == 'legacy' else _execution(),
+        config_path='outside.yaml' if change == 'config' else 'configs/run.yaml',
+        preparation_profile='another-profile' if change == 'profile' else _request().preparation_profile,
+    ), 'capture-queue')
+    if change == 'captured':
+        # An expired deadline proves source validation passed, without starting
+        # a fixture service or pretending a synthetic image is executable.
+        with pytest.raises(CoordinatorClientError) as failure:
+            loom.run(request, deployment=path, wait=False, timeout_seconds=0)
+        assert failure.value.code == 'deadline_exceeded'
+    else:
+        with pytest.raises(QueueConfigError, match='conflicts|outside'):
+            loom.run(request, deployment=path, wait=False)
+    assert not (tmp_path / 'deployment').exists()
+    assert not (tmp_path / 'binding.json').exists()

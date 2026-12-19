@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import cast
 
 from loom import __version__ as _LOOM_VERSION
+from loom._validation import require_schema_version
 from loom.artifacts import ArtifactRef, ArtifactValidationError
 from loom.errors import FingerprintError
 from loom.fingerprints import hash_mapping, validate_digest
@@ -23,9 +24,9 @@ from loom.serialization.errors import PlainDataError
 from .errors import PlanSerializationError, PlanningValidationError
 
 PLAN_SCHEMA_VERSION = 1
-STAGE_FINGERPRINT_SCHEMA_VERSION = 2
+STAGE_FINGERPRINT_SCHEMA_VERSION = 3
 STAGE_FINGERPRINT_POLICY_NAME = "loom.stage.semantic"
-STAGE_FINGERPRINT_POLICY_VERSION = 2
+STAGE_FINGERPRINT_POLICY_VERSION = 3
 DEFAULT_FINGERPRINT_ALGORITHM = "sha256"
 
 
@@ -413,9 +414,15 @@ class StageFingerprintPayload:
     extra: Mapping[str, PlainData]
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "schema_version", positive_int(self.schema_version, "schema_version")
-        )
+        # Version 2 remains readable with its original bytes/hash semantics.
+        # Never infer authored order or upgrade a retained legacy fingerprint.
+        if self.schema_version != 2:
+            require_schema_version(
+                self.schema_version,
+                field="StageFingerprintPayload.schema_version",
+                current=STAGE_FINGERPRINT_SCHEMA_VERSION,
+                error_type=PlanSerializationError,
+            )
         object.__setattr__(
             self, "policy_name", require_str(self.policy_name, "policy_name")
         )
@@ -472,17 +479,23 @@ class StageFingerprintPayload:
         return self.to_dict()
 
     def to_dict(self) -> dict[str, PlainData]:
+        def configuration(value: object) -> PlainData:
+            plain = thaw_plain_data(value)
+            if self.schema_version == 3:
+                from weave.ordered import encode_ordered_config
+
+                return encode_ordered_config(plain)
+            return plain
+
         return {
             "schema_version": self.schema_version,
             "policy_name": self.policy_name,
             "policy_version": self.policy_version,
             "stage_name": self.stage_name,
             "factory_target": self.factory_target,
-            "factory_init": thaw_plain_data(self.factory_init, path="factory_init"),
-            "stage_config": thaw_plain_data(self.stage_config, path="stage_config"),
-            "fingerprint_fields": thaw_plain_data(
-                self.fingerprint_fields, path="fingerprint_fields"
-            ),
+            "factory_init": configuration(self.factory_init),
+            "stage_config": configuration(self.stage_config),
+            "fingerprint_fields": configuration(self.fingerprint_fields),
             "declared_inputs": thaw_plain_data(
                 self.declared_inputs, path="declared_inputs"
             ),
@@ -517,43 +530,31 @@ class StageFingerprintPayload:
             "git",
             "dependencies",
             "extra",
-            "target_path",
         }
         reject_unknown(mapping, allowed, "StageFingerprintPayload")
-        required = {
-            "schema_version",
-            "policy_name",
-            "policy_version",
-            "stage_name",
-            "stage_config",
-            "declared_inputs",
-            "bound_inputs",
-            "declared_outputs",
-            "python_version",
-            "loom_version",
-            "git",
-            "dependencies",
-            "extra",
-        }
-        require_fields(mapping, required, "StageFingerprintPayload")
-        factory_target = mapping.get("factory_target")
-        if factory_target is None:
-            factory_target = mapping.get("target_path")
-        if factory_target is None:
-            raise PlanSerializationError(
-                "StageFingerprintPayload must include factory_target or target_path"
-            )
+        require_fields(mapping, allowed, "StageFingerprintPayload")
+
+        def configuration(name: str) -> Mapping[str, PlainData]:
+            value = mapping[name]
+            if mapping["schema_version"] == 3:
+                from weave.ordered import decode_ordered_config
+                from weave.errors import ConfigError
+
+                try:
+                    value = decode_ordered_config(thaw_plain_data(value))
+                except ConfigError as exc:
+                    raise PlanSerializationError(f"Invalid ordered {name}: {exc}") from exc
+            return plain_mapping(value, name)
+
         return cls(
             schema_version=positive_int(mapping["schema_version"], "schema_version"),
             policy_name=require_str(mapping["policy_name"], "policy_name"),
             policy_version=positive_int(mapping["policy_version"], "policy_version"),
             stage_name=require_str(mapping["stage_name"], "stage_name"),
-            factory_target=require_str(factory_target, "factory_target"),
-            factory_init=plain_mapping(mapping.get("factory_init", {}), "factory_init"),
-            stage_config=plain_mapping(mapping["stage_config"], "stage_config"),
-            fingerprint_fields=plain_mapping(
-                mapping.get("fingerprint_fields", {}), "fingerprint_fields"
-            ),
+            factory_target=require_str(mapping["factory_target"], "factory_target"),
+            factory_init=configuration("factory_init"),
+            stage_config=configuration("stage_config"),
+            fingerprint_fields=configuration("fingerprint_fields"),
             declared_inputs=str_mapping(mapping["declared_inputs"], "declared_inputs"),
             bound_inputs=nested_plain_mapping(mapping["bound_inputs"], "bound_inputs"),
             declared_outputs=nested_plain_mapping(
@@ -602,9 +603,15 @@ class StageFingerprintRecord:
         )
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "schema_version", positive_int(self.schema_version, "schema_version")
-        )
+        # Version 2 remains readable with its original bytes/hash semantics.
+        # Never infer authored order or upgrade a retained legacy fingerprint.
+        if self.schema_version != 2:
+            require_schema_version(
+                self.schema_version,
+                field="StageFingerprintRecord.schema_version",
+                current=STAGE_FINGERPRINT_SCHEMA_VERSION,
+                error_type=PlanSerializationError,
+            )
         object.__setattr__(self, "algorithm", require_str(self.algorithm, "algorithm"))
         object.__setattr__(
             self, "policy_name", require_str(self.policy_name, "policy_name")
@@ -622,9 +629,7 @@ class StageFingerprintRecord:
             self, "inputs_summary", plain_mapping(self.inputs_summary, "inputs_summary")
         )
         if self.schema_version != self.payload.schema_version:
-            raise PlanSerializationError(
-                "StageFingerprintRecord.schema_version does not match its payload"
-            )
+            raise PlanSerializationError("StageFingerprintRecord schema does not match its payload")
         if self.policy_name != self.payload.policy_name:
             raise PlanSerializationError(
                 "StageFingerprintRecord.policy_name does not match its payload"
@@ -958,8 +963,11 @@ class ExecutionPlan:
     summary: Mapping[str, int]
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "schema_version", positive_int(self.schema_version, "schema_version")
+        require_schema_version(
+            self.schema_version,
+            field="ExecutionPlan.schema_version",
+            current=PLAN_SCHEMA_VERSION,
+            error_type=PlanSerializationError,
         )
         object.__setattr__(self, "run_uri", require_str(self.run_uri, "run_uri"))
         object.__setattr__(

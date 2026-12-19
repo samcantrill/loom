@@ -4,6 +4,8 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
+from typing import Any
+
 import pytest
 
 from loom.artifacts import ArtifactRef
@@ -38,9 +40,11 @@ from loom.pipeline.runtime.placement import (
 from loom.pipeline.status import RunStatus
 from loom.pipeline.status import StageStatus
 from loom.pipeline.stores.authority import (
+    AuthorityStoreError,
     PreparedAttemptReceipt,
     PreparedAttemptRequest,
 )
+from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
 from loom.scheduling import (
     AttributeConstraintEvaluator,
     Candidate,
@@ -189,6 +193,11 @@ def test_reconcile_replays_exact_attempt_and_stable_stage_work(
         policy=StagePlacementPolicy(hard_constraints=(constraint,)),
     )
     initial = authority.open_run(run_uri)
+    resolved_attempts = []
+
+    def resolve_ready(stage_plan, readiness, revision):
+        resolved_attempts.append(readiness.next_attempt)
+
     first = orchestrator.reconcile(
         admission_id="admission-1",
         plan=plan,
@@ -196,6 +205,7 @@ def test_reconcile_replays_exact_attempt_and_stable_stage_work(
         placements={"train": placement},
         execution_requirements=_requirements(plan),
         ready_at=10,
+        ready_action=resolve_ready,
     )[0]
     replay_store = (
         store
@@ -211,15 +221,51 @@ def test_reconcile_replays_exact_attempt_and_stable_stage_work(
         placements={"train": placement},
         execution_requirements=_requirements(plan),
         ready_at=20,
+        ready_action=resolve_ready,
     )[0]
 
     assert replay.stage_work_id == first.stage_work_id
     assert replay.attempt_id == first.attempt_id == "train-1"
     assert replay.ready_at == first.ready_at == 10
-    assert replay.projection_revision == 2
+    assert replay.projection_revision == first.projection_revision
     assert len(authority.open_run(run_uri).stages[0].attempts) == 1
     assert replay_store.list_stage_work() == (replay,)
     assert replay.placement.hard_constraints == (constraint,)
+    assert resolved_attempts == [1]
+
+
+def test_pending_ready_action_is_revisited_before_attempt_preparation() -> None:
+    run_uri = "file:///pending-ready-action"
+    authority = _authority(run_uri)
+    store = InMemoryStageWorkStore()
+    orchestrator = RunOrchestrator(
+        authority=authority, store=store, owner_id="coordinator"
+    )
+    plan = _plan(run_uri, _stage("train"))
+    calls = []
+
+    def resolve_ready(stage_plan, readiness, revision):
+        calls.append(readiness.next_attempt)
+        return revision if len(calls) == 1 else None
+
+    def reconcile():
+        return orchestrator.reconcile(
+            admission_id="admission-1",
+            plan=plan,
+            authority_snapshot=authority.open_run(run_uri),
+            placements={"train": _placement()},
+            execution_requirements=_requirements(plan),
+            ready_at=10,
+            ready_action=resolve_ready,
+        )
+
+    assert reconcile() == ()
+    assert store.list_stage_work() == ()
+    assert authority.open_run(run_uri).stages == ()
+    first = reconcile()
+    replay = reconcile()
+    assert first[0].attempt_id == replay[0].attempt_id
+    assert calls == [1, 1]
 
 
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])
@@ -282,11 +328,13 @@ def test_reconcile_preserves_a_durable_decision_until_authority_changes(
     assert store.list_stage_work()[0].scheduling_state is SchedulingProjectionState.WAIT
 
 
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
 def test_response_loss_after_authority_commit_replays_one_attempt(
-    tmp_path: Path,
+    tmp_path: Path, kind: str,
 ) -> None:
-    run_uri = "file:///lost-reply"
-    authority = _authority(run_uri)
+    run_uri = (tmp_path / "lost-reply").as_uri()
+    authority = SQLitePerRunAuthorityStore()
+    authority.create_run(run_uri, status=RunStatus.RUNNING)
 
     class LostReply:
         def __init__(self) -> None:
@@ -301,7 +349,10 @@ def test_response_loss_after_authority_commit_replays_one_attempt(
                 raise RuntimeError("reply lost")
             return receipt
 
-    store = SQLiteStageWorkStore(tmp_path / "coordinator.sqlite")
+    store = (
+        InMemoryStageWorkStore() if kind == "memory"
+        else SQLiteStageWorkStore(tmp_path / "coordinator.sqlite")
+    )
     orchestrator = RunOrchestrator(
         authority=LostReply(), store=store, owner_id="coordinator"
     )
@@ -317,7 +368,11 @@ def test_response_loss_after_authority_commit_replays_one_attempt(
             ready_at=10,
         )
 
-    result = orchestrator.reconcile(
+    original = store.find_intent(admission_id="admission-1", stage_name="train", next_attempt=1)
+    authority.allocate_stage_attempt(run_uri, "other", owner_id="worker")
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "coordinator.sqlite", _allow_initialize=False)
+    result = RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
         admission_id="admission-1",
         plan=plan,
         authority_snapshot=authority.open_run(run_uri),
@@ -326,15 +381,20 @@ def test_response_loss_after_authority_commit_replays_one_attempt(
         ready_at=10,
     )
     assert len(result) == 1
-    assert len(authority.open_run(run_uri).stages[0].attempts) == 1
+    train = next(stage for stage in authority.open_run(run_uri).stages if stage.stage_name == "train")
+    assert len(train.attempts) == 1
     assert len(store.list_stage_work()) == 1
+    assert store.find_intent(admission_id="admission-1", stage_name="train", next_attempt=1) == original
 
 
-def test_intent_replays_before_first_attempt_after_authority_advances(
-    tmp_path: Path,
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+@pytest.mark.parametrize("loss", ["before-commit", "revision-race"])
+def test_unaccepted_intent_is_renewed_after_authority_advances(
+    tmp_path: Path, kind: str, loss: str,
 ) -> None:
-    run_uri = "file:///intent-before-attempt"
-    authority = _authority(run_uri)
+    run_uri = (tmp_path / "intent-before-attempt").as_uri()
+    authority = SQLitePerRunAuthorityStore()
+    authority.create_run(run_uri, status=RunStatus.RUNNING)
 
     class LostBeforeCommit:
         def __init__(self) -> None:
@@ -345,15 +405,22 @@ def test_intent_replays_before_first_attempt_after_authority_advances(
         ) -> PreparedAttemptReceipt:
             if self.drop:
                 self.drop = False
-                raise RuntimeError("request lost before authority commit")
+                # Another worker progresses between intent persistence and CAS.
+                authority.allocate_stage_attempt(run_uri, "right", owner_id="worker")
+                if loss == "before-commit":
+                    raise RuntimeError("request lost before authority commit")
             return authority.ensure_prepared_attempt(run_uri, request)
 
-    store = SQLiteStageWorkStore(tmp_path / "coordinator.sqlite")
+    store = (
+        InMemoryStageWorkStore() if kind == "memory"
+        else SQLiteStageWorkStore(tmp_path / "coordinator.sqlite")
+    )
     orchestrator = RunOrchestrator(
         authority=LostBeforeCommit(), store=store, owner_id="coordinator"
     )
     plan = _plan(run_uri, _stage("left"), _stage("right"))
-    with pytest.raises(RuntimeError, match="before authority commit"):
+    error = RuntimeError if loss == "before-commit" else AuthorityStoreError
+    with pytest.raises(error, match="before authority commit|stale authority revision"):
         orchestrator.reconcile(
             admission_id="admission-1",
             plan=plan,
@@ -363,8 +430,11 @@ def test_intent_replays_before_first_attempt_after_authority_advances(
             ready_at=10,
         )
 
-    authority.allocate_stage_attempt(run_uri, "right", owner_id="worker")
-    result = orchestrator.reconcile(
+    original = store.find_intent(admission_id="admission-1", stage_name="left", next_attempt=1)
+    assert original is not None
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "coordinator.sqlite", _allow_initialize=False)
+    result = RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
         admission_id="admission-1",
         plan=plan,
         authority_snapshot=authority.open_run(run_uri),
@@ -381,6 +451,15 @@ def test_intent_replays_before_first_attempt_after_authority_advances(
     )
     assert [attempt.attempt for attempt in left.attempts] == [1]
     assert len(store.list_stage_work()) == 1
+    renewed = store.find_intent(admission_id="admission-1", stage_name="left", next_attempt=1)
+    assert renewed is not None
+    assert renewed.request.operation_id != original.request.operation_id
+    assert renewed.request.readiness_generation == original.request.readiness_generation
+    assert renewed.ready_at == result[0].ready_at == original.ready_at == 10
+    assert authority.ensure_prepared_attempt(run_uri, renewed.request).attempt.attempt_id == "left-1"
+    with pytest.raises(CoordinatorStoreError, match="changed before replacement"):
+        store.replace_unaccepted_intent(original, renewed)
+    assert store.find_intent(admission_id="admission-1", stage_name="left", next_attempt=1) == renewed
 
 
 def test_old_receipt_replay_does_not_regress_revision_for_new_retry() -> None:
@@ -455,6 +534,11 @@ def test_retry_uses_a_new_intent_after_the_prior_attempt_was_projected() -> None
         owner_id="coordinator",
     )
     plan = _plan(run_uri, _stage("train"))
+    resolved_attempts = []
+
+    def resolve_ready(stage_plan, readiness, revision):
+        resolved_attempts.append(readiness.next_attempt)
+
     first = orchestrator.reconcile(
         admission_id="admission-1",
         plan=plan,
@@ -462,6 +546,7 @@ def test_retry_uses_a_new_intent_after_the_prior_attempt_was_projected() -> None
         placements={"train": _placement()},
         execution_requirements=_requirements(plan),
         ready_at=10,
+        ready_action=resolve_ready,
     )
     assert len(first) == 1
     assert first[0].attempt == 1
@@ -503,11 +588,13 @@ def test_retry_uses_a_new_intent_after_the_prior_attempt_was_projected() -> None
         placements={"train": _placement()},
         execution_requirements=_requirements(plan),
         ready_at=11,
+        ready_action=resolve_ready,
     )
 
     assert len(second) == 1
     assert second[0].attempt == 2
     assert {item.attempt for item in store.list_stage_work()} == {1, 2}
+    assert resolved_attempts == [1, 2]
 
 
 def test_replay_rejects_equal_revision_sequence_with_changed_token() -> None:
@@ -856,9 +943,10 @@ def test_257_stage_pipeline_drains_across_bounded_ready_windows(
     store = SQLiteStageWorkStore(tmp_path / "coordinator.sqlite")
     stages = tuple(_stage(f"stage-{index:03d}") for index in range(257))
     plan = _plan(run_uri, *stages)
-    records = RunOrchestrator(
+    orchestrator = RunOrchestrator(
         authority=authority, store=store, owner_id="coordinator"
-    ).reconcile(
+    )
+    records = orchestrator.reconcile(
         admission_id="admission-1",
         plan=plan,
         authority_snapshot=authority.open_run(run_uri),
@@ -868,8 +956,15 @@ def test_257_stage_pipeline_drains_across_bounded_ready_windows(
         run_priority=9,
         enqueue_sequence=3,
     )
-
-    assert len(records) == 257
+    assert len(records) == 256
+    assert orchestrator.next_stage == "stage-255"
+    orchestrator.reconcile(
+        admission_id="admission-1", plan=plan, authority_snapshot=authority.open_run(run_uri),
+        placements={stage.stage_name: _placement() for stage in stages},
+        execution_requirements=_requirements(plan), ready_at=10, run_priority=9, enqueue_sequence=3,
+        after_stage=orchestrator.next_stage,
+    )
+    assert len(store.list_stage_work()) == 257
     window = store.ready_window()
     assert len(window) == 256
     assert [record.stage_name for record in window] == [
@@ -922,6 +1017,20 @@ def test_ready_window_preserves_fifo_admission_order_after_restart(
         "older",
         "newer",
     ]
+    older, newer = reopened.ready_window()
+    schedule_page = reopened._scheduling_window_reader()
+    first, second = schedule_page()
+    assert first == older and first is not older
+    assert schedule_page()[0] is first
+    changed = reopened.create_or_refresh(replace(older, scheduling_diagnostics={"reason": "waiting_for_resources"}))
+    refreshed = schedule_page()
+    assert refreshed[0] == changed and refreshed[0] is not first
+    assert refreshed[1] is second
+    assert reopened.ready_ids({older.stage_work_id, "removed"}) == {older.stage_work_id}
+    reopened.create_or_refresh(replace(newer, scheduling_state=SchedulingProjectionState.DECIDED,
+                                       scheduling_diagnostics={"assignment_id": "assigned"}))
+    assert reopened.ready_ids({older.stage_work_id, newer.stage_work_id}) == {older.stage_work_id}
+    assert schedule_page() == (changed,)
 
 
 def test_stage_work_hard_cut_requires_durable_global_order_fields() -> None:
@@ -945,3 +1054,154 @@ def test_stage_work_hard_cut_requires_durable_global_order_fields() -> None:
 
     with pytest.raises(CoordinatorStoreError, match="fields are invalid"):
         type(record).from_dict(payload)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_stage_work_admission_filter_precedes_decoding(tmp_path: Path, kind: str) -> None:
+    store = (InMemoryStageWorkStore() if kind == "memory"
+             else SQLiteStageWorkStore(tmp_path / "filtered.sqlite"))
+    records = []
+    for admission in ("second", "first"):
+        run_uri = f"file:///{admission}"
+        authority = _authority(run_uri)
+        plan = _plan(run_uri, _stage("train"))
+        records.extend(RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
+            admission_id=admission, plan=plan, authority_snapshot=authority.open_run(run_uri),
+            placements={"train": _placement()}, execution_requirements=_requirements(plan), ready_at=10,
+        ))
+    assert store.list_stage_work() == tuple(sorted(records, key=lambda item: item.stage_work_id))
+    assert store.list_stage_work(admission_id="absent") == ()
+    if kind == "sqlite":
+        # An unrelated malformed record proves filtering happens before decoding.
+        import sqlite3
+        with sqlite3.connect(tmp_path / "filtered.sqlite") as conn:
+            conn.execute("UPDATE stage_work SET record_json = '{}' WHERE admission_id = 'second'")
+    assert store.list_stage_work(admission_id="first") == (records[1],)
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_ready_keyset_continues_past_blocked_prefix_and_disappearing_cursor(tmp_path, kind):
+    store = InMemoryStageWorkStore() if kind == "memory" else SQLiteStageWorkStore(tmp_path / "scan.sqlite")
+    run_uri = "file:///scan"
+    authority = _authority(run_uri)
+    stages = tuple(_stage(f"stage-{index:03d}") for index in range(258))
+    plan = _plan(run_uri, *stages)
+    RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
+        admission_id="admission", plan=plan, authority_snapshot=authority.open_run(run_uri),
+        placements={stage.stage_name: _placement() for stage in stages},
+        execution_requirements=_requirements(plan), ready_at=10, run_priority=9, enqueue_sequence=3,
+        max_work_items=258,
+    )
+    first = store.ready_window()
+    assert len(first) == 256
+    # Leave the blocked prefix READY, including all rows before the cursor.
+    later = store.ready_window(after=first[-1])
+    assert [row.stage_name for row in later] == ["stage-256", "stage-257"]
+    store.create_or_refresh(replace(first[-1], scheduling_state=SchedulingProjectionState.DECIDED))
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "scan.sqlite")
+    assert store.ready_window(after=first[-1]) == later
+    assert store.ready_window(after=later[-1]) == ()
+    assert store.ready_window()[0] == first[0]
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_ready_rotation_preserves_priority_and_authored_order(tmp_path, kind):
+    store = InMemoryStageWorkStore() if kind == "memory" else SQLiteStageWorkStore(tmp_path / "fair.sqlite")
+    for name, sequence, priority in (("older", 1, 0), ("newer", 2, 0), ("urgent", 3, 5)):
+        run_uri = f"file:///{name}"
+        authority = _authority(run_uri)
+        stages = (_stage("z-authored-first"), _stage("a-authored-second"))
+        plan = _plan(run_uri, *stages)
+        RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
+            admission_id=name, plan=plan, authority_snapshot=authority.open_run(run_uri),
+            placements={stage.stage_name: _placement() for stage in stages},
+            execution_requirements=_requirements(plan), ready_at=10,
+            run_priority=priority, enqueue_sequence=sequence, max_work_items=258,
+        )
+    rows = store.ready_window(rotate_after=1)
+    assert [row.admission_id for row in rows] == ["urgent", "urgent", "newer", "newer", "older", "older"]
+    assert [row.stage_name for row in rows[:2]] == ["z-authored-first", "a-authored-second"]
+    first = store.ready_window(limit=3, rotate_after=1)
+    assert first + store.ready_window(after=first[-1], rotate_after=1) == rows
+    # Rotation is transient policy, not rewritten durable work identity.
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "fair.sqlite")
+    assert [row.admission_id for row in store.ready_window()][2:] == ["older", "older", "newer", "newer"]
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_ready_sweep_boundary_defers_arrivals_then_revisits_priority_head(tmp_path, kind):
+    store = InMemoryStageWorkStore() if kind == "memory" else SQLiteStageWorkStore(tmp_path / "finite.sqlite")
+
+    def admit(name, sequence, priority, ready_at):
+        run_uri = f"file:///{name}"
+        authority = _authority(run_uri)
+        stages = (_stage("z-first"), _stage("a-second"))
+        plan = _plan(run_uri, *stages)
+        RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
+            admission_id=name, plan=plan, authority_snapshot=authority.open_run(run_uri),
+            placements={stage.stage_name: _placement() for stage in stages},
+            execution_requirements=_requirements(plan), ready_at=ready_at,
+            run_priority=priority, enqueue_sequence=sequence,
+        )
+
+    admit("original", 1, 0, 10)
+    boundary: dict[str, Any] = {"ready_through": 10, "enqueue_through": 2}
+    first = store.ready_window(limit=1, **boundary)
+    # Same-second new admission: only the enqueue boundary excludes it.
+    admit("urgent-new-admission", 3, 5, 10)
+    # Existing admission becoming ready later: only the time boundary excludes it.
+    admit("urgent-new-stage", 2, 6, 11)
+    rest = store.ready_window(after=first[-1], **boundary)
+    assert [(row.admission_id, row.stage_name) for row in rest] == [("original", "a-second")]
+    assert store.ready_window(after=rest[-1], **boundary) == ()
+    # Next sweep (and a restarted process) returns to current priority order.
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "finite.sqlite")
+    assert store.ready_window()[0].admission_id == "urgent-new-stage"
+    assert [row.admission_id for row in store.ready_window(ready_through=11, enqueue_through=3)] == [
+        "urgent-new-stage", "urgent-new-stage", "urgent-new-admission", "urgent-new-admission",
+        "original", "original",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_gpu_opportunity_crosses_cpu_prefix_without_reordering_priority_or_run(tmp_path, kind):
+    from loom.pipeline.resources import ResourceEntry
+    from loom.pipeline.runtime.scheduling_resources import GpuResourcePlanner
+
+    store = InMemoryStageWorkStore() if kind == "memory" else SQLiteStageWorkStore(tmp_path / "gpu.sqlite")
+
+    def admit(name, sequence, stages, gpu_names=(), priority=0):
+        run_uri = f"file:///{name}"
+        authority = _authority(run_uri)
+        plan = _plan(run_uri, *stages)
+        gpu_placement = resolve_stage_placement(
+            authored=ResourceRequest({"gpu": ResourceEntry("gpu", 1, "count", {"allocation_mode": "exclusive"})}),
+            runtime=None, policy=StagePlacementPolicy(), planners={"gpu": GpuResourcePlanner()},
+        )
+        RunOrchestrator(authority=authority, store=store, owner_id="coordinator").reconcile(
+            admission_id=name, plan=plan, authority_snapshot=authority.open_run(run_uri),
+            placements={stage.stage_name: gpu_placement if stage.stage_name in gpu_names else _placement() for stage in stages},
+            execution_requirements=_requirements(plan), ready_at=10,
+            run_priority=priority, enqueue_sequence=sequence,
+        )
+
+    admit("cpu-backlog", 1, tuple(_stage(f"score-{i:03d}") for i in range(258)))
+    admit("mixed", 2, (_stage("z-cpu-first"), _stage("a-gpu-second")), ("a-gpu-second",))
+    admit("fit", 3, (_stage("fit"),), ("fit",))
+    assert len(store.ready_window()) == 256
+    assert all(row.admission_id == "cpu-backlog" for row in store.ready_window())
+    assert [row.admission_id for row in store.ready_window(gpu_heads_only=True)] == ["fit"]
+    # Completing the earlier mixed-run stage exposes its GPU head in authored order.
+    earlier = next(row for row in store.list_stage_work() if row.stage_name == "z-cpu-first")
+    store.create_or_refresh(replace(earlier, scheduling_state=SchedulingProjectionState.DECIDED))
+    gpu_rows = store.ready_window(gpu_heads_only=True, rotate_after=2)
+    assert [row.admission_id for row in gpu_rows] == ["fit", "mixed"]
+    assert store.ready_window(gpu_heads_only=True, rotate_after=2, after=gpu_rows[0]) == (gpu_rows[1],)
+    admit("urgent-cpu", 4, (_stage("urgent"),), priority=5)
+    assert store.ready_window(gpu_heads_only=True) == ()
+    if kind == "sqlite":
+        store = SQLiteStageWorkStore(tmp_path / "gpu.sqlite")
+    assert store.ready_window()[0].admission_id == "urgent-cpu"

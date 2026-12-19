@@ -28,14 +28,16 @@ def main():
     output_root = Path(os.environ.get("LOOM_EXAMPLE_OUTPUT_ROOT", HERE))
     # Pure graph planning does not generate scheduler continuation commands.
     os.environ.setdefault("LOOM_EXAMPLE_SLURM_SECRET", "synthetic-reference")
-    composed = compose_config(HERE / "pipeline.yaml")
-    spec = validate_pipeline_config(composed.unresolved).spec
+    cfg = compose_config(HERE / "pipeline.yaml").cfg
+    spec = validate_pipeline_config(cfg).spec
     store = LocalRunStore(output_root / "plans")
     uri = (output_root / "plans" / "graph").resolve().as_uri()
     plan = plan_pipeline(
         spec,
         run_uri=uri,
-        run_store=store,
+        stage_state=store,
+        artifact_index=store,
+        plans=store,
         artifact_store=LocalArtifactStore(output_root / "artifacts"),
     )
     print("graph_plan:")

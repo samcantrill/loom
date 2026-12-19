@@ -16,9 +16,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 from typing import Iterator, cast
 
-from loom.serialization import PlainData
+from loom.serialization import PlainData, thaw_plain_data
+from loom.pipeline.stores.shared_artifacts import binding as shared_binding
 from ._remote_stage_execution import (
     MAX_TRANSFER_BYTES,
     TRANSFER_CHUNK_BYTES,
@@ -36,6 +38,16 @@ _REPORT_BYTES = 60 * 1024
 _MANIFEST_BYTES = 64 * 1024
 
 
+def result_transport_capacity(storage: Mapping[str, object]) -> dict[str, int]:
+    """Configured admission budget, without touching shared storage."""
+    capacity = cast(int, storage["retention_bytes"])
+    return {
+        "capacity_bytes": capacity,
+        "reservation_bytes_per_attempt": _RESERVATION_BYTES,
+        "maximum_outstanding_reservations": capacity // _RESERVATION_BYTES,
+    }
+
+
 def _json(value: object) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -43,8 +55,31 @@ def _json(value: object) -> bytes:
 
 
 def validate_identity(value: object, expected: Mapping[str, PlainData]) -> None:
-    if value != expected:
+    # Wire decoding freezes JSON arrays as tuples. Compare plain values at both
+    # transport ends without changing the retained identity or its exact fields.
+    if thaw_plain_data(value) != thaw_plain_data(expected):
         raise QueueConflictError("SLURM retained result identity conflicts")
+
+
+class SlurmRequestUncertain(Exception):
+    """One exchange ended without a known outcome; exact replay is required."""
+
+
+class SlurmEffectPending(Exception):
+    """An accepted effect must yield its assignment without retiring evidence."""
+
+    def __init__(self, retry_after_seconds: float):
+        super().__init__("SLURM effect remains pending")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class SlurmTransportPending(SlurmEffectPending):
+    """Ordinary storage backpressure, distinct from corrupt/conflicting data."""
+
+    def __init__(self, reason: str):
+        super().__init__(5)
+        self.reason = reason
+        self.args = (reason,)
 
 
 class SharedSlurmResult:
@@ -73,12 +108,18 @@ class SharedSlurmResult:
         self.root = Path(
             cast(str, storage["compute_root" if compute else "agent_root"])
         )
-        if self.root.is_symlink() or not self.root.is_dir():
-            raise QueueServiceError("SLURM qualified result root is unavailable")
         self.path = self.root / assignment_id
         self.assignment_id = assignment_id
 
+    def _require_root(self) -> None:
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise QueueServiceError("SLURM qualified result root is unavailable")
+
     def _file(self, relative: str, *, bound: int) -> bytes:
+        return _read_regular_file_bytes(self._contained_file(relative), max_bytes=bound)
+
+    def _contained_file(self, relative: str) -> Path:
+        self._require_root()
         path = Path(relative)
         if (
             path.is_absolute()
@@ -92,15 +133,19 @@ class SharedSlurmResult:
                 current = current / part
             if current.is_symlink():
                 raise QueueConflictError("SLURM result path contains a link")
-        return _read_regular_file_bytes(current, max_bytes=bound)
+        return current
 
     @contextmanager
     def _quota_lock(self) -> Iterator[None]:
+        self._require_root()
         fd = os.open(
             self.root / ".retention.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
         )
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SlurmTransportPending("result_quota_lock_busy") from exc
             yield
         finally:
             os.close(fd)
@@ -117,9 +162,7 @@ class SharedSlurmResult:
             if (len(attempts) + 1) * _RESERVATION_BYTES > cast(
                 int, self.storage["retention_bytes"]
             ):
-                raise QueueServiceError(
-                    "SLURM result retention quota exhausted; retained attempts were not evicted"
-                )
+                raise SlurmTransportPending("result_transport_capacity")
             self.path.mkdir(mode=0o700)
             _atomic_regular_file(self.path / "binding.json", encoded)
             _fsync_directory(self.root)
@@ -143,7 +186,7 @@ class SharedSlurmResult:
         encoded = _json(report.to_dict())
         if (
             len(encoded) > _REPORT_BYTES
-            or sum(p.size_bytes for p in report.outputs) > MAX_TRANSFER_BYTES
+            or sum(p.size_bytes for p in report.outputs if shared_binding(p.metadata) is None) > MAX_TRANSFER_BYTES
         ):
             self.failure("SLURM result exceeds existing report/artifact bounds")
             raise QueueServiceError(
@@ -151,7 +194,7 @@ class SharedSlurmResult:
             )
         # Use the existing application decoder before publication as well as
         # during delivery, including space for the authenticated session envelope.
-        from .agent_session_transport import _decode
+        from ._agent_session_codec import _decode
         from .agent_sessions import _MAX_IDENTIFIER
 
         wire = {
@@ -177,6 +220,11 @@ class SharedSlurmResult:
             return
         artifacts = []
         for item in report.outputs:
+            if shared_binding(item.metadata) is not None:
+                # Shared publications remain owned by the artifact protocol.
+                # This journal retains their bound report, never copies or
+                # cleans their potentially large payload trees.
+                continue
             data = bytearray()
             while True:
                 chunk, final = output(item.transfer_id, len(data))
@@ -216,9 +264,10 @@ class SharedSlurmResult:
         }
         _atomic_regular_file(self.path / "manifest.json", _json(manifest))
 
-    def read(
+    def inspect(
         self, identity: Mapping[str, PlainData]
-    ) -> tuple[_RemoteExecutionReport, dict[str, bytes]]:
+    ) -> _RemoteExecutionReport:
+        """Read bounded metadata; the receiver verifies streamed payload digests."""
         manifest = json.loads(self._file("manifest.json", bound=_MANIFEST_BYTES))
         if (
             set(manifest) != {"schema_version", "identity", "report", "artifacts"}
@@ -240,12 +289,12 @@ class SharedSlurmResult:
         report = _RemoteExecutionReport.from_dict(
             json.loads(checked(manifest["report"], _REPORT_BYTES))
         )
+        relayed = tuple(item for item in report.outputs if shared_binding(item.metadata) is None)
         if report.assignment_id != self.assignment_id or len(
             manifest["artifacts"]
-        ) != len(report.outputs):
+        ) != len(relayed):
             raise QueueConflictError("SLURM retained output declaration conflicts")
-        outputs = {}
-        for item, descriptor in zip(report.outputs, manifest["artifacts"], strict=True):
+        for item, descriptor in zip(relayed, manifest["artifacts"], strict=True):
             if descriptor != {
                 "logical_name": item.logical_name,
                 "path": "outputs/" + item.transfer_id,
@@ -253,10 +302,78 @@ class SharedSlurmResult:
                 "digest": item.digest,
             }:
                 raise QueueConflictError("SLURM retained output descriptor conflicts")
-            outputs[item.transfer_id] = checked(descriptor, item.size_bytes)
+        if sum(item.size_bytes for item in relayed) > MAX_TRANSFER_BYTES:
+            raise QueueConflictError("SLURM retained output exceeds transfer budget")
+        return report
+
+    def inspect_if_available(self, identity: Mapping[str, PlainData]) -> _RemoteExecutionReport | None:
+        self._require_root()
+        if not (self.path / "manifest.json").exists():
+            return None
+        try:
+            return self.inspect(identity)
+        except (ValueError, TypeError, KeyError, OSError, QueueServiceError, QueueConflictError) as exc:
+            self.failure(str(exc))
+            raise QueueConflictError("SLURM retained result is invalid; evidence retained") from exc
+
+    def probe_terminal_result(
+        self, assignment: Mapping[str, PlainData], identity: Mapping[str, PlainData],
+    ) -> str:
+        """Absence requires the exact reserved directory, not an unavailable mount."""
+        try:
+            if self._file("binding.json", bound=_MANIFEST_BYTES) != _json(assignment):
+                raise QueueConflictError("SLURM result reservation conflicts")
+            manifest = self._contained_file("manifest.json")
+            try:
+                manifest.stat()
+            except FileNotFoundError:
+                # Recheck the binding after the negative lookup. An unavailable
+                # reservation/root must never become evidence of missing output.
+                if self._file("binding.json", bound=_MANIFEST_BYTES) != _json(assignment):
+                    raise QueueConflictError("SLURM result reservation conflicts")
+                return "missing"
+            self.inspect(identity)
+            return "available"
+        except QueueConflictError as exc:
+            return "unavailable" if isinstance(exc.__cause__, OSError) else "invalid"
+        except (OSError, QueueServiceError):
+            return "unavailable"
+        except (ValueError, TypeError, KeyError):
+            return "invalid"
+
+    def read_chunk(self, transfer_id: str, size_bytes: int, offset: int) -> bytes:
+        """Read one bounded chunk without retaining a whole artifact in memory."""
+        if not 0 <= offset <= size_bytes <= MAX_TRANSFER_BYTES:
+            raise QueueConflictError("SLURM result chunk bounds conflict")
+        path = self._contained_file("outputs/" + transfer_id)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size_bytes:
+                raise QueueConflictError("SLURM retained output size/type conflicts")
+            data = os.pread(fd, min(TRANSFER_CHUNK_BYTES, size_bytes - offset), offset)
+            if len(data) != min(TRANSFER_CHUNK_BYTES, size_bytes - offset):
+                raise QueueConflictError("SLURM retained output was truncated")
+            return data
+        finally:
+            os.close(fd)
+
+    def read(
+        self, identity: Mapping[str, PlainData]
+    ) -> tuple[_RemoteExecutionReport, dict[str, bytes]]:
+        report = self.inspect(identity)
+        outputs = {}
+        for item in report.outputs:
+            if shared_binding(item.metadata) is not None:
+                continue
+            data = self._file("outputs/" + item.transfer_id, bound=item.size_bytes)
+            if len(data) != item.size_bytes or hashlib.sha256(data).hexdigest() != item.digest:
+                raise QueueConflictError("SLURM retained result size/digest conflicts")
+            outputs[item.transfer_id] = data
         return report, outputs
 
     def failure(self, reason: str) -> None:
+        self._require_root()
         _atomic_regular_file(
             self.path / "delivery-failure.json", _json({"failure": reason[:1024]})
         )
@@ -266,6 +383,7 @@ class SharedSlurmResult:
         identity: Mapping[str, PlainData],
         call: Callable[[Mapping[str, PlainData]], Mapping[str, PlainData]],
     ) -> bool:
+        self._require_root()
         if not (self.path / "manifest.json").exists():
             return False
         try:
@@ -284,10 +402,12 @@ class SharedSlurmResult:
             ) from exc
         binding: dict[str, PlainData] = {
             "assignment_id": self.assignment_id,
-            "identity": dict(identity),
+            "identity": thaw_plain_data(identity),
         }
         call({**binding, "result_operation": "report", "report": report.to_dict()})
         for item in report.outputs:
+            if shared_binding(item.metadata) is not None:
+                continue
             data = outputs[item.transfer_id]
             offset = 0
             while True:
@@ -323,25 +443,67 @@ class SharedSlurmResult:
         call: Callable[[Mapping[str, PlainData]], Mapping[str, PlainData]],
     ) -> bool:
         """Reauthenticate commit/replay before retiring even partially cleaned bytes."""
-        response = call(
-            {
-                "assignment_id": self.assignment_id,
-                "identity": dict(identity),
-                "result_operation": "commit",
-            }
-        )
-        if response.get("acknowledged") is not True:
-            raise QueueConflictError(
-                "SLURM result final acknowledgement is unavailable"
-            )
+        self.acknowledge_commit(identity, call)
+        self._require_root()
         if self.path.exists():
             self.cleanup()
         return True
 
+    def acknowledge_commit(
+        self,
+        identity: Mapping[str, PlainData],
+        call: Callable[[Mapping[str, PlainData]], Mapping[str, PlainData]],
+    ) -> None:
+        """Authenticate finalization without performing filesystem cleanup."""
+        response = call(
+            {
+                "assignment_id": self.assignment_id,
+                "identity": thaw_plain_data(identity),
+                "result_operation": "commit",
+            }
+        )
+        disposition = response.get("disposition", "applied")
+        if disposition not in {"pending", "applied"}:
+            raise QueueConflictError("SLURM result disposition conflicts")
+        if disposition == "pending":
+            validate_identity(response.get("identity"), identity)
+            delay = response.get("retry_after_seconds")
+            if (
+                response.get("assignment_id") != self.assignment_id
+                or response.get("result_operation") != "commit"
+                or response.get("acknowledged") is True
+                or not (type(delay) is int or type(delay) is float)
+                or not 0 < delay <= 60
+            ):
+                raise QueueConflictError("SLURM pending result acknowledgement conflicts")
+            raise SlurmEffectPending(delay)
+        if response.get("acknowledged") is not True:
+            raise QueueConflictError(
+                "SLURM result final acknowledgement is unavailable"
+            )
+
+        from ._phase_timing import milestone
+        milestone("terminal_acknowledged", assignment_id=self.assignment_id)
+
     def cleanup(self) -> None:
         """Retire transport bytes only after the finalizer acknowledgement."""
+        self._require_root()
+        if self.path.is_symlink():
+            raise QueueConflictError("SLURM result cleanup path contains a link")
+        # Keep the reservation directory and binding until deletion really
+        # finishes. Traversal/unlink can be arbitrarily slow on shared storage;
+        # it must not own the global allocation lock. A restarted finalizer can
+        # repeat this pass over an already partially emptied directory.
+        for child in self.path.iterdir():
+            if child.name == "binding.json":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
         with self._quota_lock():
-            if self.path.is_symlink():
-                raise QueueConflictError("SLURM result cleanup path contains a link")
-            shutil.rmtree(self.path)
+            # Only the final bounded namespace update releases capacity. The
+            # same lock covers the directory durability barrier before reuse.
+            (self.path / "binding.json").unlink(missing_ok=True)
+            self.path.rmdir()
             _fsync_directory(self.root)

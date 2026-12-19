@@ -12,6 +12,7 @@ from uuid import uuid4
 from loom.diagnostics.models import PreflightCheckResult, PreflightCheckStatus as Status
 from loom.diagnostics.models import PreflightGroup as Group
 from loom.pipeline.runtime.scheduling_resources import GpuResourcePlanner
+from loom.pipeline.resources import ResourceEntry, ResourceRequest
 from loom.serialization import PlainData
 
 from ._agent_process_supervisor import (
@@ -133,6 +134,12 @@ def run_role_gpu_probes(
             )
     gpu_profiles = tuple(profile for profile in profiles if profile.gpu_devices)
     if not gpu_profiles:
+        if not isinstance(configuration, CoordinatorServiceConfig) and configuration.client.container_policies:
+            return (_finding(
+                Status.SKIP,
+                "GPU compute qualification requires an explicitly submitted workload image.",
+                applicability="submission boundary; host inventory is not compute proof",
+            ),)
         return (
             _finding(
                 Status.SKIP,
@@ -195,16 +202,20 @@ def _probe_owner(
     configuration: CoordinatorServiceConfig | OutboundAgentServiceConfig,
     profiles: tuple[ResidentExecutionProfile, ...],
 ) -> Iterator[tuple[str, SQLiteAgentJournal, dict[str, AgentResourceProvider]]]:
-    from .agent_session_transport import (
-        _RemoteAgentJournal,
-        _agent_active_fingerprint,
-        _configured_remote_provider_members,
-    )
+    from ._agent_session_journal import _RemoteAgentJournal, _agent_active_fingerprint
+    from .agent_session_transport import _configured_remote_provider_members
     from .deployment import CoordinatorServiceConfig
     from .errors import QueueServiceError
     from .local_daemon import _acquire_lock, _open_root, _validate_deployment_binding
     from .local_daemon_execution import local_daemon_owner_work_is_retained
 
+    role = (
+        configuration.daemon
+        if isinstance(configuration, CoordinatorServiceConfig)
+        else configuration.client
+    )
+    if role.storage is not None:
+        role.storage.require_owner()
     with ExitStack() as stack:
         if isinstance(configuration, CoordinatorServiceConfig):
             config = configuration.daemon
@@ -235,6 +246,7 @@ def _probe_owner(
             try:
                 control = _RemoteAgentJournal(
                     root,
+                    sqlite_policy=client.sqlite_policy,
                     expected_configuration_fingerprint=client.deployment_configuration_fingerprint,
                     expected_active_configuration_fingerprint=_agent_active_fingerprint(
                         client
@@ -250,19 +262,22 @@ def _probe_owner(
             agent_id = root_id if session is None else session.agent_id
             providers = _compose_agent_resource_providers(
                 _configured_remote_provider_members(
-                    client, agent_id, client.capacity_profile
+                    client, agent_id, client.execution_inventory
                 )
             )
             extra_retained = control.has_unresolved_assignment_references()
 
         retained_configuration = _service_configuration(Path(root) / "supervisor")
         current = SupervisorLaunchConfiguration(
-            root_id, tuple(profile.launch_profile for profile in profiles)
+            root_id, tuple(profile.launch_profile for profile in profiles),
+            () if isinstance(configuration, CoordinatorServiceConfig) else configuration.client.container_policies,
+            storage=role.storage,
         )
         if current.fingerprint != retained_configuration.fingerprint:
             raise ManagedLocalError("GPU probe launch binding conflicts")
         journal = SQLiteAgentJournal(
-            Path(root) / "journal.sqlite", _allow_initialize=False
+            Path(root) / "journal.sqlite", _allow_initialize=False,
+            sqlite_policy=role.sqlite_policy,
         )
         journal._open_existing()
         retained = journal.retained_claim_commands()
@@ -367,6 +382,16 @@ def _probe_device(
                     evidence=evidence,
                 )
         environment = provider.worker_environment(command)
+        # This probe owns one activated exclusive device. Pass its request as
+        # well as its binding so containers derive GPU transport like workers.
+        resources = ResourceRequest(
+            entries={"gpu": ResourceEntry("gpu", 1, "count")}
+        )
+        runtime: dict[str, PlainData] = {
+            "resources": resources.to_dict(),
+            "resource_policy": {"account_for": "all", "enforce": ["gpu"]},
+            "resource_selection": {"account_for": ["gpu"], "enforce": ["gpu"]},
+        }
         journal.mark_probe_launch_intent(owner.probe_id)
         result = run_resident_probe(
             profile.launch_profile,
@@ -374,6 +399,7 @@ def _probe_device(
             {},
             timeout_seconds=profile.readiness_requirements.timeout_seconds,
             device_environment=environment,
+            runtime=runtime,
         )
         if not result.contained:
             evidence["claim_retained"] = True

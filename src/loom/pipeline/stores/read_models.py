@@ -23,6 +23,7 @@ from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 from loom.serialization.errors import PlainDataError
 from loom.timestamps import parse_timestamp
+from .input_lineage import AttemptInputBinding, decode_bindings
 
 
 class AuthorityModelError(ValueError):
@@ -158,6 +159,9 @@ class StageAttempt:
     created_at: str
     owner: str | None = None
     reason: LifecycleReason | None = None
+    input_bindings: tuple[AttemptInputBinding, ...] | None = None
+    start_confirmed: bool | None = None
+    start_confirmed_at: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_uri", _non_empty_string(self.run_uri, "run_uri"))
@@ -171,6 +175,13 @@ class StageAttempt:
         object.__setattr__(self, "status", _stage_status(self.status))
         _revision(self.revision)
         _timestamp(self.created_at, "created_at")
+        object.__setattr__(self, "input_bindings", decode_bindings(self.input_bindings))
+        if self.start_confirmed is not None and type(self.start_confirmed) is not bool:
+            raise AuthorityModelError("start_confirmed must be boolean or null")
+        if self.start_confirmed is True:
+            _timestamp(self.start_confirmed_at, "start_confirmed_at")
+        elif self.start_confirmed_at is not None:
+            raise AuthorityModelError("unconfirmed start cannot have a timestamp")
         if self.owner is not None:
             object.__setattr__(self, "owner", _non_empty_string(self.owner, "owner"))
         if self.reason is not None and not isinstance(self.reason, LifecycleReason):
@@ -185,6 +196,9 @@ class StageAttempt:
             "status": self.status.value,
             "revision": self.revision.to_dict(),
             "created_at": self.created_at,
+            "input_bindings": None if self.input_bindings is None else [b.to_dict() for b in self.input_bindings],
+            "start_confirmed": self.start_confirmed,
+            "start_confirmed_at": self.start_confirmed_at,
             "owner": self.owner,
             "reason": None if self.reason is None else self.reason.to_dict(),
         }
@@ -202,6 +216,9 @@ class StageAttempt:
                 "status",
                 "revision",
                 "created_at",
+                "input_bindings",
+                "start_confirmed",
+                "start_confirmed_at",
                 "owner",
                 "reason",
             },
@@ -219,6 +236,11 @@ class StageAttempt:
             status=_stage_status(_required(mapping, "status")),
             revision=BackendRevision.from_dict(_required(mapping, "revision")),
             created_at=_timestamp(_required(mapping, "created_at"), "created_at"),
+            input_bindings=decode_bindings(_required(mapping, "input_bindings")),
+            start_confirmed=cast(bool | None, _required(mapping, "start_confirmed")),
+            start_confirmed_at=_optional_string(
+                _required(mapping, "start_confirmed_at"), "start_confirmed_at"
+            ),
             owner=_optional_string(mapping.get("owner"), "owner"),
             reason=_optional_reason(mapping.get("reason")),
         )
@@ -939,6 +961,71 @@ class ReliabilityPolicyFact:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionResultBinding:
+    """A consumer's verified reference to an unchanged original producer commit.
+
+    The binding creates no consumer attempt or output commit. Its artifact facts
+    retain the original commit and revision, including across authority stores.
+    """
+
+    claim_id: str
+    execution_key: str
+    commit: OutputCommitRecord
+    artifact_facts: tuple[ArtifactFactRecord, ...]
+    verification: Mapping[str, PlainData]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "claim_id", _non_empty_string(self.claim_id, "claim_id"))
+        from loom.fingerprints import validate_digest
+
+        validate_digest(self.execution_key, algorithms={"sha256"})
+        if not isinstance(self.commit, OutputCommitRecord):
+            raise AuthorityModelError("result binding requires an original commit")
+        facts = _tuple_of(self.artifact_facts, ArtifactFactRecord, "artifact_facts")
+        object.__setattr__(self, "artifact_facts", facts)
+        if {fact.artifact_name for fact in facts} != set(self.commit.output_names) or len(facts) != len(self.commit.output_names):
+            raise AuthorityModelError("result binding must cover original commit outputs")
+        if any(fact.commit_id != self.commit.commit_id for fact in facts):
+            raise AuthorityModelError("result binding artifact commit differs")
+        verified = _plain_mapping(self.verification, "verification")
+        digest = verified.get("candidate_digest")
+        if set(verified) != {"schema_version", "candidate_digest", "verdict"} or type(verified.get("schema_version")) is not int or verified["schema_version"] != 1 or verified.get("verdict") != "verified":
+            raise AuthorityModelError("result binding requires candidate-bound verification")
+        validate_digest(digest, algorithms={"sha256"})
+        object.__setattr__(self, "verification", verified)
+
+    def to_dict(self) -> dict[str, PlainData]:
+        return {
+            "schema_version": 1, "claim_id": self.claim_id,
+            "execution_key": self.execution_key,
+            "origin_run_uri": self.commit.run_uri,
+            "origin_node_id": self.commit.stage_name,
+            "result": {"commit": self.commit.to_dict(),
+                       "artifact_facts": [fact.to_dict() for fact in self.artifact_facts]},
+            "verification": dict(self.verification),
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "ActionResultBinding":
+        mapping = _mapping(data, "ActionResultBinding")
+        if set(mapping) != {"schema_version", "claim_id", "execution_key", "origin_run_uri", "origin_node_id", "result", "verification"} or type(mapping.get("schema_version")) is not int or mapping["schema_version"] != 1:
+            raise AuthorityModelError("unsupported action result binding")
+        result = _mapping(mapping["result"], "result")
+        if set(result) != {"commit", "artifact_facts"}:
+            raise AuthorityModelError("invalid action result fields")
+        commit = OutputCommitRecord.from_dict(result["commit"])
+        if (mapping["origin_run_uri"], mapping["origin_node_id"]) != (commit.run_uri, commit.stage_name):
+            raise AuthorityModelError("result binding original producer differs")
+        return cls(
+            claim_id=_non_empty_string(mapping["claim_id"], "claim_id"),
+            execution_key=_non_empty_string(mapping["execution_key"], "execution_key"),
+            commit=commit,
+            artifact_facts=tuple(ArtifactFactRecord.from_dict(fact) for fact in _sequence(result["artifact_facts"], "artifact_facts")),
+            verification=_plain_mapping(mapping["verification"], "verification"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StageLifecycleSnapshot:
     stage_name: str
     status: StageStatus
@@ -954,11 +1041,17 @@ class StageLifecycleSnapshot:
     retry_decisions: tuple[RetryDecisionRecord, ...] = ()
     timeout_outcomes: tuple[TimeoutOutcomeRecord, ...] = ()
     reason: LifecycleReason | None = None
+    result_binding: ActionResultBinding | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "stage_name", _non_empty_string(self.stage_name, "stage_name")
         )
+        if self.result_binding is not None:
+            if not isinstance(self.result_binding, ActionResultBinding):
+                raise AuthorityModelError("result_binding must be an ActionResultBinding")
+            if self.status != StageStatus.SUCCEEDED or self.latest_commit != self.result_binding.commit or self.artifact_facts != self.result_binding.artifact_facts:
+                raise AuthorityModelError("result binding snapshot must expose the original successful result")
         object.__setattr__(self, "status", _stage_status(self.status))
         _revision(self.revision)
         object.__setattr__(
@@ -1029,9 +1122,33 @@ class StageLifecycleSnapshot:
         if self.reason is not None and not isinstance(self.reason, LifecycleReason):
             raise AuthorityModelError("reason must be a LifecycleReason or None")
 
+    def execution_timing(self, run_uri: str) -> tuple[str | None, str | None]:
+        """Return the latest attempt's confirmed start and owned commit finish.
+
+        Preparation/revision times are not execution witnesses. Reused results
+        keep their producer's commit but cannot establish this run's execution
+        finish. A terminal stage without an owned successful commit has no
+        retained finish witness and returns ``None`` for that timestamp.
+        """
+        latest = self.attempts[-1] if self.attempts else None
+        started_at = None if latest is None else latest.start_confirmed_at
+        commit = self.latest_commit
+        finished_at = (
+            commit.committed_at
+            if commit is not None
+            and latest is not None
+            and self.status is StageStatus.SUCCEEDED
+            and commit.run_uri == run_uri
+            and commit.stage_name == self.stage_name
+            and commit.attempt_id == latest.attempt_id
+            else None
+        )
+        return started_at, finished_at
+
     def to_dict(self) -> dict[str, PlainData]:
         return {
             "stage_name": self.stage_name,
+            **({"result_binding": self.result_binding.to_dict()} if self.result_binding is not None else {}),
             "status": self.status.value,
             "revision": self.revision.to_dict(),
             "attempts": [attempt.to_dict() for attempt in self.attempts],
@@ -1070,6 +1187,7 @@ class StageLifecycleSnapshot:
             mapping,
             {
                 "stage_name",
+                "result_binding",
                 "status",
                 "revision",
                 "attempts",
@@ -1086,18 +1204,19 @@ class StageLifecycleSnapshot:
             },
             "StageLifecycleSnapshot",
         )
-        active_lease = mapping.get("active_lease")
-        latest_commit = mapping.get("latest_commit")
-        static_outcome = mapping.get("static_outcome")
+        active_lease = _required(mapping, "active_lease")
+        latest_commit = _required(mapping, "latest_commit")
+        static_outcome = _required(mapping, "static_outcome")
         return cls(
             stage_name=_non_empty_string(
                 _required(mapping, "stage_name"), "stage_name"
             ),
+            result_binding=None if mapping.get("result_binding") is None else ActionResultBinding.from_dict(mapping["result_binding"]),
             status=_stage_status(_required(mapping, "status")),
             revision=BackendRevision.from_dict(_required(mapping, "revision")),
             attempts=tuple(
                 StageAttempt.from_dict(attempt)
-                for attempt in _sequence(mapping.get("attempts", ()), "attempts")
+                for attempt in _sequence(_required(mapping, "attempts"), "attempts")
             ),
             active_lease=None
             if active_lease is None
@@ -1108,7 +1227,7 @@ class StageLifecycleSnapshot:
             artifact_facts=tuple(
                 ArtifactFactRecord.from_dict(fact)
                 for fact in _sequence(
-                    mapping.get("artifact_facts", ()), "artifact_facts"
+                    _required(mapping, "artifact_facts"), "artifact_facts"
                 )
             ),
             static_outcome=None
@@ -1117,42 +1236,51 @@ class StageLifecycleSnapshot:
             reliability_policy_facts=tuple(
                 ReliabilityPolicyFact.from_dict(fact)
                 for fact in _sequence(
-                    mapping.get("reliability_policy_facts", ()),
+                    _required(mapping, "reliability_policy_facts"),
                     "reliability_policy_facts",
                 )
             ),
             reliability_status_details=tuple(
                 ReliabilityStatusDetail.from_dict(detail)
                 for detail in _sequence(
-                    mapping.get("reliability_status_details", ()),
+                    _required(mapping, "reliability_status_details"),
                     "reliability_status_details",
                 )
             ),
             reliability_transactions=tuple(
                 StageAttemptTransaction.from_dict(transaction)
                 for transaction in _sequence(
-                    mapping.get("reliability_transactions", ()),
+                    _required(mapping, "reliability_transactions"),
                     "reliability_transactions",
                 )
             ),
             retry_decisions=tuple(
                 RetryDecisionRecord.from_dict(decision)
                 for decision in _sequence(
-                    mapping.get("retry_decisions", ()), "retry_decisions"
+                    _required(mapping, "retry_decisions"), "retry_decisions"
                 )
             ),
             timeout_outcomes=tuple(
                 TimeoutOutcomeRecord.from_dict(outcome)
                 for outcome in _sequence(
-                    mapping.get("timeout_outcomes", ()), "timeout_outcomes"
+                    _required(mapping, "timeout_outcomes"), "timeout_outcomes"
                 )
             ),
-            reason=_optional_reason(mapping.get("reason")),
+            reason=_optional_reason(_required(mapping, "reason")),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class AuthoritativeRunSnapshot:
+    """One revision's run facts, including durable lifecycle timestamps.
+
+    ``started_at`` is the first authoritative running transition, preserved on
+    retry. ``started_at_known`` distinguishes a new run that has never started
+    from explicit unknown timing. Current wire payloads require all timing fields.
+    ``finished_at`` is the current success/failure/cancellation time and clears
+    on reopening. All populated timestamps use Loom's UTC timestamp format.
+    """
+
     run_uri: str
     status: RunStatus
     schema_version: int
@@ -1166,6 +1294,10 @@ class AuthoritativeRunSnapshot:
     reliability_policy_facts: tuple[ReliabilityPolicyFact, ...] = ()
     warnings: tuple[ReadModelWarning, ...] = ()
     metadata: Mapping[str, PlainData] = field(default_factory=dict)
+    reason: LifecycleReason | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    started_at_known: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_uri", _non_empty_string(self.run_uri, "run_uri"))
@@ -1176,6 +1308,16 @@ class AuthoritativeRunSnapshot:
             _positive_int(self.schema_version, "schema_version"),
         )
         _revision(self.revision)
+        if not isinstance(self.started_at_known, bool):
+            raise AuthorityModelError("started_at_known must be a bool")
+        if self.started_at is not None:
+            _timestamp(self.started_at, "started_at")
+            if not self.started_at_known:
+                raise AuthorityModelError("a retained started_at must be known")
+        if self.finished_at is not None:
+            _timestamp(self.finished_at, "finished_at")
+        if self.reason is not None and not isinstance(self.reason, LifecycleReason):
+            raise AuthorityModelError("reason must be a LifecycleReason or None")
         object.__setattr__(self, "metadata", _plain_mapping(self.metadata, "metadata"))
         object.__setattr__(
             self, "stages", _tuple_of(self.stages, StageLifecycleSnapshot, "stages")
@@ -1226,7 +1368,11 @@ class AuthoritativeRunSnapshot:
         return {
             "run_uri": self.run_uri,
             "status": self.status.value,
+            "reason": None if self.reason is None else self.reason.to_dict(),
             "schema_version": self.schema_version,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "started_at_known": self.started_at_known,
             "revision": self.revision.to_dict(),
             "metadata": thaw_plain_data(self.metadata, path="metadata"),
             "stages": [stage.to_dict() for stage in self.stages],
@@ -1258,10 +1404,14 @@ class AuthoritativeRunSnapshot:
             {
                 "run_uri",
                 "status",
+                "reason",
                 "schema_version",
                 "revision",
                 "metadata",
                 "stages",
+                "started_at",
+                "finished_at",
+                "started_at_known",
                 "submitted_operations",
                 "cleanup_candidates",
                 "cleanup_reports",
@@ -1275,56 +1425,60 @@ class AuthoritativeRunSnapshot:
         return cls(
             run_uri=_non_empty_string(_required(mapping, "run_uri"), "run_uri"),
             status=_run_status(_required(mapping, "status")),
+            reason=None if _required(mapping, "reason") is None else LifecycleReason.from_dict(mapping["reason"]),
+            started_at=None if _required(mapping, "started_at") is None else _timestamp(mapping["started_at"], "started_at"),
+            finished_at=None if _required(mapping, "finished_at") is None else _timestamp(mapping["finished_at"], "finished_at"),
+            started_at_known=cast(bool, _required(mapping, "started_at_known")),
             schema_version=_positive_int(
                 _required(mapping, "schema_version"), "schema_version"
             ),
             revision=BackendRevision.from_dict(_required(mapping, "revision")),
-            metadata=_plain_mapping(mapping.get("metadata", {}), "metadata"),
+            metadata=_plain_mapping(_required(mapping, "metadata"), "metadata"),
             stages=tuple(
                 StageLifecycleSnapshot.from_dict(stage)
-                for stage in _sequence(mapping.get("stages", ()), "stages")
+                for stage in _sequence(_required(mapping, "stages"), "stages")
             ),
             submitted_operations=tuple(
                 SubmittedOperationRecord.from_dict(operation)
                 for operation in _sequence(
-                    mapping.get("submitted_operations", ()),
+                    _required(mapping, "submitted_operations"),
                     "submitted_operations",
                 )
             ),
             cleanup_candidates=tuple(
                 CleanupCandidate.from_dict(candidate)
                 for candidate in _sequence(
-                    mapping.get("cleanup_candidates", ()), "cleanup_candidates"
+                    _required(mapping, "cleanup_candidates"), "cleanup_candidates"
                 )
             ),
             cleanup_reports=tuple(
                 CleanupReportFact.from_dict(fact)
                 for fact in _sequence(
-                    mapping.get("cleanup_reports", ()), "cleanup_reports"
+                    _required(mapping, "cleanup_reports"), "cleanup_reports"
                 )
             ),
             cleanup_results=tuple(
                 CleanupResultFact.from_dict(fact)
                 for fact in _sequence(
-                    mapping.get("cleanup_results", ()), "cleanup_results"
+                    _required(mapping, "cleanup_results"), "cleanup_results"
                 )
             ),
             materialized_refs=tuple(
                 MaterializedRef.from_dict(ref)
                 for ref in _sequence(
-                    mapping.get("materialized_refs", ()), "materialized_refs"
+                    _required(mapping, "materialized_refs"), "materialized_refs"
                 )
             ),
             reliability_policy_facts=tuple(
                 ReliabilityPolicyFact.from_dict(fact)
                 for fact in _sequence(
-                    mapping.get("reliability_policy_facts", ()),
+                    _required(mapping, "reliability_policy_facts"),
                     "reliability_policy_facts",
                 )
             ),
             warnings=tuple(
                 ReadModelWarning.from_dict(warning)
-                for warning in _sequence(mapping.get("warnings", ()), "warnings")
+                for warning in _sequence(_required(mapping, "warnings"), "warnings")
             ),
         )
 

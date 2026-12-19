@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 import traceback
@@ -61,12 +62,21 @@ def execute_resident_stage_worker_request(
     worker_request: StageWorkerRequest,
     workspace_root: Path,
     process_containment_owner: ProcessContainmentOwner,
+    location_resolver: Callable[[object], object] | None = None,
+    artifact_root: Path | None = None,
+    shared_roots: Mapping[str, PlainData] | None = None,
+    stage_invocation: AbstractContextManager[None] | None = None,
 ) -> StageWorkerResult:
     """Execute one path-free resident request in an agent-owned workspace.
 
     This restricted worker boundary has no run-store parameter. The coordinator already prepared and fingerprinted the
     exact stage, while the agent owns only an assignment-local artifact and
     workspace layout. Lifecycle and output authority remain with the caller.
+    An optional trusted location resolver materializes typed config/factory
+    locations without changing the retained semantic fingerprint. ``artifact_root``
+    optionally selects the protected assignment-owned shared output directory;
+    mutable scratch and execution records remain below ``workspace_root``. A
+    worker can observe the call to project code with ``stage_invocation``.
     """
 
     if not isinstance(worker_request, StageWorkerRequest):
@@ -77,6 +87,9 @@ def execute_resident_stage_worker_request(
     root.mkdir(parents=True, exist_ok=True)
     fingerprint = cast(StageFingerprintRecord, worker_request.fingerprint)
     stage = _stage_spec_from_request(worker_request)
+    if location_resolver is not None:
+        stage = replace(stage, stage_config=cast(Mapping[str, PlainData], location_resolver(stage.stage_config)),
+                        factory=replace(stage.factory, init=cast(Mapping[str, PlainData], location_resolver(stage.factory.init))))
     stage_plan = StagePlan(
         stage_name=worker_request.stage_name,
         action=PlanAction.RUN,
@@ -94,7 +107,12 @@ def execute_resident_stage_worker_request(
         selected_by=(),
         invalidated_by=(),
     )
-    artifact_store = LocalArtifactStore(root / "artifacts")
+    artifact_store = LocalArtifactStore(root / "artifacts" if artifact_root is None else artifact_root, shared_roots=shared_roots)
+    from loom.pipeline.stores.shared_artifacts import publication_policy
+    selected_policy = next(
+        (publication_policy(facts["publication"]) for facts in cast(Mapping[str, Mapping[str, PlainData]], shared_roots or {}).values()
+         if "publication" in facts), "verified",
+    )
     worker_executor = LocalExecutor(capture_stdout_stderr=True)
     try:
         stage_object = construct_stage(
@@ -105,6 +123,7 @@ def execute_resident_stage_worker_request(
             run_uri=worker_request.run_uri,
             stage_name=worker_request.stage_name,
             process_containment_owner=process_containment_owner,
+            artifact_publication_policy=selected_policy,
             resolved_config=_minimal_resolved_config(stage),
             stage_config=stage.stage_config,
             inputs=worker_request.inputs,
@@ -112,6 +131,7 @@ def execute_resident_stage_worker_request(
             local_workspace_dir=root / "workspace",
             provenance={},
             metadata={
+                **{key: worker_request.metadata[key] for key in ("loom.project_contract", "loom.project_report", "loom.execution_binding", "loom.recovery_binding", "loom.recovery_owner.v1") if key in worker_request.metadata},
                 "factory_target": stage.factory.target_path,
                 "resolved_runtime": dict(worker_request.resolved_runtime),
                 "resident_worker_request": True,
@@ -137,7 +157,8 @@ def execute_resident_stage_worker_request(
                     worker_request,
                     registry=None,
                 ),
-            )
+            ),
+            stage_invocation=stage_invocation,
         )
         if execution_result.status is StageStatus.SUCCEEDED:
             execution_result = replace(

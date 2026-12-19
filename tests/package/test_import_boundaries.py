@@ -71,10 +71,11 @@ def test_coordinator_import_and_unix_factory_do_not_start_services_or_load_mcp()
         threading.Thread.start = unexpected
         subprocess.Popen = unexpected
         from loom.coordinator import CoordinatorClient, CoordinatorClientError, RunRequest, RunObservation
-        from loom.queue import LocalDaemonSocketClient, QueueServiceError
+        from loom.queue import QueueServiceError
         with CoordinatorClient.from_unix_socket('/nonexistent/loom.sock'):
             pass
-        LocalDaemonSocketClient('/nonexistent/legacy.sock')
+        import loom.queue
+        assert not hasattr(loom.queue, 'LocalDaemonSocketClient')
         assert issubclass(CoordinatorClientError, QueueServiceError)
         for forbidden in ('mcp', 'torch', 'numpy', 'pandas', 'tests.support'):
             assert not any(name == forbidden or name.startswith(forbidden + '.')
@@ -2016,3 +2017,31 @@ def test_explicit_mcp_without_extra_has_actionable_stderr() -> None:
     assert result.stdout == ""
     assert "loom[mcp]" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_fleet_help_and_core_imports_do_not_load_administration_dependencies():
+    script = dedent(
+        """
+        import sys
+        import loom
+        import loom.fleet
+        from loom.cli.main import main
+        assert main(['fleet', '--help']) == 0
+        assert main(['fleet', 'preflight', '--help']) == 0
+        assert main(['fleet', 'self-test', '--help']) == 0
+        assert main(['fleet', 'apply', '--help']) == 0
+        assert main(['fleet', 'operation', 'resume', '--help']) == 0
+        for forbidden in ('loom.fleet.administration', 'loom.fleet.configuration',
+                          'loom.fleet.releases', 'loom.fleet.self_tests', 'loom.fleet.probes',
+                          'loom.fleet.ssh_operations', 'loom.fleet._host', 'yaml', 'dotenv', 'packaging',
+                          'weave', 'torch', 'numpy'):
+            assert forbidden not in sys.modules, forbidden
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_probe_import_does_not_load_workload_frameworks():
+    result = subprocess.run([sys.executable, "-c", "import sys; import loom.fleet.probes; assert not any(name in sys.modules for name in ('torch', 'numpy', 'yaml', 'weave'))"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

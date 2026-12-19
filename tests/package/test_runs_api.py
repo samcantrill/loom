@@ -16,6 +16,20 @@ def test_runs_public_exports_are_stable() -> None:
     import loom.runs as runs
 
     assert runs.__all__ == [
+        "LineageQuery",
+        "OutputLocator", "OutputSelection", "SelectedOutput",
+        "VocabularyCollection", "collect_vocabulary",
+        "AllOf", "AnyOf", "AnyStage", "CollectionScope", "Compare", "ContainsText",
+        "Exists", "Field", "InvalidCursorError", "IsNull", "JobQuery", "ManagedScope",
+        "Missing", "Not", "Order", "QueryError", "RunQuery", "SubmissionQuery",
+        "QueryCollection", "QueryPage", "collect_pages",
+        "AnnotationConflictError",
+        "AnnotationPatch",
+        "RunNote",
+        "RunNotePage",
+        "RunAnnotations",
+        "RunContext",
+        "SubmissionContext",
         "RunCatalog",
         "LOCAL_RUN_BUNDLE_ADAPTER",
         "RUN_BUNDLE_MANIFEST_MEMBER",

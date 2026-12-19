@@ -7,7 +7,8 @@ constructs a database implementation or gains a generic repository view.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from loom.runs.annotations import RunNote, RunNotePage
 from typing import Protocol, runtime_checkable
 
 from loom.pipeline.events import PipelineEvent, PipelineEventRecord
@@ -21,6 +22,7 @@ from loom.pipeline.reliability import (
 )
 from loom.pipeline.status import RunStatus, StageStatus
 from loom.pipeline.stores.authority import (
+    ActionProducerBinding,
     CancellationEpochReceipt,
     CoordinatorAdmissionRequest,
     LocalDaemonAuthority,
@@ -28,12 +30,14 @@ from loom.pipeline.stores.authority import (
     StatusTransition,
 )
 from loom.pipeline.stores.read_models import (
+    ActionResultBinding,
     AuthoritativeRunSnapshot,
     BackendRevision,
     LifecycleReason,
     ReliabilityPolicyFact,
 )
 from loom.pipeline.transition_policy import TransitionIntent
+from loom.runs.context import RunAnnotations, SubmissionContext
 
 
 @runtime_checkable
@@ -47,6 +51,10 @@ class CoordinatorAuthorityStore(
     The protocol intentionally excludes discovery, schema management, leases,
     arbitrary repository access, and database construction.
     """
+
+    def fail_prepared_attempt(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str, reason: LifecycleReason,
+    ) -> bool: ...
 
     def append_audit_event(
         self, run_uri: str, event: PipelineEvent
@@ -71,6 +79,25 @@ class CoordinatorAuthorityStore(
     ) -> tuple[EventObserverLinkRecord, ...]: ...
 
     def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot: ...
+
+    def initialize_run_annotations(self, run_uri: str, context: SubmissionContext,
+                                   operation_id: str | None, coordinator_id: str | None) -> RunAnnotations: ...
+
+    def read_run_annotations(self, run_uri: str) -> RunAnnotations | None: ...
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> RunAnnotations | RunNote: ...
+
+    def list_run_notes(self, run_uri: str, limit: int = 50, cursor: str | None = None) -> RunNotePage: ...
+
+    def bind_action_result(
+        self, run_uri: str, stage_name: str, binding: ActionResultBinding,
+        *, expected_revision: BackendRevision | None = None,
+    ) -> BackendRevision: ...
+
+    def bind_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None: ...
+
+    def release_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None: ...
 
     def transition_run(
         self,
@@ -159,6 +186,8 @@ class ManagedAdmissionRetryAuthority(Protocol):
         operation_id: str,
         expected_revision: BackendRevision,
         stage_names: tuple[str, ...],
+        resume_cancelled: bool = False,
+        cancellation_operation_id: str | None = None,
     ) -> BackendRevision: ...
 
 

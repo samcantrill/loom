@@ -755,6 +755,7 @@ result = compose_config_from_args(
     ],
     allow_unparsed=True,
 )
+seed = result.cfg.run.seed
 ```
 
 The project CLI parses its own command and base-config selection, then passes a
@@ -926,11 +927,11 @@ from weave import RecipeCatalog, compose_config, compose_config_with_catalog, re
 # Reproducible composition path
 catalog = RecipeCatalog()
 catalog.register("local_jsonl_manifest", LocalJsonlManifestRecipe)
-cfg = compose_config_with_catalog("experiment.yaml", recipe_catalog=catalog)
+cfg = compose_config_with_catalog("experiment.yaml", recipe_catalog=catalog).cfg
 
 # Script / notebook / interactive path
 register_recipe("local_jsonl_manifest", LocalJsonlManifestRecipe)
-cfg = compose_config("experiment.yaml")
+cfg = compose_config("experiment.yaml").cfg
 ```
 
 Optional entry point discovery can be added later:
@@ -1035,7 +1036,7 @@ Python API:
 ```python
 from weave import instantiate
 
-stage = instantiate(cfg["stage"], runtime={"logger": logger})
+stage = instantiate(cfg.stage, runtime={"logger": logger})
 ```
 
 Instantiation should fail loudly when a target cannot be imported or constructor arguments do not match.
@@ -1186,11 +1187,13 @@ are available from `weave.api`.
 `compose_config`:
 
 ```python
-cfg = compose_config(
+composed = compose_config(
     config_path="experiment.yaml",
     overlays=["overlays/local.yaml"],
     overrides=["run.seed=123"],
 )
+cfg = composed.cfg
+seed = cfg.run.seed
 ```
 
 `inspect_config_composition`:
@@ -1219,17 +1222,31 @@ from weave import RecipeCatalog, compose_config_with_catalog
 catalog = RecipeCatalog()
 catalog.register("local_jsonl_manifest", LocalJsonlManifestRecipe)
 
-cfg = compose_config_with_catalog(
+composed = compose_config_with_catalog(
     config_path="experiment.yaml",
     recipe_catalog=catalog,
     overlays=["overlays/local.yaml"],
     overrides=["run.seed=123"],
 )
+cfg = composed.cfg
+seed = cfg.run.seed
 ```
 
 `compose_config` returns a `ComposedConfig`. `compose_config_from_args` returns
 a `ConfigArgsCompositionResult` whose `composed_config` field is a
 `ComposedConfig` and whose config-argument metadata fields are helper-local.
+
+Read application settings through `composed.cfg`. Bind the view once after
+composition and pass sections such as `cfg.pipeline` to helpers. Weave exposes
+mappings as read-only `ConfigView` objects and lists as tuples. Use brackets for
+dynamic keys, punctuation and mapping-method names such as `cfg["items"]`.
+Use `.get()` for optional keys. Accessing the view does not construct targets.
+
+Keep the full composition when preparing a run. Use `composed.resolved` for
+plain-data validators, runtime option merging, ordered snapshots and worker
+transport. Use `composed.redacted` for reports, `composed.fingerprint` for
+configuration identity and `composed.provenance` for composition evidence.
+The view is computed on access and adds no field to saved artifacts.
 
 `ComposedConfig` has:
 
@@ -1257,7 +1274,7 @@ records recipe provenance in the manifest.
 `instantiate`:
 
 ```python
-codec = instantiate(cfg["serialization"]["codec"])
+codec = instantiate(cfg.serialization.codec)
 ```
 
 Do not use generic `instantiate()` on `pipeline` stage mappings in v0.

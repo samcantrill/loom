@@ -2,21 +2,60 @@
 
 from __future__ import annotations
 
+from loom.serialization.configuration import read_configuration_json
+
+from loom._sqlite_policy import SQLitePolicy
+from ._owner_store import _connect_existing_sqlite, _verify_owner_store_binding
+
+from . import _coordinator_run_progress as _run_progress
+from ._coordinator_run_progress import (
+    LocalDaemonExecutionOutcome as LocalDaemonExecutionOutcome,
+    _profile_satisfies_requirement,
+)
+from ._managed_dispatch import (
+    ManagedDispatch, _LocalCapacityObservation, _RemoteCandidateTarget,
+    local_offer_snapshot, managed_dispatch, remote_offer_snapshot,
+)
+from ._ready_window import ReadyWindowScheduler, ScanYield
+from ._coordinator_run_authority import _ScopedCoordinatorAuthority as _ScopedCoordinatorAuthority
+
+from ._action_results import action_attempt_cancelled, action_attempt_needed
+from ._continuation import ContinuationConflict, ContinuationPending
+from ._embedded_recovery import EmbeddedRecovery
+from ._recovery_retry import RecoveryWorkers, _RecoveryRetry
+from ._run_observations import DispatchObservations, ObservationSteps, RunObservations, RunSteps, TerminalSteps
+from ._slurm_bootstrap import SlurmBootstrapLifecycle
+from ._slurm_bootstrap_settlement import SlurmBootstrapSettlement
+from ._slurm_admission import SlurmAdmissionDeferred
+from . import _slurm_retry
+
+from .shared_execution import SHARED_EXECUTION_CAPABILITY, STAGING_CONTINUATION_CAPABILITY, attributes as shared_attributes, qualifications
+
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event, Lock
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from ._validated_context_cache import ValidatedContextCache
+from ._phase_timing import phase
+from ._slurm_task_page import TaskFacts, read_recoveries, read_task_page
+from threading import Lock
+from time import monotonic, monotonic_ns
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from ._agent_process_supervisor import ResidentWorkerLaunchProfile
+    from ._managed_local import _PreparedLocalWorkspace
+    from ._owner_journals import SlurmStorageFacts, StorageObserver
 
 from loom.artifacts import ArtifactRef
-from loom.diagnostics.diagnostic_failure import project_diagnostic_failure
-from loom.pipeline.execution import StageWorkerRequest, prepare_stage_attempt
+from loom.pipeline.execution import StageWorkerRequest
 from loom.pipeline.execution.reliability import (
     record_resolved_reliability_policy_fact,
     record_retry_decision_for_stage_result,
@@ -36,6 +75,7 @@ from loom.pipeline.reliability import (
 )
 from loom.pipeline.reliability import ReliabilityPolicy
 from loom.pipeline.executors.slurm.ready_stage import (
+    _ready_stage_requested_gpu_count as _slurm_requested_gpu_count,
     ReadyStageState,
     SlurmReadyStageProfile,
     SlurmReadyStageSubmission,
@@ -45,27 +85,34 @@ from loom.pipeline.executors.slurm.errors import (
     SlurmPlanningError,
     SlurmResourceMappingError,
 )
+from loom.pipeline.execution.errors import PlanExecutionError
+from loom.pipeline.planning.errors import StageFingerprintError
+from ._managed_contracts import ManagedOfferUnavailable
 from loom.pipeline.execution.lifecycle import bind_stage_inputs
 from loom.queue._managed_local import (
     AgentResourceProvider,
     AssignmentState,
     ManagedAssignment,
     ManagedLocalError,
-    ManagedOfferSnapshot,
     ObserveRequest,
+    ObserveResult,
     SQLiteAgentJournal,
     SQLiteCoordinatorAssignments,
-    _assignment_from_dict,
-    _read_decline_reason,
     _compose_agent_resource_providers,
     _persist_managed_result,
+    _release_revision,
+    _prepare_local_workspace,
+    _run_reserved_local_assignment,
+    _require_agent_journal_schema,
+    _require_coordinator_assignment_schema,
     run_managed_local_assignment,
 )
 from loom.pipeline.orchestration import (
     ExecutionRequirement,
-    RunOrchestrator,
+    ManagedExecutionRequirement,
     SchedulingProjectionState,
     SQLiteStageWorkStore,
+    _raise_for_store_schema,
     StageWorkRecord,
 )
 from loom.pipeline.planning import (
@@ -103,16 +150,16 @@ from loom.pipeline.stores.read_models import (
 )
 from loom.pipeline.stores.authority import (
     ExecutionFence,
-    PreparedAttemptRequest,
-    StatusTransition,
+    PreparedAttemptBindRejected,
 )
 from loom.scheduling import (
     Candidate,
+    CandidateEvaluation,
+    SchedulingDecision,
     CapacityAtom,
     ComponentRegistry,
     ExactQuantity,
     HardConstraintEvaluator,
-    PolicyDecisionState,
     PreferenceScorer,
     ResourceAvailabilityEnvelope,
     ResourceInventoryEnvelope,
@@ -124,27 +171,24 @@ from loom.scheduling import (
 )
 from loom.serialization import (
     PlainData,
-    ensure_plain_data,
     freeze_plain_data,
-    json_loads,
     thaw_plain_data,
 )
-from loom.timestamps import utc_timestamp
+from loom.timestamps import parse_timestamp, utc_timestamp
 
 from .errors import QueueConflictError, QueueServiceError
 from .coordinator_authority import (
     CoordinatorAuthorityFactory,
     CoordinatorAuthorityStore,
 )
+from .submitted_execution import SELECTED_INPUT_WORKER_CONTRACT, SubmittedContainerCapability, SUBMITTED_CONTAINER_CAPABILITY
 from ._remote_stage_execution import (
-    MAX_TRANSFER_BYTES,
+    _execution_target_id,
     ResidentProfileDescriptor,
     _ResidentAssignmentBundle,
-    _RemoteArtifact,
     _ResidentAssignmentWorkspace,
     _RemoteExecutionReport,
     _validate_remote_semantic_data,
-    _resident_input_refs,
 )
 from ._agent_process_supervisor import (
     AgentProcessSupervisorClient,
@@ -169,14 +213,108 @@ from .local_daemon import (
     SlurmRecoveryTarget,
     _default_scheduling_components,
 )
+from ._context_preparation import PreparedAdmissionContext
+from ._context_timing import timing_for
+from ._coordinator_transactions import sqlite_busy
 from .local_daemon_runtime import load_managed_local_runtime_record
 from ._agent_slurm import AgentSlurmJobs, SlurmSubmissionProjection
 from .slurm_ready_stage import (
     SQLiteSlurmStageAssignments,
+    _slurm_operation_id,
+    SlurmAgentTaskRecord,
     SlurmStageAssignment,
     SlurmStageDelivery,
     SlurmStageRecord,
+    _require_schema as _require_slurm_assignment_schema,
 )
+
+
+_SLURM_STORAGE_LIMIT = 32
+
+
+class _ReservationBusy(ManagedLocalError):
+    """A reader or writer prevented this scheduling turn from committing."""
+
+
+class _SlurmPublicationRequired(Exception):
+    """Shared-output verification awaiting fresh authority before acceptance."""
+
+    def __init__(self, execution, record, fence):
+        super().__init__("SLURM output verification remains pending")
+        self.execution, self.record, self.fence = execution, record, fence
+        self.roots = freeze_plain_data(execution.config.coordinator_shared_roots)
+        self.prepared = None
+
+    def prepare(self):
+        from ._shared_publication import prepare_publication
+
+        self.prepared = prepare_publication(
+            self.record.delivery, self.record.report, self.roots,
+            agent_id=self.record.assignment.agent_id, fence=self.fence,
+        )
+
+    def prepare_guarded(self):
+        with self.execution._daemon_owner()._publication_guards.hold(self.record.assignment.assignment_id):
+            self.prepare()
+
+    def validates(self, execution, record, fence):
+        return (
+            self.prepared is not None and self.execution is execution
+            and self.fence == fence and self.record.assignment == record.assignment
+            and self.record.delivery == record.delivery and self.record.report == record.report
+            and self.record.bootstrap_incarnation == record.bootstrap_incarnation
+            and self.record.fence == record.fence
+            and self.roots == freeze_plain_data(execution.config.coordinator_shared_roots)
+        )
+
+
+class _SlurmRetentionRequired(Exception):
+    """Validated release continuation; never a wire acknowledgement."""
+
+    def __init__(self, execution: LocalDaemonExecution, record: SlurmStageRecord, evidence: Mapping[str, PlainData]):
+        super().__init__("SLURM recovery retention remains pending")
+        self.execution = execution
+        self.record = record
+        self.evidence = cast(Mapping[str, PlainData], freeze_plain_data(evidence, path="SLURM release evidence"))
+        self.roots = cast(Mapping[str, PlainData], freeze_plain_data(execution.config.coordinator_shared_roots, path="SLURM release roots"))
+        self.completed = False
+        self.prepared = None
+
+    def retain(self) -> None:
+        from ._shared_recovery import prepare_retention
+
+        from ._phase_timing import phase
+        with phase("slurm.recovery_retention", operation_id=self.record.assignment.operation_id), self.execution._daemon_owner()._connection() as conn:
+            self.prepared = prepare_retention(
+                conn,
+                {"provider_release_proof_json": self.evidence["release"], "fence": self.record.fence},
+                self.record.delivery, self.roots,
+                agent_id=self.record.assignment.agent_id,
+            )
+        self.completed = True
+
+    def commit(self) -> None:
+        from ._shared_recovery import commit_retention
+
+        with self.execution._daemon_owner()._connection() as conn:
+            commit_retention(conn, self.prepared)
+            conn.commit()
+
+    def retain_guarded(self) -> None:
+        with self.execution._daemon_owner()._publication_guards.hold(self.record.assignment.assignment_id):
+            self.retain()
+
+    def validates(self, execution: LocalDaemonExecution, record: SlurmStageRecord,
+                  evidence: Mapping[str, PlainData]) -> bool:
+        return (
+            self.completed and self.execution is execution
+            and self.record.assignment == record.assignment
+            and self.record.fence == record.fence
+            and self.record.bootstrap_incarnation == record.bootstrap_incarnation
+            and self.record.delivery == record.delivery
+            and self.evidence == freeze_plain_data(evidence, path="SLURM release evidence")
+            and self.roots == freeze_plain_data(execution.config.coordinator_shared_roots, path="SLURM release roots")
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,17 +322,14 @@ class ManagedLocalIntent:
     plan: ExecutionPlan
     runtime: Mapping[str, ResolvedStageRuntimeOptions]
     placements: Mapping[str, ResolvedStagePlacement]
-    execution_requirements: Mapping[str, ExecutionRequirement]
+    execution_requirements: Mapping[str, ManagedExecutionRequirement]
     pipeline: PipelineSpec
     digest: str
-    max_parallel_stages: int
+    max_parallel_stages: int | None
     continue_independent: bool = False
+    project_contracts_present: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class LocalDaemonExecutionOutcome:
-    state: LocalDaemonAdmissionState
-    reason: str | None = None
 
 
 def _worker_runtime(
@@ -512,32 +647,6 @@ def _build_scheduling_epoch(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _RemoteCandidateTarget:
-    agent_id: str
-    session_id: str
-    offer_id: str
-    availability_revision: str
-    scheduling_availability_revision: str
-    inventory_revision: str
-    offer: AgentOffer
-    profile: ResidentProfileDescriptor
-    availability_atoms: tuple[CapacityAtom, ...]
-    reflected_claim_ids: tuple[str, ...]
-
-
-def _profile_satisfies_requirement(
-    profile: ResidentProfileDescriptor, requirement: ExecutionRequirement
-) -> bool:
-    """Compare inert identities before any reservation or delivery."""
-
-    return (
-        profile.project_fingerprint == requirement.project_fingerprint
-        and profile.environment_fingerprint == requirement.environment_fingerprint
-        and profile.executor_fingerprint == requirement.executor_fingerprint
-    )
-
-
 def _replacement_scheduling_identities(
     *,
     offer_id: str,
@@ -560,10 +669,6 @@ def _replacement_scheduling_identities(
         ).hexdigest()
     )
     return scheduling_offer_id, scheduling_availability_revision
-
-
-def _connect_existing_sqlite(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)
 
 
 def _coordinator_capacity(config: LocalDaemonConfig) -> tuple[CapacityAtom, ...]:
@@ -595,6 +700,14 @@ def _coordinator_capacity(config: LocalDaemonConfig) -> tuple[CapacityAtom, ...]
     ) + tuple(gpu_atoms)
 
 
+def ensure_child_release_indexes(conn: sqlite3.Connection) -> None:
+    """Scope cancellation probes to the child's live native and SLURM rows."""
+    conn.execute("CREATE INDEX IF NOT EXISTS coordinator_unreleased_run "
+                 "ON coordinator_assignments(run_uri) WHERE state != 'released'")
+    conn.execute("CREATE INDEX IF NOT EXISTS slurm_unreleased_run "
+                 "ON slurm_stage_assignments(run_uri) WHERE state != 'released'")
+
+
 def initialize_local_daemon_owner_stores(
     config: LocalDaemonConfig,
     *,
@@ -604,23 +717,27 @@ def initialize_local_daemon_owner_stores(
     """Create the two current runtime-owner stores for a fresh daemon root."""
 
     capacity = _coordinator_capacity(config)
-    SQLiteStageWorkStore(config.execution_database)._initialize()
-    SQLiteCoordinatorAssignments(config.execution_database, capacity)._initialize()
+    SQLiteStageWorkStore(config.execution_database, sqlite_policy=config.sqlite_policy)._initialize()
+    SQLiteCoordinatorAssignments(config.execution_database, capacity, sqlite_policy=config.sqlite_policy)._initialize()
     SlurmSubmissionProjection(
-        config.execution_database, _allow_initialize=True
+        config.execution_database, _allow_initialize=True,
+        sqlite_policy=config.sqlite_policy, schema_version=config.slurm_schema_version,
     )._open_existing()
     SQLiteSlurmStageAssignments(
-        config.execution_database, config.slurm_transfer_root
+        config.execution_database, config.slurm_transfer_root,
+        sqlite_policy=config.sqlite_policy, schema_version=config.slurm_schema_version,
     )._initialize()
+    with config.connect_database(config.execution_database) as conn:
+        ensure_child_release_indexes(conn)
     _bind_owner_store(
         config.execution_database, role="coordinator", stable_id=coordinator_id
-    )
+    , sqlite_policy=config.sqlite_policy)
     if agent_id is not None:
-        SQLiteAgentJournal(config.agent_journal)._initialize()
+        SQLiteAgentJournal(config.agent_journal, sqlite_policy=config.sqlite_policy)._initialize()
         assert config.agent_root is not None
         if config.slurm_profiles:
-            AgentSlurmJobs.initialize(config.agent_root)
-        _bind_owner_store(config.agent_journal, role="local-agent", stable_id=agent_id)
+            AgentSlurmJobs.initialize(config.agent_root, sqlite_policy=config.sqlite_policy)
+        _bind_owner_store(config.agent_journal, role="local-agent", stable_id=agent_id, sqlite_policy=config.sqlite_policy)
     _initialize_owner_status_revisions(config)
 
 
@@ -650,22 +767,24 @@ def _require_local_daemon_owner_stores(
     """Check the same owners without discarding a failed proof's cause."""
 
     try:
-        capacity = _coordinator_capacity(config)
-        SQLiteStageWorkStore(
-            config.execution_database, _allow_initialize=False
-        )._open_existing()
-        SQLiteCoordinatorAssignments(
-            config.execution_database, capacity, _allow_initialize=False
-        )._open_existing()
-        SlurmSubmissionProjection(
-            config.execution_database, _allow_initialize=False
-        )._open_existing()
+        # Other shared-store readers can recover SQLite journals in place.
+        # Admit Slurm storage read-only before any of those writable opens.
         SQLiteSlurmStageAssignments(
             config.execution_database,
             config.slurm_transfer_root,
             _allow_initialize=False,
+            sqlite_policy=config.sqlite_policy, schema_version=config.slurm_schema_version,
         )._open_existing()
-        with _connect_existing_sqlite(config.execution_database) as conn:
+        # These projections share one database. Read their schemas and the
+        # retained owner binding from the same configured connection and snapshot.
+        with closing(_connect_existing_sqlite(config.execution_database, sqlite_policy=config.sqlite_policy)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            _raise_for_store_schema(conn)
+            _require_coordinator_assignment_schema(conn)
+            SlurmSubmissionProjection(
+                config.execution_database, schema_version=config.slurm_schema_version,
+            )._require_schema(conn)
             _verify_owner_store_binding(
                 conn, role="coordinator", stable_id=coordinator_id
             )
@@ -677,7 +796,10 @@ def _require_local_daemon_owner_stores(
             }
         agent_revision = True
         if agent_id is not None:
-            with _connect_existing_sqlite(config.agent_journal) as conn:
+            with closing(_connect_existing_sqlite(config.agent_journal, sqlite_policy=config.sqlite_policy)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                _require_agent_journal_schema(conn)
                 _verify_owner_store_binding(
                     conn, role="local-agent", stable_id=agent_id
                 )
@@ -706,14 +828,12 @@ def local_daemon_owner_work_is_retained(
     if agent_id is None:
         return False
     try:
-        journal = SQLiteAgentJournal(config.agent_journal, _allow_initialize=False)
+        journal = SQLiteAgentJournal(config.agent_journal, _allow_initialize=False, sqlite_policy=config.sqlite_policy)
         coordinator = SQLiteCoordinatorAssignments(
             config.execution_database,
             _coordinator_capacity(config),
             _allow_initialize=False,
-        )
-        journal._open_existing()
-        coordinator._open_existing()
+         sqlite_policy=config.sqlite_policy)
         return bool(journal.retained_claim_commands()) or bool(
             coordinator.retained_assignments(agent_id=config.machine_id)
         )
@@ -723,8 +843,8 @@ def local_daemon_owner_work_is_retained(
         ) from exc
 
 
-def _bind_owner_store(path: Path, *, role: str, stable_id: str) -> None:
-    with _connect_existing_sqlite(path) as conn:
+def _bind_owner_store(path: Path, *, role: str, stable_id: str, sqlite_policy: SQLitePolicy | None = None) -> None:
+    with _connect_existing_sqlite(path, sqlite_policy=sqlite_policy) as conn:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS local_daemon_owner_identity "
             "(role TEXT PRIMARY KEY, stable_id TEXT NOT NULL)"
@@ -742,18 +862,8 @@ def _bind_owner_store(path: Path, *, role: str, stable_id: str) -> None:
         conn.commit()
 
 
-def _verify_owner_store_binding(
-    conn: sqlite3.Connection, *, role: str, stable_id: str
-) -> None:
-    rows = tuple(
-        conn.execute("SELECT role, stable_id FROM local_daemon_owner_identity")
-    )
-    if rows != ((role, stable_id),):
-        raise sqlite3.DatabaseError("retained daemon owner identity is invalid")
-
-
 def _initialize_owner_status_revisions(config: LocalDaemonConfig) -> None:
-    with sqlite3.connect(config.execution_database) as conn:
+    with config.connect_database(config.execution_database) as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS local_daemon_status_revisions (
@@ -814,7 +924,7 @@ def _initialize_owner_status_revisions(config: LocalDaemonConfig) -> None:
         )
         conn.commit()
     if config.agent_root is not None:
-        with sqlite3.connect(config.agent_journal) as conn:
+        with config.connect_database(config.agent_journal) as conn:
             conn.executescript(
                 """
             CREATE TABLE IF NOT EXISTS local_daemon_status_revision (
@@ -838,147 +948,6 @@ def _initialize_owner_status_revisions(config: LocalDaemonConfig) -> None:
             conn.commit()
 
 
-class _ScopedCoordinatorAuthority:
-    """Least-privilege run/coordinator view used by orchestration and the agent.
-
-    The SQLite authority remains an implementation detail of the daemon.  This
-    adapter deliberately exposes only the exact Phase 1/2 calls needed after
-    the coordinator binding has been accepted.
-    """
-
-    def __init__(
-        self,
-        store: CoordinatorAuthorityStore,
-        *,
-        run_uri: str,
-        coordinator_id: str,
-        ordinary_mutation_frozen: Callable[[str], bool] | None = None,
-    ) -> None:
-        self._store = store
-        self._run_uri = run_uri
-        self._coordinator_id = coordinator_id
-        self._ordinary_mutation_frozen = ordinary_mutation_frozen
-
-    def _require_ordinary_mutation(self, assignment_id: str) -> None:
-        frozen = self._ordinary_mutation_frozen
-        if frozen is not None and frozen(assignment_id):
-            raise QueueConflictError(
-                "ordinary terminal mutation is frozen by guarded recovery"
-            )
-
-    def _run(self, run_uri: str) -> None:
-        if run_uri != self._run_uri:
-            raise QueueConflictError("scoped authority run conflicts")
-
-    def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot:
-        self._run(run_uri)
-        return self._store.open_run(run_uri)
-
-    def transition_run(self, run_uri: str, **kwargs: object) -> StatusTransition:
-        self._run(run_uri)
-        return self._store.transition_run(run_uri, **kwargs)  # type: ignore[arg-type]
-
-    def transition_stage(
-        self, run_uri: str, stage_name: str, **kwargs: object
-    ) -> StatusTransition:
-        self._run(run_uri)
-        return self._store.transition_stage(run_uri, stage_name, **kwargs)  # type: ignore[arg-type]
-
-    def ensure_prepared_attempt(self, run_uri: str, request: PreparedAttemptRequest):
-        self._run(run_uri)
-        return self._store.ensure_prepared_attempt(run_uri, request)
-
-    def bind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
-    ) -> None:
-        self._run(run_uri)
-        self._store.bind_prepared_attempt(
-            run_uri, assignment_id=assignment_id, attempt_id=attempt_id
-        )
-
-    def unbind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
-    ) -> None:
-        self._run(run_uri)
-        self._store.unbind_prepared_attempt(
-            run_uri, assignment_id=assignment_id, attempt_id=attempt_id
-        )
-
-    def grant_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
-    ):
-        self._run(run_uri)
-        return self._store.grant_prepared_attempt(
-            run_uri, assignment_id=assignment_id, attempt_id=attempt_id
-        )
-
-    def confirm_execution_started(self, run_uri: str, *, fence: ExecutionFence) -> None:
-        self._run(run_uri)
-        self._store.confirm_execution_started(run_uri, fence=fence)
-
-    def install_cancellation_epoch(
-        self, run_uri: str, request: CancellationEpochRequest
-    ):
-        self._run(run_uri)
-        if request.coordinator_id != self._coordinator_id:
-            raise QueueConflictError("scoped authority coordinator conflicts")
-        return self._store.install_cancellation_epoch(run_uri, request)
-
-    def read_cancellation_epoch_receipt(self, run_uri: str, operation_id: str):
-        self._run(run_uri)
-        return self._store.read_cancellation_epoch_receipt(run_uri, operation_id)
-
-    def finalize_cancellation(
-        self, run_uri: str, request: CancellationEpochRequest
-    ) -> RunStatus:
-        self._run(run_uri)
-        if request.coordinator_id != self._coordinator_id:
-            raise QueueConflictError("scoped authority coordinator conflicts")
-        return self._store.finalize_cancellation(run_uri, request)
-
-    def record_managed_attempt_terminal(
-        self,
-        run_uri: str,
-        *,
-        fence: ExecutionFence,
-        status: StageStatus,
-        reason: LifecycleReason,
-    ) -> StatusTransition:
-        self._run(run_uri)
-        self._require_ordinary_mutation(fence.assignment_id)
-        return self._store.record_managed_attempt_terminal(
-            run_uri, fence=fence, status=status, reason=reason
-        )
-
-    def close_managed_attempt_fence(self, run_uri: str, **kwargs: object):
-        self._run(run_uri)
-        return self._store.close_managed_attempt_fence(run_uri, **kwargs)  # type: ignore[arg-type]
-
-    def record_output_commit(
-        self,
-        run_uri: str,
-        stage_name: str,
-        *,
-        attempt_id: str,
-        fencing_token: str,
-        outputs: Mapping[str, ArtifactRef],
-        supersedes_commit_id: str | None = None,
-        reason: LifecycleReason | None = None,
-        assignment_id: str | None = None,
-    ):
-        self._run(run_uri)
-        if assignment_id is not None:
-            self._require_ordinary_mutation(assignment_id)
-        return self._store.record_output_commit(
-            run_uri,
-            stage_name,
-            attempt_id=attempt_id,
-            fencing_token=fencing_token,
-            outputs=outputs,
-            supersedes_commit_id=supersedes_commit_id,
-            reason=reason,
-            assignment_id=assignment_id,
-        )
 
 
 def load_managed_local_intent(
@@ -986,92 +955,170 @@ def load_managed_local_intent(
     run_uri: str,
     *,
     slurm_profiles: Mapping[tuple[str, str], SlurmReadyStageProfile] | None = None,
+    cache: ValidatedContextCache[ManagedLocalIntent] | None = None,
 ) -> ManagedLocalIntent:
     """Load and validate the one canonical local admission intent."""
 
-    store = LocalRunStore(config.run_store_root)
-    run_path = store.local_run_dir(run_uri).resolve()
-    configured_root = config.run_store_root.resolve()
-    try:
-        run_path.relative_to(configured_root)
-    except ValueError as exc:
-        raise QueueServiceError(
-            "run_uri is outside the configured local run store"
-        ) from exc
-    store.open_run(run_uri)
-    record = load_managed_local_runtime_record(store, run_uri)
-    plan_payload = store.read_plan(run_uri)
-    if plan_payload is None:
-        raise QueueServiceError("managed-local admission requires a persisted plan")
-    plan = ExecutionPlan.from_dict(plan_payload)
-    exact_plan = ExecutionPlan.from_dict(record["plan"])
-    if plan != exact_plan or plan.run_uri != run_uri:
-        raise QueueServiceError(
-            "persisted execution plan conflicts with exact runtime record"
-        )
-    snapshot = store.read_config_snapshot(run_uri, "resolved")
-    if snapshot is None:
-        raise QueueServiceError(
-            "managed-local admission requires a resolved config snapshot"
-        )
-    decoded = json_loads(snapshot, path="config/resolved.json")
-    if (
-        hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
-        != record["pipeline_digest"]
-    ):
-        raise QueueServiceError(
-            "resolved pipeline snapshot conflicts with exact runtime record"
-        )
-    if not isinstance(decoded, Mapping) or "pipeline" not in decoded:
-        raise QueueServiceError(
-            "resolved config snapshot must contain a pipeline definition"
-        )
-    pipeline = parse_pipeline_config(decoded["pipeline"])
-    if set(plan.stage_order) != set(pipeline.stage_names):
-        raise QueueServiceError(
-            "persisted plan and resolved pipeline stage identities differ"
-        )
-    unsupported_actions = {
-        stage.action
-        for stage in plan.stage_plans
-        if stage.action not in {PlanAction.RUN, PlanAction.REUSE, PlanAction.SKIP}
-    }
-    if unsupported_actions:
-        raise QueueServiceError(
-            "managed-local admission does not support plan actions: "
-            + ", ".join(sorted(action.value for action in unsupported_actions))
-        )
-    runtime_options = RunOptions.from_dict(record["runtime_options"])
-    runtime = resolve_run_runtime(runtime_options, stage_ids=pipeline.stage_names)
-    placements_payload = record["placements"]
-    if not isinstance(placements_payload, Mapping) or set(placements_payload) != set(
-        pipeline.stage_names
-    ):
-        raise QueueServiceError(
-            "exact runtime record placements conflict with pipeline"
-        )
-    placements = {
-        name: ResolvedStagePlacement.from_dict(payload)
-        for name, payload in placements_payload.items()
-    }
-    requirements_payload = record["execution_requirements"]
-    if not isinstance(requirements_payload, Mapping):
-        raise QueueServiceError(
-            "exact runtime record execution requirements are invalid"
-        )
-    try:
-        execution_requirements = {
-            name: ExecutionRequirement.from_dict(payload)
-            for name, payload in requirements_payload.items()
+    def decode(store: LocalRunStore) -> ManagedLocalIntent:
+        run_path = store.local_run_dir(run_uri).resolve()
+        configured_root = config.run_store_root.resolve()
+        try:
+            run_path.relative_to(configured_root)
+        except ValueError as exc:
+            raise QueueServiceError(
+                "run_uri is outside the configured local run store"
+            ) from exc
+        store.open_run(run_uri)
+        record = load_managed_local_runtime_record(store, run_uri)
+        plan_payload = store.read_plan(run_uri)
+        if plan_payload is None:
+            raise QueueServiceError("managed-local admission requires a persisted plan")
+        plan = ExecutionPlan.from_dict(plan_payload)
+        exact_plan = ExecutionPlan.from_dict(record["plan"])
+        if plan != exact_plan or plan.run_uri != run_uri:
+            raise QueueServiceError(
+                "persisted execution plan conflicts with exact runtime record"
+            )
+        snapshot = store.read_config_snapshot(run_uri, "resolved")
+        if snapshot is None:
+            raise QueueServiceError(
+                "managed-local admission requires a resolved config snapshot"
+            )
+        decoded = read_configuration_json(snapshot, path="config/resolved.json")
+        if (
+            hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
+            != record["pipeline_digest"]
+        ):
+            raise QueueServiceError(
+                "resolved pipeline snapshot conflicts with exact runtime record"
+            )
+        if not isinstance(decoded, Mapping) or "pipeline" not in decoded:
+            raise QueueServiceError(
+                "resolved config snapshot must contain a pipeline definition"
+            )
+        pipeline = parse_pipeline_config(decoded["pipeline"])
+        if set(plan.stage_order) != set(pipeline.stage_names):
+            raise QueueServiceError(
+                "persisted plan and resolved pipeline stage identities differ"
+            )
+        unsupported_actions = {
+            stage.action
+            for stage in plan.stage_plans
+            if stage.action not in {PlanAction.RUN, PlanAction.REUSE, PlanAction.SKIP}
         }
-    except Exception as exc:
-        raise QueueServiceError(
-            "exact runtime record execution requirements are invalid"
-        ) from exc
-    if set(execution_requirements) != set(pipeline.stage_names):
-        raise QueueServiceError(
-            "exact runtime record execution requirements conflict with pipeline"
+        if unsupported_actions:
+            raise QueueServiceError(
+                "managed-local admission does not support plan actions: "
+                + ", ".join(sorted(action.value for action in unsupported_actions))
+            )
+        runtime_options = RunOptions.from_dict(record["runtime_options"])
+        runtime = resolve_run_runtime(runtime_options, stage_ids=pipeline.stage_names)
+        placements_payload = record["placements"]
+        if not isinstance(placements_payload, Mapping) or set(placements_payload) != set(
+            pipeline.stage_names
+        ):
+            raise QueueServiceError(
+                "exact runtime record placements conflict with pipeline"
+            )
+        placements = {
+            name: ResolvedStagePlacement.from_dict(payload)
+            for name, payload in placements_payload.items()
+        }
+        requirements_payload = record["execution_requirements"]
+        if not isinstance(requirements_payload, Mapping):
+            raise QueueServiceError(
+                "exact runtime record execution requirements are invalid"
+            )
+        try:
+            execution_requirements = {
+                name: ExecutionRequirement.from_dict(payload)
+                for name, payload in requirements_payload.items()
+            }
+        except Exception as exc:
+            raise QueueServiceError(
+                "exact runtime record execution requirements are invalid"
+            ) from exc
+        if set(execution_requirements) != set(pipeline.stage_names):
+            raise QueueServiceError(
+                "exact runtime record execution requirements conflict with pipeline"
+            )
+        from .preparation import (
+            LOCAL_PREPARATION_SCOPE,
+            _local_scope,
+            _require_local_binding,
         )
+
+        for stage in pipeline.stages:
+            scope = _local_scope(stage.fingerprint_fields.get(LOCAL_PREPARATION_SCOPE))
+            _require_local_binding(
+                scope, config.resident_worker_launch_profile, agent_id=config.machine_id
+            )
+            if scope is not None and placements[stage.name].target != scope["agent_id"]:
+                raise QueueServiceError("local preparation retained placement conflicts")
+        allowed_targets = {config.machine_id} | {
+            rule.agent_id for rule in config.agent_policy.agents
+        }
+        available_slurm_profiles = (
+            {
+                (profile.profile_id, profile.configuration_fingerprint): profile
+                for profile in config.slurm_profiles
+            }
+            if slurm_profiles is None
+            else dict(slurm_profiles)
+        )
+        for placement in placements.values():
+            if placement.route.kind is ExecutionRouteKind.MANAGED_AGENT and (
+                placement.target is not None and placement.target not in allowed_targets
+            ):
+                raise QueueServiceError(
+                    "exact runtime record targets an unauthorized managed agent"
+                )
+            if placement.route.kind is ExecutionRouteKind.SLURM:
+                profile = available_slurm_profiles.get(
+                    (
+                        cast(str, placement.route.profile_id),
+                        cast(
+                            str,
+                            placement.route.profile_configuration_fingerprint,
+                        ),
+                    )
+                )
+                if (
+                    profile is None
+                    or placement.route.profile_descriptor != profile.descriptor
+                    or placement.route.profile_configuration_fingerprint
+                    != profile.configuration_fingerprint
+                ):
+                    raise QueueServiceError(
+                        "exact runtime record names a changed or unavailable SLURM profile"
+                    )
+        if (
+            parallel_execution_options(runtime_options).max_parallel_stages
+            != record["max_parallel_stages"]
+        ):
+            raise QueueServiceError("exact runtime record concurrency conflicts")
+        from loom.pipeline._project_contracts import prepared_contracts_digest
+
+        return ManagedLocalIntent(
+            plan,
+            runtime,
+            placements,
+            execution_requirements,
+            pipeline,
+            str(record["digest"]),
+            cast(int | None, record["max_parallel_stages"]),
+            parallel_execution_options(runtime_options).continue_independent,
+            prepared_contracts_digest(store, run_uri) is not None,
+        )
+
+
+    selected = cache if cache is not None else ValidatedContextCache[ManagedLocalIntent](1)
+    return selected.load(config, run_uri, slurm_profiles=slurm_profiles, decode=decode)
+
+
+def _validate_intent_bindings(config, intent, slurm_profiles):
+    """Recheck current site permissions even when retained intent bytes are unchanged."""
+    pipeline, placements = intent.pipeline, intent.placements
     from .preparation import (
         LOCAL_PREPARATION_SCOPE,
         _local_scope,
@@ -1122,21 +1169,7 @@ def load_managed_local_intent(
                 raise QueueServiceError(
                     "exact runtime record names a changed or unavailable SLURM profile"
                 )
-    if (
-        parallel_execution_options(runtime_options).max_parallel_stages
-        != record["max_parallel_stages"]
-    ):
-        raise QueueServiceError("exact runtime record concurrency conflicts")
-    return ManagedLocalIntent(
-        plan,
-        runtime,
-        placements,
-        execution_requirements,
-        pipeline,
-        str(record["digest"]),
-        cast(int, record["max_parallel_stages"]),
-        parallel_execution_options(runtime_options).continue_independent,
-    )
+
 
 
 def _validate_recovery_request_identity(
@@ -1254,8 +1287,27 @@ class _AuthorityReliabilityStore:
         return self._authority.list_timeout_outcomes(run_uri, stage_name=stage_name)
 
 
+_PREGRANT_CANCELLATION_STATES = frozenset({
+    AssignmentState.REQUEST_DURABLE, AssignmentState.PREPARE_UNKNOWN,
+    AssignmentState.PREPARED, AssignmentState.ACCEPTED, AssignmentState.DECLINED,
+    AssignmentState.RELEASED,  # The journal checks the definitive decline marker.
+})
+_PREGRANT_WORKERS = 2
+
+
 class LocalDaemonExecution:
     """Build and drive the existing Phase 1 and Phase 2 owners."""
+
+    def _shared_assignment_candidate(self, profile, capabilities):
+        from ._shared_assignment import CAPABILITY, require_root
+        if not {CAPABILITY, SHARED_EXECUTION_CAPABILITY}.issubset(capabilities):
+            return False
+        config = self._daemon_owner().config
+        try:
+            require_root(config.assignment_payload_root_id, config.coordinator_shared_roots, profile)
+        except QueueServiceError:
+            return False
+        return True
 
     def __init__(
         self,
@@ -1266,7 +1318,7 @@ class LocalDaemonExecution:
         coordinator_epoch: str,
         scheduling_epoch: str,
         cancellation_operation: Callable[[str], str | None],
-        admission_activated: Callable[[str], None],
+        admission_activated: Callable[[str], bool | None],
         daemon: LocalDaemon | None = None,
     ) -> None:
         self.config = config
@@ -1292,9 +1344,17 @@ class LocalDaemonExecution:
         self.cancellation_operation = cancellation_operation
         self.admission_activated = admission_activated
         self.daemon = daemon
+        from ._action_result_resolution import ActionResultResolution
+
+        self._action_resolution = None if daemon is None else ActionResultResolution(self)
         self.run_store = LocalRunStore(config.run_store_root)
         self.stage_work_store = SQLiteStageWorkStore(
             config.execution_database, _allow_initialize=False
+        , sqlite_policy=config.sqlite_policy)
+        self._ready_windows = ReadyWindowScheduler(
+            self.stage_work_store._scheduling_window_reader(),
+            lambda: self._daemon_owner()._accepted_snapshot()[1],
+            lambda: self._daemon_owner()._wake.set(),
         )
         initial_planners = self._scheduling.active_planners()
         configured_providers = tuple(config.agent_resource_providers or ())
@@ -1307,40 +1367,52 @@ class LocalDaemonExecution:
         self.capacity = _coordinator_capacity(config)
         self.coordinator = SQLiteCoordinatorAssignments(
             config.execution_database, self.capacity, _allow_initialize=False
-        )
+        , sqlite_policy=config.sqlite_policy)
         self.slurm_submissions = SlurmSubmissionProjection(
-            config.execution_database, _allow_initialize=False
+            config.execution_database, _allow_initialize=False,
+            sqlite_policy=config.sqlite_policy, schema_version=config.slurm_schema_version,
         )
+        self.slurm_operation_revision = 0
         self.slurm_assignments = SQLiteSlurmStageAssignments(
             config.execution_database,
             config.slurm_transfer_root,
             _allow_initialize=False,
+            sqlite_policy=config.sqlite_policy, schema_version=config.slurm_schema_version,
+            _on_terminal_operation=None if daemon is None else lambda op: daemon._status_changed.notify("operation:" + op),
         )
         self.journal = (
-            SQLiteAgentJournal(config.agent_journal, _allow_initialize=False)
+            SQLiteAgentJournal(config.agent_journal, _allow_initialize=False, sqlite_policy=config.sqlite_policy)
             if config.agent_root is not None
             else None
         )
-        self.stage_work_store._open_existing()
-        self.coordinator._open_existing()
-        self.slurm_submissions._open_existing()
-        self.slurm_assignments._open_existing()
-        if self.journal is not None:
-            self.journal._open_existing()
+        self._embedded_recovery = EmbeddedRecovery(self)
+        self.open_owner_stores()
+        self._bootstrap_settlement = SlurmBootstrapSettlement(
+            self.slurm_assignments, self.slurm_submissions,
+            lambda: self.config.connect_database(self.config.control_database),
+            self._recovery_retains_assignment,
+        )
+        if daemon is not None and config.slurm_profiles:
+            self._bootstrap_settlement.restore_action_fences()
+        self._bootstrap = SlurmBootstrapLifecycle(
+            settlement=self._bootstrap_settlement,
+            profile_for=self._slurm_profile,
+            authority_for=self._remote_authority,
+            accepted_time=lambda: self._daemon_owner()._accepted_snapshot()[0],
+            shared_roots=lambda: self.config.coordinator_shared_roots,
+            hold_publication=lambda identity: self._daemon_owner()._publication_guards.hold(identity),
+            finalize_result=self._slurm_finalize_record,
+        )
         self.supervisor = None
         if config.agent_root is not None:
             profile = config.resident_worker_launch_profile
             if profile is None or agent_id is None:
                 raise QueueServiceError("local agent binding is unavailable")
             self.supervisor = AgentProcessSupervisorClient(
-                config.agent_root, SupervisorLaunchConfiguration(agent_id, (profile,))
+                config.agent_root, SupervisorLaunchConfiguration(
+                    agent_id, (profile,), storage=config.storage,
+                )
             )
-        if not local_daemon_owner_stores_available(
-            self.config,
-            coordinator_id=self.coordinator_id,
-            agent_id=self.agent_id,
-        ):
-            raise QueueServiceError("retained daemon owner state is unavailable")
         # A new in-memory provider must never begin by advertising capacity that
         # a durable accepted/granted/running/unknown assignment might retain.
         # The agent journal is the only owner that has an exact provider claim;
@@ -1359,8 +1431,7 @@ class LocalDaemonExecution:
             agent_root is None
             or any(
                 not _ResidentAssignmentWorkspace(
-                    agent_root, assignment_id
-                ).has_request()
+                    agent_root, assignment_id, sqlite_policy=self.config.sqlite_policy, durable_files=self.config.durable_files).has_request()
                 for assignment_id in missing
             )
         ):
@@ -1375,10 +1446,15 @@ class LocalDaemonExecution:
                 )
             provider.restore_capacity_holding(command)
         self._launch_lock = Lock()
+        self._context_cache: ValidatedContextCache[ManagedLocalIntent] = ValidatedContextCache(max_entries=96)
+        self._cycle_context_revisions: dict[str, int] = {}
+        self._cycle_context_epochs: dict[str, tuple[str | None, str | None]] = {}
         self.local_profile_ready = True
         self._sync_slurm_agent_references()
         self._slurm_agent = (
-            AgentSlurmJobs(config.agent_root, config.slurm_profiles)
+            AgentSlurmJobs(config.agent_root, config.slurm_profiles, sqlite_policy=config.sqlite_policy,
+                           durable_files=config.durable_files, asynchronous_preparation=True,
+                           wake=lambda: self._daemon_owner()._wake.set())
             if config.agent_root is not None and config.slurm_profiles
             else None
         )
@@ -1388,23 +1464,95 @@ class LocalDaemonExecution:
         # executing.  These tasks are deliberately keyed by assignment ID:
         # assignment identity, rather than admission identity, is the durable
         # launch/result boundary.
+        self.cancelled_repair_workers = RecoveryWorkers(lambda: self._daemon_owner()._wake.set(), "loom-cancellation-repair")
+        self.recovery_workers = RecoveryWorkers(lambda: self._daemon_owner()._wake.set(), "loom-recovery")
+        self.admission_retry_workers = RecoveryWorkers(lambda: self._daemon_owner()._wake.set(), "loom-admission-retry")
+        self._offer_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="loom-local-offer")
+        self._local_capacity_generation = 0
+        self._pending_offer: tuple[tuple[str | None, str | None, int], Future[_LocalCapacityObservation]] | None = None
+        self._cycle_local_offer: _LocalCapacityObservation | None = None
+        self._observed_offer_epochs: tuple[str | None, str | None, int] | None = None
+        self._offer_retry = _RecoveryRetry()
+        self._owner_check_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="loom-owner-check")
+        self._pending_owner_check: tuple[tuple[str | None, str | None], Future[None]] | None = None
         self._local_assignment_workers = ThreadPoolExecutor(
             max_workers=max(2, config.cpu_capacity),
             thread_name_prefix="loom-local-assignment",
         )
+        self._pregrant_abort_workers = ThreadPoolExecutor(
+            max_workers=_PREGRANT_WORKERS, thread_name_prefix="loom-pregrant-abort",
+        )
+        self._pregrant_aborts: set[str] = set()
+        # Retention must progress even when every resident observer is occupied.
+        self._slurm_storage_workers = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="loom-slurm-storage",
+        )
+        from ._input_validation import InputValidationPool
+        from ._ready_preparation import ReadyPreparationPool
+        from ._completion_inbox import CompletionInbox
+        from ._scheduling_waits import SchedulingWaits
+        self._ready_continuations = CompletionInbox[str](lambda: self._daemon_owner()._wake.set())
+        self._completed_local_runs = CompletionInbox[str](lambda: self._daemon_owner()._wake.set())
+        self._ready_preparations = ReadyPreparationPool(
+            lambda: self._daemon_owner()._wake.set(), on_ready=self._ready_continuations.post,
+        )
+        self._scheduling_waits = SchedulingWaits()
+        self._full_offer_hosts: set[str] = set()
+        self._observed_ready: dict[str, AuthoritativeRunSnapshot] = {}
+        self.dispatch_observations = DispatchObservations(lambda: self._daemon_owner()._wake.set())
+        self.run_observations = RunObservations(lambda: self._daemon_owner()._wake.set(), self._event_observers.offer_audit)
+        self._input_validations = InputValidationPool(
+            lambda: self._daemon_owner()._wake.set(),
+        )
         self._local_assignment_futures: dict[str, Future[None]] = {}
+        self._local_preparing: dict[str, str] = {}
+        self._slurm_chunk_futures: dict[str, tuple[str, Future[int]]] = {}
+        self._slurm_storage_cursor = None
+        self._slurm_storage_progress = {}
+        self._slurm_storage_progress_lock = Lock()
+        self._slurm_storage_errors: dict[str, str] = {}
+        self._slurm_storage_failures: dict[str, Exception] = {}
+        self._slurm_storage_failed_publications: set[str] = set()
+        self._slurm_storage_retry_at: dict[str, float] = {}
+        self._slurm_storage_futures: dict[str, tuple[Future[None], _SlurmRetentionRequired | _SlurmPublicationRequired]] = {}
+        self._pending_remote_reservations: dict[str, dict[str, ManagedAssignment]] = {}
         self._pending_local_assignment_reconciliation: dict[str, str] = {}
+        self._local_assignment_retries: dict[str, _RecoveryRetry] = {}
         self._cycle_contexts: dict[
             str, tuple[ManagedLocalIntent, _ScopedCoordinatorAuthority]
         ] = {}
+        self._orchestration_after: dict[str, str] = {}
 
     def close(self) -> None:
         """Stop only assignment observers after their durable owners settle."""
 
+        self.dispatch_observations.close()
+        self.run_observations.close()
+        self.cancelled_repair_workers.close()
+        self.admission_retry_workers.close()
+        self.recovery_workers.close()
+        self._offer_worker.shutdown(wait=True, cancel_futures=True)
+        self._pending_offer = None
+        self._cycle_local_offer = None
+        self._owner_check_worker.shutdown(wait=True, cancel_futures=True)
+        self._pending_owner_check = None
+        self._input_validations.close()
+        self._ready_preparations.close()
+        if self._slurm_agent is not None:
+            self._slurm_agent.close()
+        self._pregrant_abort_workers.shutdown(wait=True)
+        self._pregrant_aborts.clear()
         self._local_assignment_workers.shutdown(wait=True)
+        self._slurm_storage_workers.shutdown(wait=True)
         self._local_assignment_futures.clear()
+        self._slurm_storage_futures.clear()
+        self._slurm_chunk_futures.clear()
         self._pending_local_assignment_reconciliation.clear()
-        self._cycle_contexts.clear()
+        self._local_assignment_retries.clear()
+        for identity in tuple(self._cycle_contexts):
+            self.discard_dispatch_context(identity, reason="shutdown")
+        self._cycle_context_epochs.clear()
+        self._cycle_context_revisions.clear()
 
     def shutdown_clean(self) -> None:
         """Use all local authoritative owners before retiring the supervisor."""
@@ -1438,6 +1586,7 @@ class LocalDaemonExecution:
         if retained is None:
             return None
         submission = self.slurm_submissions.find(operation_id)
+        _, agent_evidence = self.slurm_assignments.agent_evidence(retained.assignment.assignment_id)
         result: dict[str, PlainData] = {
             "assignment_id": retained.assignment.assignment_id,
             "agent_id": retained.assignment.agent_id,
@@ -1454,6 +1603,7 @@ class LocalDaemonExecution:
             if submission is None
             else submission.state.value,
             "submission_evidence": None if submission is None else submission.evidence,
+            "containment_diagnostic": None if agent_evidence is None else agent_evidence.get("containment_diagnostic"),
             "scheduler_state": None
             if submission is None
             else submission.scheduler_state,
@@ -1463,10 +1613,7 @@ class LocalDaemonExecution:
             "scheduler_observed_at": None
             if submission is None
             else submission.scheduler_observed_at,
-            "cancel_requested": self._run_cancellation_operation(
-                retained.assignment.run_uri
-            )
-            is not None,
+            "cancel_requested": self._attempt_cancel_requested(retained.assignment.run_uri, retained.assignment.attempt_id),
             "start_consumed": retained.start_consumed,
             "bootstrap_registered": retained.bootstrap_incarnation is not None,
             "input_ready": retained.input_ready,
@@ -1485,13 +1632,45 @@ class LocalDaemonExecution:
     def begin_cycle(self) -> None:
         """Observe completed exact assignment work before scheduling again."""
 
+        self._observed_ready.clear()
+        if self._action_resolution is not None:
+            # Live requests detach demands in their acceptance transaction.
+            # Startup repairs retained cancellations before workers resume.
+            self._action_resolution.discard_terminal_contexts()
+            self._daemon_owner()._result_verifications.reap()
+
+        self.reconcile_slurm_storage()
+        if self._slurm_agent is not None:
+            # IO completion is already bound to an exact retained assignment.
+            # Consuming it must not await a whole run's context/preparation turn.
+            for assignment_id in self._slurm_agent.completed_assignments():
+                record = self.slurm_assignments.read(assignment_id)
+                if record.state in {"reserved", "released"} or self._recovery_retains_assignment(assignment_id):
+                    continue
+                try:
+                    self._drive_local_slurm(record)
+                except Exception:
+                    # The normal run reconciliation owns error pacing and
+                    # diagnostics. Its durable outbox/command remains replayable.
+                    self._record_assignment_health(record.assignment.run_uri, "unavailable")
+        self._input_validations.retain(
+            lambda work_id: (
+                (record := self.stage_work_store.find_stage_work(work_id)) is not None
+                and record.scheduling_state is SchedulingProjectionState.READY
+            )
+        )
         for assignment_id, future in tuple(self._local_assignment_futures.items()):
             if not future.done():
                 continue
             self._local_assignment_futures.pop(assignment_id, None)
+            self._local_capacity_generation += 1
+            self._pregrant_aborts.discard(assignment_id)
+            for work_id, pending_id in tuple(self._local_preparing.items()):
+                if pending_id == assignment_id:
+                    self._local_preparing.pop(work_id, None)
             try:
                 future.result()
-            except Exception:
+            except Exception as error:
                 # The retained assignment is the replay identity; a failed
                 # observer must not disappear and permit replacement work.
                 run_uri = self._retained_local_assignment_run_uri(assignment_id)
@@ -1500,6 +1679,13 @@ class LocalDaemonExecution:
                         run_uri
                     )
                     self._record_assignment_health(run_uri, "unavailable")
+                    progress = self._local_recovery_progress(assignment_id, run_uri)
+                    fence = None if progress is None else progress[1]
+                    self._local_assignment_retries.setdefault(assignment_id, _RecoveryRetry()).failed(
+                        error, assignment_id=assignment_id,
+                        operation_id=None if fence is None else f"{assignment_id}:launch:{fence}",
+                        state=progress,
+                    )
             else:
                 run_uri = self._pending_local_assignment_reconciliation.get(
                     assignment_id
@@ -1509,27 +1695,88 @@ class LocalDaemonExecution:
                     self._pending_local_assignment_reconciliation.pop(
                         assignment_id, None
                     )
-        for assignment_id in tuple(self._pending_local_assignment_reconciliation):
+                    self._local_assignment_retries.pop(assignment_id, None)
+        for assignment_id, run_uri in tuple(self._pending_local_assignment_reconciliation.items()):
             if assignment_id in self._local_assignment_futures:
                 continue
-            future = self._local_assignment_workers.submit(
+            progress = self._local_recovery_progress(assignment_id, run_uri)
+            if not self._local_assignment_retries[assignment_id].ready(progress):
+                continue
+            executor = self._local_assignment_workers
+            if (progress is not None and progress[0] in _PREGRANT_CANCELLATION_STATES
+                and progress[1] is None and progress[2] is not None):
+                if len(self._pregrant_aborts) >= _PREGRANT_WORKERS:
+                    continue
+                executor = self._pregrant_abort_workers
+                self._pregrant_aborts.add(assignment_id)
+            future = executor.submit(
                 self._reconcile_exact_local_assignment, assignment_id
             )
-            daemon = self.daemon
-            if daemon is not None:
+            if self.daemon is not None:
 
-                def wake_daemon(
-                    _future: Future[None], target: LocalDaemon = daemon
-                ) -> None:
-                    # Failed replay already has a pending owner. Retry on the
-                    # normal poll so self-wakes cannot starve operator access
-                    # to the cycle lock; successful progress is still immediate.
-                    if _future.exception() is None:
-                        target._wake.set()
+                def resume_run(finished: Future[None], owner: str = run_uri) -> None:
+                    # Failed recovery already has a paced retry. Successful
+                    # recovery can release dependent work or settle the run.
+                    if finished.exception() is None:
+                        self._completed_local_runs.post(owner)
 
-                future.add_done_callback(wake_daemon)
+                future.add_done_callback(resume_run)
             self._local_assignment_futures[assignment_id] = future
-        self._cycle_contexts.clear()
+
+    def discard_dispatch_context(self, identity: str, *, reason: str) -> None:
+        context = self._cycle_contexts.pop(identity, None)
+        if context is not None and (timing := timing_for(context)) is not None:
+            timing.discard("retained", reason)
+        self._cycle_context_epochs.pop(identity, None)
+        self._cycle_context_revisions.pop(identity, None)
+
+    def continuation_context(
+        self, admission: LocalDaemonAdmission, epochs: tuple[str | None, str | None],
+    ) -> PreparedAdmissionContext | None:
+        identity = admission.admission_id
+        if self._cycle_context_revisions.get(identity) == admission.revision and self._cycle_context_epochs.get(identity) == epochs:
+            return self._cycle_contexts.get(identity)
+        return None
+
+    def retain_dispatch_contexts(
+        self, invalidated: set[str], epochs: tuple[str | None, str | None], bulk_runs: set[str],
+    ) -> None:
+        # A run step, requested dispatch observation, or stage preparation can
+        # resume on another turn. Keep its checked inputs and scoped binding
+        # until it finishes or its admission, policy, or owner is superseded.
+        continuing = (
+            bulk_runs
+            | self._ready_preparations.preparing_runs()
+            | self.run_observations.pending_runs()
+            | self.dispatch_observations.requested_runs()
+        ) - invalidated
+        for identity, (intent, _) in tuple(self._cycle_contexts.items()):
+            if intent.plan.run_uri in invalidated:
+                self.discard_dispatch_context(identity, reason="run_invalidated")
+            elif self._cycle_context_epochs.get(identity) != epochs:
+                self.discard_dispatch_context(identity, reason="epoch_changed")
+            elif intent.plan.run_uri not in continuing:
+                self.discard_dispatch_context(identity, reason="no_continuation")
+
+    def next_local_retry_at(self, now: float) -> float | None:
+        """Wake for a pending replay without rescheduling its running observer."""
+        return min(
+            (retry.retry_at for assignment_id, retry in self._local_assignment_retries.items()
+             if assignment_id not in self._local_assignment_futures and retry.retry_at > now),
+            default=None,
+        )
+
+    def _local_recovery_progress(
+        self, assignment_id: str, run_uri: str,
+    ) -> tuple[AssignmentState | None, str | None, str | None] | None:
+        try:
+            assert self.journal is not None
+            state = self.journal.find_state(assignment_id)
+            fence = None if state is None else self.journal.read_grant_fence(assignment_id)
+            return state, fence, self._run_cancellation_operation(run_uri)
+        except (ManagedLocalError, QueueServiceError, sqlite3.Error, OSError):
+            # An unavailable progress hint cannot discard the retained replay.
+            return None
 
     def _record_assignment_health(self, run_uri: str, health: str) -> None:
         daemon = self.daemon
@@ -1587,8 +1834,7 @@ class LocalDaemonExecution:
         if self._recovery_retains_assignment(assignment.assignment_id):
             return False
         workspace = _ResidentAssignmentWorkspace(
-            self.config.agent_root, assignment.assignment_id
-        )
+            self.config.agent_root, assignment.assignment_id, sqlite_policy=self.config.sqlite_policy, durable_files=self.config.durable_files)
         request = workspace.request()
         if (
             request.assignment_id != assignment.assignment_id
@@ -1630,7 +1876,46 @@ class LocalDaemonExecution:
             run_uri=assignment.run_uri,
             coordinator_id=self.coordinator_id,
             ordinary_mutation_frozen=self._ordinary_mutation_frozen,
+            on_grant=None if self._action_resolution is None else self._action_resolution.attach_fence,
         )
+        coordinator_state = self.coordinator.state(assignment.assignment_id)
+        journal_state = self.journal.find_state(assignment.assignment_id)
+        if (
+            coordinator_state in {"reserved", "bound", "accepted"}
+            and (journal_state is None or journal_state in _PREGRANT_CANCELLATION_STATES)
+            and (journal_state is None or self.journal.read_grant_fence(assignment.assignment_id) is None)
+            and self._run_cancellation_operation(assignment.run_uri) is not None
+            and self._install_run_cancellation_if_requested(
+                assignment.run_uri, scoped_authority, intent.plan.stage_order,
+                attempt_id=assignment.attempt_id,
+            )
+        ):
+            if journal_state is None:
+                self._settle_unjournaled_reservation(
+                    scoped_authority, assignment.run_uri, assignment.assignment_id,
+                    assignment.attempt_id, coordinator_state,
+                )
+                return True
+            try:
+                scoped_authority.unbind_prepared_attempt(
+                    assignment.run_uri, assignment_id=assignment.assignment_id,
+                    attempt_id=assignment.attempt_id,
+                )
+            except AuthorityStoreError:
+                # A grant can commit immediately before cancellation and lose
+                # its reply. Recover its original fence through the ordinary
+                # grant/replay path below. An effective epoch fences new work.
+                if journal_state is not AssignmentState.ACCEPTED:
+                    raise
+            else:
+                state = self.journal.cancel_pregrant(assignment.assignment_id, self.providers)
+                if state is AssignmentState.DECLINED:
+                    _release_revision(
+                        journal=self.journal, assignment=assignment, providers=self.providers,
+                        operation="declined", release=self.journal.release_declined,
+                    )
+                self.coordinator.cancellation_release_pregrant(assignment.assignment_id)
+                return True
         try:
             run_managed_local_assignment(
                 coordinator=self.coordinator,
@@ -1647,14 +1932,18 @@ class LocalDaemonExecution:
                         assignment.run_uri,
                         scoped_authority,
                         intent.plan.stage_order,
+                        attempt_id=assignment.attempt_id,
                     )
                 ),
                 decision_receipt=decision_receipt,
+                decision_revision=self._reserved_decision_revision(assignment),
                 agent_root=self.config.agent_root,
                 supervisor=self.supervisor,
                 resident_launch_profile=self.config.resident_worker_launch_profile,
-                suspend_requested=suspend_requested,
-            )
+                embedded_recovery=self._embedded_recovery,
+                suspend_requested=suspend_requested, durable_files=self.config.durable_files)
+        except PreparedAttemptBindRejected:
+            return True
         except ManagedLocalError:
             if not self._is_exact_retained_unknown(assignment.assignment_id):
                 raise
@@ -1664,6 +1953,12 @@ class LocalDaemonExecution:
     def resume_retained_local_work(self) -> None:
         """Join every local supervisor operation before daemon availability."""
 
+        if self._action_resolution is not None:
+            self._action_resolution.reconcile_cancellations()
+        embedded_agent = self.config.machine_id if self.agent_id is not None else None
+        for assignment in self.coordinator.prestart_remote_reservations(embedded_agent_id=embedded_agent):
+            if not self._remote_delivery_retained(assignment.assignment_id):
+                self._pending_remote_reservations.setdefault(assignment.run_uri, {})[assignment.assignment_id] = assignment
         if self.agent_id is None:
             return
         assert self.journal is not None
@@ -1743,9 +2038,10 @@ class LocalDaemonExecution:
         return self._scheduling.active_planners()["gpu"]
 
     def validate_fresh_intent(self, intent: ManagedLocalIntent) -> None:
-        """Reject a not-yet-admitted runtime record from another epoch."""
+        """Validate active scheduling and shared delivery before fresh admission."""
 
-        for placement in intent.placements.values():
+        running = {item.stage_name for item in intent.plan.stage_plans if item.action is PlanAction.RUN}
+        for stage_name, placement in intent.placements.items():
             for kind, descriptor in placement.planner_descriptors.items():
                 self._require_active_descriptor(kind, descriptor)
             for spec in placement.hard_constraints:
@@ -1773,6 +2069,36 @@ class LocalDaemonExecution:
                     raise QueueConflictError(
                         "managed runtime SLURM profile is not active"
                     )
+                admission = self.config.slurm_admission
+                if (
+                    stage_name in running
+                    and admission is not None
+                    and admission.max_reserved_gpus is not None
+                    and _slurm_requested_gpu_count(placement.resource_request) > admission.max_reserved_gpus
+                ):
+                    raise QueueConflictError("SLURM request exceeds GPU reservation budget")
+        if self.config.assignment_payload_root_id is None:
+            from ._shared_assignment import _AssignmentPayloadRootRequired
+            from .shared_execution import SHARED_EXECUTION_SCOPE, scope
+            local = self.config.resident_worker_launch_profile
+            local_descriptor = None if local is None else ResidentProfileDescriptor.from_dict(local.descriptor)
+            for stage in intent.pipeline.stages:
+                if stage.name not in running:
+                    continue
+                required = scope(stage.fingerprint_fields.get(SHARED_EXECUTION_SCOPE))
+                placement = intent.placements[stage.name]
+                if required is None or placement.route.kind is not ExecutionRouteKind.MANAGED_AGENT:
+                    continue
+                local_matches = (
+                    placement.target in (None, self.config.machine_id)
+                    and local_descriptor is not None
+                    and bool(local_descriptor.shared_roots)
+                    and _profile_satisfies_requirement(local_descriptor, intent.execution_requirements[stage.name])
+                    and all(local_descriptor.shared_roots.get(alias) == facts
+                        for alias, facts in cast(Mapping[str, PlainData], required["roots"]).items())
+                )
+                if not local_matches:
+                    raise _AssignmentPayloadRootRequired()
 
     def _require_active_descriptor(
         self, kind: str, descriptor: SchedulingComponentDescriptor
@@ -1792,38 +2118,77 @@ class LocalDaemonExecution:
         """Recheck retained owners before any new scheduling mutation."""
 
         try:
-            self.stage_work_store._open_existing()
-            self.coordinator._open_existing()
-            self.slurm_submissions._open_existing()
-            self.slurm_assignments._open_existing()
-            if self.journal is not None:
-                self.journal._open_existing()
-            if not local_daemon_owner_stores_available(
+            _require_local_daemon_owner_stores(
                 self.config,
                 coordinator_id=self.coordinator_id,
                 agent_id=self.agent_id,
-            ):
-                raise QueueServiceError("retained daemon owner state is unavailable")
+            )
         except Exception:
             raise QueueServiceError(
                 "retained daemon owner state is unavailable"
             ) from None
 
-    def _admission_context(
-        self, admission: LocalDaemonAdmission
-    ) -> tuple[ManagedLocalIntent, _ScopedCoordinatorAuthority]:
-        """Open and bind the exact retained execution context for one admission."""
+    def owner_stores_ready(self, epochs: tuple[str | None, str | None]) -> bool:
+        """Consume one checked generation or start one background validation."""
+        pending = self._pending_owner_check
+        if pending is not None:
+            prior_epochs, future = pending
+            if not future.done():
+                return False
+            self._pending_owner_check = None
+            if epochs == prior_epochs:
+                future.result()
+                return True
+        daemon = self._daemon_owner()
+        check = self._owner_check_worker.submit(self.open_owner_stores)
+        self._pending_owner_check = epochs, check
+        check.add_done_callback(lambda _: daemon._wake.set())
+        return False
 
-        self.open_owner_stores()
-        intent = load_managed_local_intent(
-            self.config,
-            admission.run_uri,
-            slurm_profiles=self._scheduling.available_slurm_profiles(),
-        )
-        if intent.digest != admission.intent_digest:
-            raise QueueConflictError(
-                "persisted managed-local plan or runtime changed after admission"
+    def load_context(self, admission: LocalDaemonAdmission) -> ManagedLocalIntent:
+        """Read and validate inputs without binding or mutating execution owners."""
+        from ._phase_timing import phase
+
+        with phase("execution_context_loading", operation_id=admission.authority_operation_id):
+            intent = load_managed_local_intent(
+                self.config,
+                admission.run_uri,
+                slurm_profiles=self._scheduling.available_slurm_profiles(),
+                cache=self._context_cache,
             )
+            if intent.digest != admission.intent_digest:
+                raise QueueConflictError(
+                    "persisted managed-local plan or runtime changed after admission"
+                )
+            return intent
+
+    def _admission_context(
+        self, admission: LocalDaemonAdmission,
+        *, prepared_intent: ManagedLocalIntent | None = None,
+    ) -> tuple[ManagedLocalIntent, _ScopedCoordinatorAuthority]:
+        """Bind validated inputs through the retained authority operation identity."""
+        self.open_owner_stores()
+        intent = self.load_context(admission) if prepared_intent is None else prepared_intent
+        return self._bind_admission_context(admission, intent)
+
+    def prepare_admission_context(
+        self, admission: LocalDaemonAdmission, epochs: tuple[str | None, str | None],
+    ) -> PreparedAdmissionContext:
+        """Load and bind one immutable admission without occupying the scheduler."""
+        daemon = self._daemon_owner()
+        lifetime = daemon._publication_guards
+        intent = self.load_context(admission)
+        self.open_owner_stores()
+        with lifetime.hold("admission-bind-" + admission.authority_operation_id):
+            with daemon._state_guard():
+                if (daemon._execution is not self or (daemon._epoch, daemon._scheduling_epoch) != epochs
+                    or daemon._stop.is_set() or daemon._admission(admission.admission_id).revision != admission.revision):
+                    raise CancelledError("admission preparation superseded before binding")
+            return self._bind_admission_context(admission, intent)
+
+    def _bind_admission_context(
+        self, admission: LocalDaemonAdmission, intent: ManagedLocalIntent,
+    ) -> PreparedAdmissionContext:
         authority = self._authority_store(admission.run_uri)
         receipt = authority.bind_coordinator_admission(
             admission.run_uri,
@@ -1843,11 +2208,12 @@ class LocalDaemonExecution:
             run_uri=admission.run_uri,
             coordinator_id=self.coordinator_id,
             ordinary_mutation_frozen=self._ordinary_mutation_frozen,
+            on_grant=None if self._action_resolution is None else self._action_resolution.attach_fence,
         )
         return intent, scoped_authority
 
     def validate_admission_retry(
-        self, admission: LocalDaemonAdmission
+        self, admission: LocalDaemonAdmission, *, resume_cancelled: bool = False
     ) -> AuthoritativeRunSnapshot:
         """Require available, released owners before recording retry intent."""
         from .coordinator_authority import ManagedAdmissionRetryAuthority
@@ -1864,7 +2230,8 @@ class LocalDaemonExecution:
                 "managed admission retry requires released assignments"
             )
         snapshot = authority.open_run(admission.run_uri)
-        if snapshot.status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+        allowed = {RunStatus.CANCELLED} if resume_cancelled else {RunStatus.FAILED, RunStatus.INTERRUPTED}
+        if snapshot.status not in allowed:
             raise QueueConflictError(
                 "managed admission retry requires failed authority state"
             )
@@ -1876,6 +2243,7 @@ class LocalDaemonExecution:
         *,
         operation_id: str,
         expected_revision: BackendRevision,
+        resume_cancelled: bool = False,
     ) -> None:
         from .coordinator_authority import ManagedAdmissionRetryAuthority
 
@@ -1900,114 +2268,19 @@ class LocalDaemonExecution:
             operation_id=operation_id,
             expected_revision=expected_revision,
             stage_names=intent.plan.stage_order,
+            **({"resume_cancelled": True, "cancellation_operation_id": admission.cancellation_operation_id}
+               if resume_cancelled else {}),
         )
 
     def reconcile_admission(
-        self, admission: LocalDaemonAdmission
+        self, admission: LocalDaemonAdmission,
+        *, prepared_intent: ManagedLocalIntent | None = None, prepared_context: PreparedAdmissionContext | None = None,
+        dispatch_work_id: str | None = None,
     ) -> LocalDaemonExecutionOutcome:
         """Reconcile one run into durable ready work without selecting capacity."""
+        return _run_progress.reconcile_admission(self, admission, prepared_intent=prepared_intent,
+                                                 prepared_context=prepared_context, dispatch_work_id=dispatch_work_id)
 
-        intent, scoped_authority = self._admission_context(admission)
-        self._cycle_contexts[admission.admission_id] = (intent, scoped_authority)
-        outcome = self._reconcile_admission(admission, intent, scoped_authority)
-        if outcome.state not in {
-            LocalDaemonAdmissionState.SUCCEEDED,
-            LocalDaemonAdmissionState.FAILED,
-            LocalDaemonAdmissionState.CANCELLED,
-        }:
-            return outcome
-        slurm_in_flight, slurm_diagnostic = self._reconcile_slurm_run(
-            admission.run_uri, scoped_authority
-        )
-        return self._settled_terminal_outcome(
-            admission.run_uri,
-            outcome,
-            slurm_in_flight=slurm_in_flight,
-            slurm_diagnostic=slurm_diagnostic,
-        )
-
-    def _reconcile_admission(
-        self,
-        admission: LocalDaemonAdmission,
-        intent: ManagedLocalIntent,
-        scoped_authority: _ScopedCoordinatorAuthority,
-    ) -> LocalDaemonExecutionOutcome:
-        if (
-            admission.cancellation_operation_id is not None
-            or self.cancellation_operation(admission.admission_id) is not None
-        ):
-            return self._cancel(admission, scoped_authority, intent.plan.stage_order)
-        self.admission_activated(admission.admission_id)
-
-        placements = dict(intent.placements)
-        orchestrator = RunOrchestrator(
-            authority=scoped_authority,
-            store=self.stage_work_store,
-            owner_id=self.coordinator_id,
-        )
-        if self.cancellation_operation(admission.admission_id) is not None:
-            return self._cancel(admission, scoped_authority, intent.plan.stage_order)
-        _decision_as_of, snapshot_time = self._daemon_owner()._accepted_snapshot()
-        snapshot = scoped_authority.open_run(admission.run_uri)
-        slurm_in_flight, slurm_diagnostic = self._reconcile_slurm_run(
-            admission.run_uri, scoped_authority
-        )
-        snapshot = scoped_authority.open_run(admission.run_uri)
-        terminal = self._terminal_outcome(
-            admission,
-            intent.plan,
-            snapshot,
-            scoped_authority,
-            continue_independent=intent.continue_independent,
-        )
-        if terminal is not None:
-            return terminal
-        orchestrator.reconcile(
-            admission_id=admission.admission_id,
-            plan=intent.plan,
-            authority_snapshot=snapshot,
-            placements=placements,
-            execution_requirements=intent.execution_requirements,
-            ready_at=snapshot_time,
-            run_priority=admission.run_priority,
-            enqueue_sequence=admission.enqueue_sequence,
-            controller_action=lambda stage_plan, readiness: (
-                self._apply_controller_action(
-                    scoped_authority,
-                    admission.run_uri,
-                    stage_plan,
-                    readiness,
-                    admission=admission,
-                )
-            ),
-        )
-        snapshot = scoped_authority.open_run(admission.run_uri)
-        slurm_in_flight, slurm_diagnostic = self._reconcile_slurm_run(
-            admission.run_uri, scoped_authority
-        )
-        snapshot = scoped_authority.open_run(admission.run_uri)
-        terminal = self._terminal_outcome(
-            admission,
-            intent.plan,
-            snapshot,
-            scoped_authority,
-            continue_independent=intent.continue_independent,
-        )
-        if terminal is not None:
-            return terminal
-        if slurm_in_flight or any(
-            stage.status in {StageStatus.SUBMITTED, StageStatus.RUNNING}
-            for stage in snapshot.stages
-        ):
-            return LocalDaemonExecutionOutcome(
-                LocalDaemonAdmissionState.ACTIVE,
-                slurm_diagnostic or "assignment execution remains in flight",
-            )
-        return LocalDaemonExecutionOutcome(
-            LocalDaemonAdmissionState.WAITING,
-            slurm_diagnostic
-            or "no dependency-ready stage currently has managed capacity",
-        )
 
     def _settled_terminal_outcome(
         self,
@@ -2018,214 +2291,21 @@ class LocalDaemonExecution:
         slurm_diagnostic: str | None,
     ) -> LocalDaemonExecutionOutcome:
         """Publish terminal truth only after ordinary assignment release settles."""
-
-        if slurm_in_flight:
-            return LocalDaemonExecutionOutcome(
-                LocalDaemonAdmissionState.ACTIVE,
-                slurm_diagnostic or "SLURM release remains durably in flight",
-            )
-        if any(
-            not self._recovery_retains_assignment(assignment_id)
-            for assignment_id, _state in self.coordinator.list_run_live_states(run_uri)
-        ):
-            return LocalDaemonExecutionOutcome(
-                LocalDaemonAdmissionState.ACTIVE,
-                "managed assignment release remains durably in flight",
-            )
-        return terminal
+        return _run_progress._settled_terminal_outcome(
+            self, run_uri, terminal, slurm_in_flight=slurm_in_flight,
+            slurm_diagnostic=slurm_diagnostic,
+        )
 
     def schedule_once(
-        self, admissions: Mapping[str, LocalDaemonAdmission]
-    ) -> tuple[str, LocalDaemonExecutionOutcome] | None:
+        self, admissions: Mapping[str, LocalDaemonAdmission], *,
+        deadline: float | None = None,
+        waiting_outcomes: dict[str, LocalDaemonExecutionOutcome] | None = None,
+    ) -> tuple[str, LocalDaemonExecutionOutcome] | ScanYield | None:
         """Select and durably start one assignment from the global ready window."""
-
-        if not admissions:
-            return None
-        with self._launch_lock:
-            decision_as_of, snapshot_time = self._daemon_owner()._accepted_snapshot()
-            window = self.stage_work_store.ready_window()
-            if not window:
-                return None
-            contexts = self._cycle_contexts
-            exhausted_admissions: set[str] = set()
-            for record in window:
-                admission = admissions.get(record.admission_id)
-                if admission is None or record.placement.route.kind not in {
-                    ExecutionRouteKind.MANAGED_AGENT,
-                    ExecutionRouteKind.SLURM,
-                }:
-                    continue
-                context = contexts.get(record.admission_id)
-                if context is None:
-                    continue
-                if (
-                    self.coordinator.run_active_assignment_count(admission.run_uri)
-                    >= context[0].max_parallel_stages
-                ):
-                    exhausted_admissions.add(record.admission_id)
-            remote_targets = self._remote_candidates()
-            local_candidate = (
-                self._candidate()
-                if self.agent_id is not None and self.local_profile_ready
-                else None
-            )
-            excluded_work: set[str] = set()
-            attempted_slurm: set[str] = set()
-            while True:
-                managed_records = tuple(
-                    record
-                    for record in window
-                    if record.stage_work_id not in excluded_work
-                    and record.admission_id in admissions
-                    and record.admission_id in contexts
-                    and record.admission_id not in exhausted_admissions
-                    and record.placement.route.kind is ExecutionRouteKind.MANAGED_AGENT
-                )
-                local_profile = (
-                    None
-                    if self.config.resident_worker_launch_profile is None
-                    else ResidentProfileDescriptor.from_dict(
-                        self.config.resident_worker_launch_profile.descriptor
-                    )
-                )
-                candidates = tuple(
-                    [
-                        local_candidate
-                        for _ in (0,)
-                        if local_candidate is not None
-                        and local_candidate.candidate_id not in remote_targets
-                        and local_profile is not None
-                        and any(
-                            _profile_satisfies_requirement(
-                                local_profile, record.execution_requirement
-                            )
-                            for record in managed_records
-                        )
-                    ]
-                    + [
-                        target[0]
-                        for _, target in sorted(remote_targets.items())
-                        if any(
-                            _profile_satisfies_requirement(
-                                target[1].profile, record.execution_requirement
-                            )
-                            for record in managed_records
-                        )
-                    ]
-                )
-                decision = self._scheduling.kernel(managed_records).decide(
-                    work=tuple(record.to_work_item() for record in managed_records),
-                    candidates=candidates,
-                    as_of=snapshot_time,
-                )
-                selected_id = (
-                    decision.stage_work_id
-                    if decision.state is PolicyDecisionState.SELECT
-                    else None
-                )
-                selected_index = next(
-                    (
-                        index
-                        for index, record in enumerate(window)
-                        if record.stage_work_id == selected_id
-                    ),
-                    len(window),
-                )
-                for record in window[: selected_index + 1]:
-                    if (
-                        record.stage_work_id in attempted_slurm
-                        or record.admission_id not in admissions
-                        or record.admission_id not in contexts
-                        or record.admission_id in exhausted_admissions
-                        or record.placement.route.kind is not ExecutionRouteKind.SLURM
-                    ):
-                        continue
-                    attempted_slurm.add(record.stage_work_id)
-                    admission = admissions[record.admission_id]
-                    intent, authority = contexts[record.admission_id]
-                    snapshot = authority.open_run(admission.run_uri)
-                    if not self._failure_policy_allows_new_work(intent, snapshot):
-                        exhausted_admissions.add(record.admission_id)
-                        continue
-                    outcome = self._dispatch_slurm_ready(
-                        admission=admission,
-                        intent=intent,
-                        authority=authority,
-                        snapshot=snapshot,
-                        stage_work_id=record.stage_work_id,
-                    )
-                    if (
-                        outcome is not None
-                        and outcome.state is LocalDaemonAdmissionState.ACTIVE
-                    ):
-                        return admission.admission_id, outcome
-                if selected_id is None:
-                    return None
-                record = _stage_work(self.stage_work_store, selected_id)
-                admission = admissions.get(record.admission_id)
-                if admission is None:
-                    excluded_work.add(record.stage_work_id)
-                    continue
-                intent, authority = contexts[record.admission_id]
-                snapshot = authority.open_run(admission.run_uri)
-                if not self._failure_policy_allows_new_work(intent, snapshot):
-                    exhausted_admissions.add(record.admission_id)
-                    continue
-                candidate_id = cast(str, decision.candidate_id)
-                remote_target = remote_targets.get(candidate_id)
-                local_profile = (
-                    None
-                    if self.config.resident_worker_launch_profile is None
-                    else ResidentProfileDescriptor.from_dict(
-                        self.config.resident_worker_launch_profile.descriptor
-                    )
-                )
-                selected_profile = (
-                    local_profile if remote_target is None else remote_target[1].profile
-                )
-                if selected_profile is None or not _profile_satisfies_requirement(
-                    selected_profile, record.execution_requirement
-                ):
-                    if remote_target is not None:
-                        del remote_targets[candidate_id]
-                    else:
-                        excluded_work.add(record.stage_work_id)
-                    continue
-                if remote_target is not None and not self._remote_eligible(
-                    intent=intent, snapshot=snapshot, record=record
-                ):
-                    del remote_targets[candidate_id]
-                    continue
-                try:
-                    started = self._execute(
-                        admission=admission,
-                        intent=intent,
-                        authority=authority,
-                        snapshot=snapshot,
-                        record=record,
-                        decision=decision,
-                        remote_targets={
-                            key: value[1] for key, value in remote_targets.items()
-                        },
-                        decision_as_of=decision_as_of,
-                        execution_started=lambda: None,
-                    )
-                except ManagedLocalError as exc:
-                    # The reserve operation is the final capacity and
-                    # max-parallel CAS.  A concurrent run-limit loser is
-                    # bypassed, while other offer/reservation failures end this
-                    # turn so an unresolved offer cannot be reinterpreted.
-                    if str(exc) == "run active-assignment limit reached":
-                        exhausted_admissions.add(record.admission_id)
-                        continue
-                    return None
-                if not started:
-                    excluded_work.add(record.stage_work_id)
-                    continue
-                return admission.admission_id, LocalDaemonExecutionOutcome(
-                    LocalDaemonAdmissionState.ACTIVE,
-                    "assignment was durably accepted",
-                )
+        return self._ready_windows.select(
+            admissions, lambda page: _run_progress._schedule_window(self, admissions, page, waiting_outcomes=waiting_outcomes),
+            deadline=deadline,
+        )
 
     def advance(self, admission: LocalDaemonAdmission) -> LocalDaemonExecutionOutcome:
         """Compatibility wrapper for one-admission embedded callers."""
@@ -2236,12 +2316,15 @@ class LocalDaemonExecution:
             LocalDaemonAdmissionState.WAITING,
         }:
             return outcome
-        scheduled = self.schedule_once({admission.admission_id: admission})
-        return outcome if scheduled is None else scheduled[1]
+        waiting = {admission.admission_id: outcome} if outcome.state is LocalDaemonAdmissionState.WAITING else {}
+        scheduled = self.schedule_once({admission.admission_id: admission}, waiting_outcomes=waiting)
+        return waiting.get(admission.admission_id, outcome) if scheduled is None or scheduled is ScanYield.MORE else scheduled[1]
 
     def _sync_slurm_agent_references(self) -> None:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             for record in self.slurm_assignments.list_unreleased():
+                if record.state == "reserved":
+                    continue
                 assignment = record.assignment
                 conn.execute(
                     "INSERT OR IGNORE INTO agent_coordinator_references(session_id, reference_kind, reference_id, resolved) "
@@ -2253,40 +2336,52 @@ class LocalDaemonExecution:
                     ),
                 )
 
-    def _slurm_task(self, record: SlurmStageRecord) -> dict[str, PlainData]:
-        sequence, _ = self.slurm_assignments.agent_evidence(
-            record.assignment.assignment_id
+    def _slurm_recoveries(
+        self, assignment_ids: tuple[str, ...],
+    ) -> dict[str, list[tuple[str, str, bool]]]:
+        """Read the recovery requests and their withholding decisions for one task page."""
+        with self.config.connect_database(self.config.control_database) as conn:
+            return read_recoveries(conn, assignment_ids)
+
+    def _slurm_task(
+        self, record: SlurmStageRecord | SlurmAgentTaskRecord, facts: TaskFacts | None = None,
+        submission: SlurmReadyStageSubmission | None = None,
+    ) -> dict[str, PlainData]:
+        profile = self._slurm_profile(
+            record.assignment.profile_id, record.assignment.profile_configuration_fingerprint,
         )
+        identity = record.assignment.assignment_id
+        if facts is None:
+            now = self._terminal_accepted_time() if record.terminal_observation is not None else None
+            facts = TaskFacts(
+                self._slurm_recoveries((identity,)).get(identity, ()),
+                self._attempt_cancel_requested(record.assignment.run_uri, record.assignment.attempt_id),
+                self._terminal_probe_due(record, now),
+            )
+            if profile.accounting_history is not None or facts.probe_due:
+                submission = self.slurm_submissions.find(record.assignment.operation_id)
+        history = self._slurm_history_from_submission(profile, submission)
         recovery_proof = None
-        with sqlite3.connect(self.config.control_database) as conn:
-            requests = conn.execute(
-                "SELECT request_json FROM recovery_operations WHERE state IN ('pending', 'evidence_confirmed')"
-            ).fetchall()
-        for row in requests:
-            value = json.loads(str(row[0]))
-            if value.get("assignment_id") == record.assignment.assignment_id:
-                request = RecoverUnknownAssignment.from_dict(value)
-                profile = self._slurm_profile(
-                    record.assignment.profile_id,
-                    record.assignment.profile_configuration_fingerprint,
-                )
-                if profile.containment_helper is not None:
-                    recovery_proof = self._slurm_recovery_proof(
-                        request, record, profile
-                    )
+        recovery_closed = False
+        for encoded, state, _ in facts.recoveries:
+            if state == "closed":
+                recovery_closed = True
+            elif profile.containment_helper is not None:
+                request = RecoverUnknownAssignment.from_dict(json.loads(encoded))
+                recovery_proof = self._slurm_recovery_proof(request, record, profile, history=history)
         return {
-            "result_identity": self.slurm_result_identity(record),
+            "terminal_result_probe": self._terminal_probe_from_submission(record, submission)
+            if facts.probe_due and recovery_proof is None and not recovery_closed else None,
+            "result_identity": None if recovery_closed else self.slurm_result_identity(record),
             "recovery_request": recovery_proof,
             "schema_version": 1,
             "assignment": record.assignment.to_dict(),
             "request": dict(record.request),
-            "expected_sequence": sequence,
-            "cancel_requested": self._run_cancellation_operation(
-                record.assignment.run_uri
-            )
-            is not None,
+            "expected_sequence": record.agent_sequence,
+            "cancel_requested": facts.cancelled and not self._bootstrap_settlement.needs_cancel_receipt(record),
             "job_id": record.job_id,
             "cluster": record.cluster,
+            "compute_release_requested": record.compute_release_requested,
             "release_requested": record.state
             in {"terminal", "logical_released", "rejected"},
             "containment_request": {
@@ -2301,25 +2396,29 @@ class LocalDaemonExecution:
                 "bootstrap_incarnation_id": record.bootstrap_incarnation,
                 "process_execution_id": record.process_execution_id,
                 "execution_fence": record.fence,
+                **history,
             },
         }
 
-    def slurm_agent_tasks(
-        self, agent_id: str, agent_root_id: str
-    ) -> tuple[dict[str, PlainData], ...]:
-        return tuple(
-            self._slurm_task(record)
-            for record in self.slurm_assignments.list_unreleased()
-            if (record.assignment.agent_id, record.assignment.agent_root_id)
-            == (agent_id, agent_root_id)
-            and (
-                not self._recovery_retains_assignment(record.assignment.assignment_id)
-                or self._slurm_task(record)["recovery_request"] is not None
-            )
-        )
+    @staticmethod
+    def _slurm_history_from_submission(
+        profile: SlurmReadyStageProfile, submission: SlurmReadyStageSubmission | None,
+    ) -> dict[str, PlainData]:
+        if profile.accounting_history is None:
+            return {}
+        identity = None if submission is None else submission.accounting_identity
+        return {"accounting_identity": None if identity is None else identity.to_dict()}
+
+    def slurm_agent_task_page(
+        self, agent_id: str, agent_root_id: str, *, cursor: str | None = None,
+    ) -> dict[str, PlainData]:
+        """Build outside coordinator ownership and recheck actionable inputs before returning."""
+        return read_task_page(self, agent_id, agent_root_id, cursor)
 
     def relay_slurm_result(
-        self, agent_id: str, agent_root_id: str, evidence: Mapping[str, PlainData]
+        self, agent_id: str, agent_root_id: str, evidence: Mapping[str, PlainData],
+        *, _defer_publication: bool = False, _publication: _SlurmPublicationRequired | None = None,
+        _defer_output: bool = False,
     ) -> Mapping[str, PlainData]:
         from ._slurm_result_transport import validate_identity
         from ._remote_stage_execution import _decode_chunk
@@ -2357,6 +2456,8 @@ class LocalDaemonExecution:
             )
             return {"accepted": True}
         if operation == "output":
+            if _defer_output:
+                return self._poll_slurm_output(record, evidence)
             received = self.slurm_assignments.write_output_chunk(
                 assignment_id,
                 record.bootstrap_incarnation,
@@ -2367,11 +2468,69 @@ class LocalDaemonExecution:
             )
             return {"received": received}
         if operation == "commit":
-            self._slurm_finalize_record(record, record.fence)
+            if record.publication_cancelled_at is not None:
+                raise QueueConflictError("SLURM publication was superseded by cancellation")
+            if record.publication_completed_at is not None:
+                return {"acknowledged": True}
+            self._slurm_finalize_record(record, record.fence, _defer_publication=_defer_publication, _publication=_publication)
             return {"acknowledged": True}
         raise QueueServiceError("SLURM result operation is invalid")
 
-    def slurm_result_identity(self, record: SlurmStageRecord) -> dict[str, PlainData]:
+    def _poll_slurm_output(self, record, evidence):
+        """Bounded chunk IO; durable received offsets own restart/replay."""
+        from ._remote_stage_execution import _decode_chunk
+
+        assignment_id = record.assignment.assignment_id
+        encoded = json.dumps(thaw_plain_data(evidence), sort_keys=True, separators=(",", ":"))
+        key = hashlib.sha256(encoded.encode()).hexdigest()
+        pending = self._slurm_chunk_futures.get(assignment_id)
+        reason = "output_transfer"
+        if pending is not None and pending[0] != key and pending[1].done():
+            del self._slurm_chunk_futures[assignment_id]
+            pending = None
+        if pending is None:
+            # Finished entries are disposable: replay can recover the same
+            # acknowledgement from durable offsets and exact published bytes.
+            for old, (_, future) in tuple(self._slurm_chunk_futures.items()):
+                if len(self._slurm_chunk_futures) < 8:
+                    break
+                if future.done():
+                    del self._slurm_chunk_futures[old]
+            if len(self._slurm_chunk_futures) >= 8 or self._slurm_storage_count() >= _SLURM_STORAGE_LIMIT:
+                reason = "storage_capacity"
+            else:
+                data = _decode_chunk(evidence.get("data"))
+
+                def write():
+                    with self._daemon_owner()._publication_guards.hold(assignment_id):
+                        return self.slurm_assignments.write_output_chunk(
+                            assignment_id, record.bootstrap_incarnation,
+                            str(evidence.get("transfer_id")), evidence.get("offset"), data,
+                            final=evidence.get("final"),
+                        )
+
+                future = self._slurm_storage_workers.submit(write)
+                self._slurm_chunk_futures[assignment_id] = pending = key, future
+                future.add_done_callback(lambda _: self._daemon_owner()._wake.set())
+        if pending is not None and pending[0] == key and pending[1].done():
+            try:
+                return {"received": pending[1].result()}
+            except Exception:
+                del self._slurm_chunk_futures[assignment_id]
+                raise
+        return {
+            "assignment_id": assignment_id, "identity": evidence["identity"],
+            "result_operation": "output", "transfer_id": evidence.get("transfer_id"),
+            "offset": evidence.get("offset"), "disposition": "pending",
+            "reason": reason, "retry_after_seconds": 0.05,
+        }
+
+    def _slurm_storage_count(self):
+        return len(self._slurm_storage_futures) + sum(
+            not future.done() for _, future in self._slurm_chunk_futures.values()
+        )
+
+    def slurm_result_identity(self, record: SlurmStageRecord | SlurmAgentTaskRecord) -> dict[str, PlainData]:
         return {
             "coordinator_id": self.coordinator_id,
             "assignment": record.assignment.to_dict(),
@@ -2380,16 +2539,23 @@ class LocalDaemonExecution:
         }
 
     def acknowledge_slurm_agent(
-        self, agent_id: str, agent_root_id: str, evidence: Mapping[str, PlainData]
+        self, agent_id: str, agent_root_id: str, evidence: Mapping[str, PlainData],
+        *, _defer_retention: bool = False, _retained: _SlurmRetentionRequired | None = None,
+        _defer_publication: bool = False, _publication: _SlurmPublicationRequired | None = None,
+        _defer_output: bool = False,
     ) -> Mapping[str, PlainData]:
         if "result_operation" in evidence:
-            if self._recovery_retains_assignment(str(evidence.get("assignment_id"))):
+            if self._daemon_owner()._recovery_fences_ordinary_terminal(str(evidence.get("assignment_id"))):
                 raise QueueConflictError(
                     "ordinary SLURM result is frozen by guarded recovery"
                 )
-            return self.relay_slurm_result(agent_id, agent_root_id, evidence)
+            return self.relay_slurm_result(
+                agent_id, agent_root_id, evidence,
+                _defer_publication=_defer_publication, _publication=_publication,
+                _defer_output=_defer_output,
+            )
         if (
-            set(evidence)
+            set(evidence) - {"containment_diagnostic", "terminal_result_probe"}
             != {
                 "schema_version",
                 "provider_released",
@@ -2404,13 +2570,20 @@ class LocalDaemonExecution:
             raise QueueServiceError("SLURM evidence version or fields are unsupported")
         if not isinstance(evidence.get("provider_released"), bool):
             raise QueueServiceError("SLURM provider release is invalid")
+        if "containment_diagnostic" in evidence and evidence["containment_diagnostic"] != "terminal_controller_record_retained":
+            raise QueueServiceError("SLURM containment diagnostic is invalid")
         for field in ("release", "recovery_evidence"):
             if evidence[field] is not None and not isinstance(evidence[field], Mapping):
                 raise QueueServiceError("SLURM containment evidence is invalid")
         if evidence["provider_released"] is True and evidence["release"] is None:
             raise QueueConflictError("SLURM provider release requires containment")
         assignment = SlurmStageAssignment.from_dict(evidence.get("assignment"))
-        record = self.slurm_assignments.read(assignment.assignment_id)
+        release = evidence.get("release")
+        record = (
+            self.slurm_assignments.read_agent_task(assignment.assignment_id)
+            if release is None
+            else self.slurm_assignments.read(assignment.assignment_id)
+        )
         if record.assignment != assignment or (
             assignment.agent_id,
             assignment.agent_root_id,
@@ -2419,11 +2592,22 @@ class LocalDaemonExecution:
         submission = SlurmReadyStageSubmission.from_dict(evidence.get("submission"))
         if submission.request.to_dict() != dict(record.request):
             raise QueueConflictError("SLURM evidence request conflicts")
+        probe = evidence.get("terminal_result_probe")
+        if isinstance(probe, Mapping):
+            probe = thaw_plain_data(probe)
+        if probe is not None:
+            from ._slurm_terminal_recovery import probe_request
+
+            if (not isinstance(probe, Mapping) or set(probe) != {"request", "state"}
+                or record.terminal_observation is None
+                or probe["request"] != probe_request(record.terminal_observation)
+                or probe["state"] not in ("missing", "available", "unavailable", "invalid")):
+                raise QueueConflictError("SLURM terminal result probe conflicts")
         sequence = evidence.get("sequence")
         if isinstance(sequence, bool) or not isinstance(sequence, int):
             raise QueueServiceError("SLURM evidence sequence is invalid")
-        release = evidence.get("release")
         if isinstance(release, Mapping):
+            assert isinstance(record, SlurmStageRecord)
             if self._recovery_retains_assignment(assignment.assignment_id):
                 raise QueueConflictError(
                     "ordinary SLURM release is frozen by guarded recovery"
@@ -2441,16 +2625,42 @@ class LocalDaemonExecution:
                     )
                 if (
                     record.state not in {"terminal", "logical_released", "released"}
-                    and self._run_cancellation_operation(assignment.run_uri) is None
+                    and not (record.publication_requested_at is not None and record.report is not None)
+                    and not self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id)
                 ):
                     raise QueueConflictError("SLURM live assignment cannot release")
+            if self._bootstrap_settlement.needs_cancel_receipt(record):
+                raise QueueConflictError("SLURM release awaits exact bootstrap authority receipt")
         self.slurm_assignments.accept_agent_evidence(
             assignment.assignment_id, sequence, evidence
         )
+        if isinstance(probe, Mapping):
+            self.slurm_assignments.record_terminal_probe(assignment.assignment_id, probe)
         # Exact replay completes a crash between durable acceptance and projection.
         self.slurm_submissions.acknowledge(submission)
+        if (submission.scheduler_source == "sacct"
+                and submission.scheduler_state in {"TIMEOUT", "FAILED", "CANCELLED", "COMPLETED"}
+                and self.daemon is not None):
+            policy = self.config.slurm_terminal_recovery
+            if policy is not None and policy.enabled and self._terminal_identity_candidate(record):
+                if record.terminal_observation is None:
+                    identity = self._terminal_identity_from_submission(record, submission)
+                    if identity is not None and self.daemon._sample_clock_health(wait_for_writer=False):
+                        # A fresh accepted time gives the worker the full existing grace period.
+                        now = self._terminal_accepted_time()
+                        if now is not None:
+                            self.slurm_assignments.observe_terminal_once(assignment.assignment_id, identity, now)
+                            self._completed_local_runs.post(assignment.run_uri)
+                elif isinstance(probe, Mapping) and record.terminal_observation["probe"] != probe:
+                    self._completed_local_runs.post(assignment.run_uri)
         capability = submission.capability
         if capability is not None:
+            profile = self._slurm_profile(assignment.profile_id, assignment.profile_configuration_fingerprint)
+            trusted_user = profile.job_private_file_provider.delivery_kind == "user_private_file_v1"
+            capability_policy = {
+                "delivery_kind": "user_private_file_v1",
+                "expires_at": capability.expires_at,
+            } if trusted_user else {}
             self.slurm_assignments.install_capability(
                 assignment.assignment_id,
                 operation_id=assignment.operation_id,
@@ -2458,6 +2668,7 @@ class LocalDaemonExecution:
                 profile_id=assignment.profile_id,
                 profile_descriptor=assignment.profile_descriptor,
                 verifier=capability.verifier,
+                **capability_policy,
             )
             if submission.state is ReadyStageState.SUBMITTING:
                 self.slurm_assignments.mark_submission_eligible(
@@ -2467,6 +2678,7 @@ class LocalDaemonExecution:
                     profile_id=assignment.profile_id,
                     profile_descriptor=assignment.profile_descriptor,
                     verifier=capability.verifier,
+                    **capability_policy,
                 )
         if submission.state is not ReadyStageState.INTENT and not (
             submission.job_id is None and record.job_id is not None
@@ -2477,9 +2689,18 @@ class LocalDaemonExecution:
                 job_id=submission.job_id,
                 cluster=submission.cluster,
             )
-        release = evidence.get("release")
         if isinstance(release, Mapping):
             record = self.slurm_assignments.read(assignment.assignment_id)
+            if (record.publication_requested_at is not None and record.publication_completed_at is None and record.publication_cancelled_at is None
+                and not self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id)):
+                # Containment has been checked above; publication still owns the
+                # scientific result, so physical release must not synthesize it.
+                if evidence.get("provider_released") is True:
+                    self.slurm_assignments.release_compute(assignment.assignment_id, sequence, evidence)
+                    return {"assignment_id": assignment.assignment_id, "sequence": sequence,
+                            "disposition": "pending", "reason": "output_publication",
+                            "retry_after_seconds": 5}
+                return {"sequence": sequence, "cancel_requested": False}
             if submission.state is ReadyStageState.REJECTED and release == {
                 "kind": "definite_rejection"
             }:
@@ -2498,7 +2719,7 @@ class LocalDaemonExecution:
                         "SLURM release lacks exact containment evidence"
                     )
                 if record.state not in {"terminal", "logical_released", "released"}:
-                    if self._run_cancellation_operation(assignment.run_uri) is None:
+                    if not self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id):
                         raise QueueConflictError("SLURM live assignment cannot release")
                     authority = self._remote_authority(assignment.run_uri)
                     if record.fence is None:
@@ -2531,28 +2752,287 @@ class LocalDaemonExecution:
                     expected=record.state,
                     next_state="logical_released",
                 )
+            if (record.publication_requested_at is not None and record.publication_completed_at is None
+                and self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id)):
+                assert record.fence is not None  # Publication requires an accepted execution fence.
+                self.slurm_assignments.cancel_publication(assignment.assignment_id, record.fence)
+                record = self.slurm_assignments.read(assignment.assignment_id)
             if evidence.get("provider_released") is True:
+                from ._shared_recovery import WIRE
+
+                # Accepted exact containment/revocation owns unfinished retention.
+                # Final release and cleanup still wait for the retained outcome.
+                if self.slurm_assignments.schema_version >= 5:
+                    self.slurm_assignments.release_compute(assignment.assignment_id, sequence, evidence)
+                if record.publication_cancelled_at is not None:
+                    pending = self._slurm_storage_futures.get(assignment.assignment_id)
+                    if pending is not None and isinstance(pending[1], _SlurmPublicationRequired):
+                        if not pending[0].done():
+                            return {"assignment_id": assignment.assignment_id, "sequence": sequence,
+                                    "disposition": "pending", "reason": "assignment_storage_busy",
+                                    "retry_after_seconds": 5}
+                        # Cancellation supersedes the result, not the running IO.
+                        # Settle it before release even when no recovery tree exists.
+                        del self._slurm_storage_futures[assignment.assignment_id]
+                    if assignment.assignment_id in self._slurm_storage_failed_publications:
+                        self._slurm_storage_failed_publications.discard(assignment.assignment_id)
+                        self._slurm_storage_failures.pop(assignment.assignment_id, None)
+                        self._slurm_storage_errors.pop(assignment.assignment_id, None)
+                        self._slurm_storage_retry_at.pop(assignment.assignment_id, None)
+                if (record.fence is not None and record.state != "released"
+                    and WIRE in record.delivery.worker_metadata):
+                    if _retained is not None:
+                        if not _retained.validates(self, record, evidence):
+                            raise QueueConflictError("SLURM recovery retention context changed")
+                        _retained.commit()
+                    else:
+                        retention = _SlurmRetentionRequired(self, record, evidence)
+                        if _defer_retention:
+                            raise retention
+                        retention.retain()
+                        retention.commit()
+                if (record.state != "released" and record.terminal_observation is not None
+                    and record.terminal_observation.get("phase") == "bootstrap"):
+                    # The provider has confirmed physical containment and revoked the
+                    # capability. An interrupted retry decision replays on this receipt.
+                    self._record_bootstrap_retry(record)
                 self.slurm_assignments.release(assignment.assignment_id)
-                with sqlite3.connect(self.config.control_database) as conn:
+                if record.state != "released" and self.daemon is not None:
+                    self._completed_local_runs.post(assignment.run_uri)
+                self._bootstrap_settlement.forget(assignment.assignment_id)
+                with self.config.connect_database(self.config.control_database) as conn:
                     conn.execute(
                         "UPDATE agent_coordinator_references SET resolved=1 WHERE reference_kind='assignment' AND reference_id=?",
                         (assignment.assignment_id,),
                     )
         return {
             "sequence": sequence,
-            "cancel_requested": self._run_cancellation_operation(assignment.run_uri)
-            is not None,
+            "cancel_requested": self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id)
+            and not self._bootstrap_settlement.needs_cancel_receipt(record),
         }
+
+    def _perform_slurm_storage(self, continuation):
+        key = continuation.record.assignment.assignment_id
+        started = datetime.now(timezone.utc).isoformat()
+        with self._slurm_storage_progress_lock:
+            self._slurm_storage_progress[key] = {
+                "started_at": started, "last_progress_at": started,
+                "phase": "verifying_publication" if isinstance(continuation, _SlurmPublicationRequired) else "sealing_recovery",
+            }
+        try:
+            if isinstance(continuation, _SlurmPublicationRequired):
+                continuation.prepare_guarded()
+            else:
+                continuation.retain_guarded()
+        except Exception:
+            with self._slurm_storage_progress_lock:
+                self._slurm_storage_progress[key] = {**self._slurm_storage_progress[key],
+                    "last_progress_at": datetime.now(timezone.utc).isoformat(), "phase": "failed"}
+            raise
+        with self._slurm_storage_progress_lock:
+            self._slurm_storage_progress[key] = {**self._slurm_storage_progress[key],
+                "last_progress_at": datetime.now(timezone.utc).isoformat(), "phase": "prepared"}
+
+    def slurm_storage_observations(self, records: Sequence[SlurmStorageFacts]) -> dict[str, PlainData]:
+        """Explain pending effects; process-local worker facts are not receipts."""
+        observations = []
+        for record in records:
+            key = record.assignment_id
+            pending = self._slurm_storage_futures.get(key)
+            failure = self._slurm_storage_errors.get(key)
+            retention = record.provider_released
+            publication = record.publication_requested_at is not None and record.publication_completed_at is None and record.publication_cancelled_at is None
+            state = ("retry_wait" if failure and self._slurm_storage_retry_at.get(key, 0) > monotonic()
+                     else "failed" if failure else "commit_pending" if pending and pending[0].done()
+                     else "running" if pending and pending[0].running() else "queued" if pending
+                     else "pending" if retention or publication else "idle")
+            with self._slurm_storage_progress_lock:
+                progress = dict(self._slurm_storage_progress.get(key, {}))
+            chunk = self._slurm_chunk_futures.get(key)
+            observations.append({
+                "assignment_id": key,
+                "result_transfer": {
+                    "state": "idle" if chunk is None else "received" if chunk[1].done() and chunk[1].exception() is None
+                    else "failed" if chunk[1].done() else "running" if chunk[1].running() else "queued",
+                    "worker_state_consistency": "process_local",
+                },
+                "compute": {"state": "released" if record.compute_released_at else "reserved",
+                            "released_at": record.compute_released_at},
+                "publication": {"state": "cancelled" if record.publication_cancelled_at else "applied" if record.publication_completed_at else
+                                state if record.publication_requested_at else "not_requested",
+                                "accepted_at": record.publication_requested_at,
+                                "completed_at": record.publication_completed_at},
+                "storage": {"state": state,
+                            "kind": ("publication" if isinstance(pending[1], _SlurmPublicationRequired)
+                                     else "recovery_retention") if pending else None,
+                            "worker_state_consistency": "process_local",
+                            "progress": progress or None,
+                            "accepted_evidence_at": record.agent_evidence_accepted_at,
+                            "retry_after_seconds": max(0, self._slurm_storage_retry_at.get(key, 0) - monotonic()),
+                            "last_error": failure},
+            })
+        return {"availability": "available", "assignments": observations}
+
+    def reconcile_slurm_storage(self):
+        """Advance durable effects even without a connected submit agent."""
+        records = self.slurm_assignments.pending_storage_page(after=self._slurm_storage_cursor)
+        for record in records:
+            assignment = record.assignment
+            self._slurm_storage_cursor = assignment.assignment_id
+            try:
+                _, retained_evidence = self.slurm_assignments.agent_evidence(assignment.assignment_id)
+                cancelled_release = (
+                    retained_evidence is not None
+                    and isinstance(retained_evidence.get("release"), Mapping)
+                    and self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id)
+                )
+                if cancelled_release:
+                    # Recover a crash after authority cancellation but before the
+                    # publication supersession marker, without an agent poll.
+                    evidence = retained_evidence
+                elif record.publication_requested_at is not None and record.publication_completed_at is None and record.publication_cancelled_at is None:
+                    evidence = {"assignment_id": assignment.assignment_id,
+                                "identity": self.slurm_result_identity(record), "result_operation": "commit"}
+                else:
+                    evidence = retained_evidence
+                    if evidence is None:
+                        continue
+                self.acknowledge_slurm_pending(assignment.agent_id, assignment.agent_root_id, evidence)
+            except Exception as error:
+                self._slurm_storage_errors[assignment.assignment_id] = str(error)
+        if len(records) < 32:
+            self._slurm_storage_cursor = None
+
+    def acknowledge_slurm_pending(self, agent_id, agent_root_id, evidence, *, _defer_output=False):
+        """Accept exact evidence and poll bounded storage without waiting on IO.
+
+        Called under the cycle lock by authenticated sessions or reconciliation
+        of previously retained evidence. Futures never own durable intent.
+        """
+        if self.slurm_assignments.schema_version < 5:
+            raise QueueServiceError("pending SLURM effects require execution schema 5")
+        publication = evidence.get("result_operation") == "commit"
+        if not publication and evidence.get("provider_released") is not True:
+            return self.acknowledge_slurm_agent(agent_id, agent_root_id, evidence, _defer_output=_defer_output)
+        assignment_id = (evidence.get("assignment_id") if publication
+                         else evidence.get("assignment", {}).get("assignment_id"))
+        pending = self._slurm_storage_futures.get(assignment_id)
+        completed = None
+        if pending is not None and pending[0].done():
+            try:
+                pending[0].result()
+            except Exception as error:
+                if isinstance(pending[1], _SlurmPublicationRequired):
+                    self._slurm_storage_failed_publications.add(assignment_id)
+                self._slurm_storage_failures[assignment_id] = error
+                self._slurm_storage_errors[assignment_id] = str(error)
+                self._slurm_storage_retry_at[assignment_id] = monotonic() + 5
+                del self._slurm_storage_futures[assignment_id]
+                pending = None
+            else:
+                completed = pending[1]
+        try:
+            reply = self.acknowledge_slurm_agent(
+                agent_id, agent_root_id, evidence,
+                _defer_retention=True, _defer_publication=True,
+                _retained=completed if isinstance(completed, _SlurmRetentionRequired) else None,
+                _publication=completed if isinstance(completed, _SlurmPublicationRequired) else None,
+            )
+        except (_SlurmRetentionRequired, _SlurmPublicationRequired) as continuation:
+            pending = self._slurm_storage_futures.get(assignment_id)
+            if pending is not None:
+                previous = pending[1]
+                if type(previous) is not type(continuation):
+                    identity = ({"identity": evidence["identity"], "result_operation": "commit"}
+                                if publication else {"sequence": evidence["sequence"]})
+                    return {"assignment_id": assignment_id, **identity, "disposition": "pending",
+                            "reason": "assignment_storage_busy", "retry_after_seconds": 5}
+                if (previous.record.assignment != continuation.record.assignment
+                    or previous.record.fence != continuation.record.fence
+                    or previous.record.delivery != continuation.record.delivery
+                    or previous.roots != continuation.roots
+                    or getattr(previous, "evidence", None) != getattr(continuation, "evidence", None)
+                    or previous.record.report != continuation.record.report):
+                    raise QueueConflictError("SLURM pending storage context changed")
+            reason = "output_publication" if publication else "recovery_retention"
+            if pending is None:
+                failure = self._slurm_storage_failures.get(assignment_id)
+                if failure is not None and not isinstance(failure, OSError):
+                    raise QueueConflictError(f"SLURM storage effect failed: {failure}") from failure
+                if monotonic() < self._slurm_storage_retry_at.get(assignment_id, 0):
+                    reason = "storage_retry"
+                elif self._slurm_storage_count() >= _SLURM_STORAGE_LIMIT:
+                    reason = "storage_capacity"
+                else:
+                    future = self._slurm_storage_workers.submit(
+                        self._perform_slurm_storage, continuation,
+                    )
+                    self._slurm_storage_futures[assignment_id] = (future, continuation)
+                    future.add_done_callback(lambda _: self._daemon_owner()._wake.set())
+            identity = ({"identity": evidence["identity"], "result_operation": "commit"}
+                        if publication else {"sequence": evidence["sequence"]})
+            return {"assignment_id": assignment_id, **identity, "disposition": "pending",
+                    "reason": reason, "retry_after_seconds": 5}
+        except Exception:
+            if isinstance(completed, _SlurmPublicationRequired):
+                # Promotion may succeed before a later durable commit fails.
+                # Replay from durable intent with fresh verification of the tree.
+                self._slurm_storage_futures.pop(assignment_id, None)
+            raise
+        if reply.get("disposition") == "pending":
+            return reply
+        if completed is not None:
+            self._slurm_storage_futures.pop(assignment_id, None)
+        with self._slurm_storage_progress_lock:
+            self._slurm_storage_progress.pop(assignment_id, None)
+        self._slurm_storage_failures.pop(assignment_id, None)
+        self._slurm_storage_retry_at.pop(assignment_id, None)
+        self._slurm_storage_errors.pop(assignment_id, None)
+        current = self.slurm_assignments.read(assignment_id)
+        return {**reply, "assignment_id": assignment_id, "disposition": "applied",
+                "result_committed": current.publication_completed_at is not None}
 
     def _drive_local_slurm(self, record: SlurmStageRecord) -> None:
         if self._slurm_agent is None or record.assignment.agent_id != self.agent_id:
             return
-        self._slurm_agent.step(
-            self._slurm_task(record),
-            lambda evidence: self.acknowledge_slurm_agent(
-                record.assignment.agent_id, record.assignment.agent_root_id, evidence
-            ),
-        )
+        identity = record.assignment.assignment_id
+        pending = self._slurm_storage_futures.get(identity)
+        retained = None
+        if pending is not None:
+            future, retained = pending
+            if not future.done():
+                return
+            # Completed tokens are disposable. A single replay can finish
+            # publication and then request recovery retention for this assignment.
+            del self._slurm_storage_futures[identity]
+            future.result()
+        try:
+            self._slurm_agent.step(
+                self._slurm_task(record),
+                lambda evidence: self.acknowledge_slurm_agent(
+                    record.assignment.agent_id, record.assignment.agent_root_id, evidence,
+                    _defer_retention=True, _defer_output=True,
+                    _retained=retained if isinstance(retained, _SlurmRetentionRequired) else None,
+                    _defer_publication=True,
+                    _publication=retained if isinstance(retained, _SlurmPublicationRequired) else None,
+                ),
+                # Completing storage verification is independent of scheduler
+                # progress. Do not drop the prepared effect behind a poll delay.
+                resume_storage=retained is not None,
+                allow_submission=retained is None,
+            )
+        except (_SlurmRetentionRequired, _SlurmPublicationRequired) as continuation:
+            # Embedded Slurm has no HTTP request thread to yield the cycle lock.
+            # Its durable unacknowledged receipt is retried after bounded worker
+            # verification/retention completes; no acknowledgement is released early.
+            if identity not in self._slurm_storage_futures and self._slurm_storage_count() < _SLURM_STORAGE_LIMIT:
+                future = self._slurm_storage_workers.submit(
+                    continuation.prepare_guarded if isinstance(continuation, _SlurmPublicationRequired)
+                    else continuation.retain_guarded,
+                )
+                self._slurm_storage_futures[identity] = (future, continuation)
+                future.add_done_callback(lambda _: self._daemon_owner()._wake.set())
+            return
 
     def _release_slurm_assignment(self, assignment_id: str) -> None:
         record = self.slurm_assignments.read(assignment_id)
@@ -2567,6 +3047,41 @@ class LocalDaemonExecution:
         self._drive_local_slurm(self.slurm_assignments.read(assignment_id))
         if self.slurm_assignments.read(assignment_id).state != "released":
             raise SlurmPlanningError("slurm_release_awaiting_acknowledgement")
+
+    def _reserved_decision_revision(self, assignment: ManagedAssignment | SlurmStageAssignment) -> BackendRevision:
+        work = self.stage_work_store.find_stage_work(assignment.stage_work_id)
+        if work is None:
+            raise QueueConflictError("reservation stage work is missing")
+        # An old reservation lacks its scheduling revision. Its immutable preparation
+        # revision is conservative: replay an accepted bind or requeue for a new decision.
+        if work.scheduling_diagnostics.get("assignment_id") != assignment.assignment_id:
+            return work.authority_revision
+        revision = work.scheduling_diagnostics.get("decision_revision")
+        return work.authority_revision if revision is None else BackendRevision.from_dict(revision)
+
+    def _bind_slurm_reservation(
+        self, authority: _ScopedCoordinatorAuthority, assignment: SlurmStageAssignment,
+        revision: BackendRevision,
+    ) -> bool:
+        try:
+            authority.bind_prepared_attempt(
+                assignment.run_uri, assignment_id=assignment.assignment_id,
+                attempt_id=assignment.attempt_id, expected_revision=revision,
+            )
+        except PreparedAttemptBindRejected:
+            self._release_unbound_slurm(assignment.assignment_id)
+            return False
+        self.slurm_assignments.advance(assignment.assignment_id, expected="reserved", next_state="bound")
+        return True
+
+    def _release_unbound_slurm(self, assignment_id: str) -> None:
+        # Pre-upgrade reservations may already own a session reference.
+        with self.config.connect_database(self.config.control_database) as conn:
+            conn.execute(
+                "UPDATE agent_coordinator_references SET resolved=1 "
+                "WHERE reference_kind='assignment' AND reference_id=?", (assignment_id,),
+            )
+        self.slurm_assignments.release_unbound(assignment_id)
 
     def _reject_slurm_assignment(
         self, record: SlurmStageRecord, authority: _ScopedCoordinatorAuthority
@@ -2585,17 +3100,42 @@ class LocalDaemonExecution:
         )
         self._release_slurm_assignment(record.assignment.assignment_id)
 
-    def _reconcile_slurm_run(
+    def _reconcile_slurm_steps(
         self,
         run_uri: str,
         authority: _ScopedCoordinatorAuthority,
-    ) -> tuple[bool, str | None]:
+    ) -> ObservationSteps[tuple[bool, str | None]]:
+        steps = self._slurm_record_steps(run_uri, authority)
+        pending_error: Exception | None = None
+        value = None
+        try:
+            while True:
+                # Attribute scheduler work to this phase and run each requested
+                # observation or guarded recovery on its original bounded worker.
+                with phase("coordinator.reconcile_slurm_run"):
+                    try:
+                        request = steps.send(value) if pending_error is None else steps.throw(pending_error)
+                    except StopIteration as settled:
+                        return settled.value
+                try:
+                    value = yield request
+                except Exception as error:
+                    pending_error = error
+                else:
+                    pending_error = None
+        finally:
+            steps.close()
+
+    def _slurm_record_steps(
+        self, run_uri: str, authority: _ScopedCoordinatorAuthority,
+    ) -> ObservationSteps[tuple[bool, str | None]]:
         if self._slurm_agent is not None and self.agent_id is not None:
-            self._slurm_agent.replay_pending(
-                lambda evidence: self.acknowledge_slurm_agent(
-                    cast(str, self.agent_id), cast(str, self.agent_id), evidence
-                )
-            )
+            agent_id = self.agent_id
+            # Replay can carry the final provider-release proof. Use the
+            # same retained storage worker as the authenticated session.
+            acknowledge = (self.acknowledge_slurm_pending if self.slurm_assignments.schema_version >= 5
+                           else self.acknowledge_slurm_agent)
+            self._slurm_agent.replay_pending(lambda evidence: acknowledge(agent_id, agent_id, evidence))
         records = self.slurm_assignments.list_run_unreleased(run_uri)
         if not records:
             return False, None
@@ -2605,9 +3145,33 @@ class LocalDaemonExecution:
             record = retained
             assignment_id = record.assignment.assignment_id
             if self._recovery_retains_assignment(assignment_id):
+                diagnostic = diagnostic or "slurm_guarded_recovery_pending"
                 continue
-            if self._reconcile_slurm_terminal_assignment(record, authority):
+            if record.state == "accepted" and record.bootstrap_incarnation is not None:
+                if (self._bootstrap_settlement.needs_cancel_receipt(record)
+                        and self._attempt_cancel_requested(run_uri, record.assignment.attempt_id)):
+                    yield partial(self._bootstrap_settlement.settle_cancel_binding, record, authority,
+                                  self._bootstrap_failure(record))
+                    record = self.slurm_assignments.read(assignment_id)
+                if self._bootstrap_settlement.needs_observation(assignment_id):
+                    yield partial(self._bootstrap_settlement.recover_grant, record, authority)
+                    record = self.slurm_assignments.read(assignment_id)
+                failure = self._bootstrap_failure(record)
+                if failure is not None:
+                    # The exact operation finishes its local projection on the worker
+                    # even if the scheduling slice is invalidated during the RPC.
+                    yield partial(self._bootstrap_settlement.claim_failure, record, authority, *failure)
+                    record = self.slurm_assignments.read(assignment_id)
+            if record.state == "bootstrap_failed":
+                self.slurm_assignments.advance(assignment_id, expected="bootstrap_failed", next_state="terminal")
                 record = self.slurm_assignments.read(assignment_id)
+            if record.state in {"granted", "running"} and record.report is not None and record.fence is not None:
+                snapshot = yield
+                if self.slurm_assignments.read(assignment_id) != record or self._recovery_retains_assignment(assignment_id):
+                    in_flight = True
+                    continue
+                if self._reconcile_slurm_terminal_assignment(record, authority, snapshot):
+                    record = self.slurm_assignments.read(assignment_id)
             if record.state in {"logical_released", "terminal", "rejected"}:
                 try:
                     if record.state == "rejected":
@@ -2626,25 +3190,207 @@ class LocalDaemonExecution:
                 diagnostic = diagnostic or "slurm_submission_conflict"
                 continue
             if record.state == "reserved":
-                authority.bind_prepared_attempt(
-                    record.assignment.run_uri,
-                    assignment_id=assignment_id,
-                    attempt_id=record.assignment.attempt_id,
-                )
-                self.slurm_assignments.advance(
-                    assignment_id, expected="reserved", next_state="bound"
-                )
+                if not self._bind_slurm_reservation(
+                    authority, record.assignment, self._reserved_decision_revision(record.assignment),
+                ):
+                    continue
+                self._sync_slurm_agent_references()
                 record = self.slurm_assignments.read(assignment_id)
             self._drive_local_slurm(record)
-            if self.slurm_assignments.read(assignment_id).state == "released":
+            record = self.slurm_assignments.read(assignment_id)
+            if record.state == "released":
                 continue
+            terminal_diagnostic = yield from self._terminal_without_report_steps(record)
+            diagnostic = diagnostic or terminal_diagnostic
             in_flight = True
         return in_flight, diagnostic
+
+    def _bootstrap_failure(self, record: SlurmStageRecord) -> tuple[LifecycleReason, str] | None:
+        policy = self.config.slurm_terminal_recovery
+        if policy is None or not policy.enabled:
+            return None
+        reason = self._bootstrap_settlement.failure_reason(record)
+        if reason is None:
+            return None
+        now = self._terminal_accepted_time()
+        return None if now is None else (reason, now)
+
+    def _claim_failed_slurm_bootstrap(
+        self, record: SlurmStageRecord, authority: _ScopedCoordinatorAuthority,
+    ) -> bool:
+        failure = self._bootstrap_failure(record)
+        return failure is not None and self._bootstrap_settlement.claim_failure(record, authority, *failure)
+
+    def _record_bootstrap_retry(self, record: SlurmStageRecord) -> None:
+        assignment = record.assignment
+        observation = record.terminal_observation
+        assert observation is not None
+        at = str(observation["first_observed_at"])
+        failure = ExecutionFailure(
+            schema_version=EXECUTION_FAILURE_SCHEMA_VERSION, run_uri=assignment.run_uri,
+            stage_name=assignment.stage_name, attempt=assignment.attempt, failed_at=at,
+            executor="slurm-bootstrap", failure_type="executor_infrastructure",
+            message="SLURM job ended before its worker was granted execution",
+            details={"assignment_id": assignment.assignment_id, "job_id": record.job_id},
+        )
+        self._record_terminal_retry(
+            self._authority_store(assignment.run_uri), run_uri=assignment.run_uri,
+            stage_name=assignment.stage_name, attempt=assignment.attempt,
+            status=StageStatus.FAILED, recorded_at=at, failure=failure,
+        )
+
+    def _terminal_accounting_identity(self, record: SlurmStageRecord | SlurmAgentTaskRecord) -> dict[str, PlainData] | None:
+        if not self._terminal_identity_candidate(record):
+            return None
+        return self._terminal_identity_from_submission(record, self.slurm_submissions.find(record.assignment.operation_id))
+
+    @staticmethod
+    def _terminal_identity_candidate(record: SlurmStageRecord | SlurmAgentTaskRecord) -> bool:
+        return (not record.report_present and record.state in {"granted", "running", "unknown"}
+                and record.start_consumed and record.fence is not None and record.bootstrap_incarnation is not None
+                and record.cluster is not None)
+
+    def _terminal_identity_from_submission(
+        self, record: SlurmStageRecord | SlurmAgentTaskRecord, submission: SlurmReadyStageSubmission | None,
+    ) -> dict[str, PlainData] | None:
+        if (submission is None or submission.scheduler_source != "sacct"
+            or submission.scheduler_state not in {"TIMEOUT", "FAILED", "CANCELLED", "COMPLETED"}
+            or submission.accounting_identity is None
+            or (submission.job_id, submission.cluster) != (record.job_id, record.cluster)):
+            return None
+        return {
+            "result": self.slurm_result_identity(record),
+            "accounting": submission.accounting_identity.to_dict(),
+            "scheduler_state": submission.scheduler_state,
+        }
+
+    def _terminal_accepted_time(self) -> str | None:
+        with self.config.connect_database(self.config.control_database) as conn:
+            return self._read_terminal_accepted_time(conn)
+
+    @staticmethod
+    def _read_terminal_accepted_time(conn: sqlite3.Connection) -> str | None:
+        state = dict(conn.execute(
+            "SELECT key, value FROM daemon_metadata WHERE key IN "
+            "('accepted_time_health', 'accepted_time_high_water')"
+        ))
+        return state.get("accepted_time_high_water") if state.get("accepted_time_health") == "healthy" else None
+
+    def _terminal_probe_due(self, record: SlurmStageRecord | SlurmAgentTaskRecord, now: str | None) -> bool:
+        policy = self.config.slurm_terminal_recovery
+        observation = record.terminal_observation
+        return bool(policy is not None and policy.enabled and observation is not None and now is not None
+                    and (parse_timestamp(now) - parse_timestamp(str(observation["first_observed_at"]))).total_seconds()
+                    >= policy.terminal_result_grace_seconds)
+
+    def _terminal_probe_from_submission(
+        self, record: SlurmStageRecord | SlurmAgentTaskRecord, submission: SlurmReadyStageSubmission | None,
+    ) -> dict[str, PlainData] | None:
+        from ._slurm_terminal_recovery import probe_request
+
+        observation = record.terminal_observation
+        if (observation is None or not self._terminal_identity_candidate(record)
+                or self._terminal_identity_from_submission(record, submission) != observation["identity"]):
+            return None
+        return probe_request(observation)
+
+    def _terminal_result_probe(self, record: SlurmStageRecord | SlurmAgentTaskRecord) -> dict[str, PlainData] | None:
+        if record.terminal_observation is None or not self._terminal_probe_due(record, self._terminal_accepted_time()):
+            return None
+        return self._terminal_probe_from_submission(record, self.slurm_submissions.find(record.assignment.operation_id))
+
+    def _reconcile_terminal_without_report(
+        self, record: SlurmStageRecord, authority: _ScopedCoordinatorAuthority,
+    ) -> str | None:
+        return _run_progress._drive_run_steps(self._terminal_without_report_steps(record), authority, record.assignment.run_uri)
+
+    def _terminal_without_report_steps(self, record: SlurmStageRecord) -> ObservationSteps[str | None]:
+        """Initiate the existing guarded owner from current report and accounting evidence."""
+        if self.config.slurm_terminal_recovery is None or not self.config.slurm_terminal_recovery.enabled:
+            return None
+        identity = self._terminal_accounting_identity(record)
+        if identity is None:
+            return None
+        now = self._terminal_accepted_time()
+        if now is None:
+            return "slurm_terminal_clock_unhealthy"
+        self.slurm_assignments.observe_terminal_once(record.assignment.assignment_id, identity, now)
+        record = self.slurm_assignments.read(record.assignment.assignment_id)
+        if self._terminal_result_probe(record) is None:
+            return "slurm_terminal_result_grace"
+        observation = record.terminal_observation
+        assert observation is not None
+        probe = observation["probe"]
+        if not isinstance(probe, Mapping):
+            return "slurm_terminal_result_inspection_pending"
+        if probe["state"] != "missing":
+            return "slurm_terminal_result_" + str(probe["state"])
+        assignment = record.assignment
+        recovery_id = "terminal-" + hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        with self.config.connect_database(self.config.control_database) as conn:
+            prior = conn.execute("SELECT state FROM recovery_operations WHERE recovery_id=?", (recovery_id,)).fetchone()
+        if prior is not None:
+            return "slurm_terminal_recovery_" + str(prior[0])
+        snapshot = yield
+        if (self.slurm_assignments.read(assignment.assignment_id) != record
+            or self._terminal_accounting_identity(record) != identity or self._terminal_result_probe(record) is None
+            or self._recovery_retains_assignment(assignment.assignment_id)):
+            return None
+        attempt = next((
+            attempt for stage in snapshot.stages if stage.stage_name == assignment.stage_name
+            for attempt in stage.attempts if attempt.attempt_id == assignment.attempt_id
+        ), None)
+        if attempt is None or attempt.status not in {StageStatus.SUBMITTED, StageStatus.RUNNING}:
+            return None
+        from ._slurm_start import intended_execution_id
+
+        request = RecoverUnknownAssignment(
+            recovery_id=recovery_id, run_uri=assignment.run_uri,
+            stage_name=assignment.stage_name, attempt=assignment.attempt,
+            stage_work_id=assignment.stage_work_id, assignment_id=assignment.assignment_id,
+            process_execution_id=record.process_execution_id or intended_execution_id(assignment.assignment_id, cast(str, record.bootstrap_incarnation)),
+            execution_fence=cast(str, record.fence),
+            target=SlurmRecoveryTarget(assignment.profile_id, assignment.operation_id, cast(str, record.cluster), cast(str, record.job_id), cast(str, record.bootstrap_incarnation)),
+            expected_state_version=attempt.revision.sequence,
+            requested_outcome="failed", consider_retry=False,
+            reason="Exact terminal Slurm accounting; result absent after grace period",
+        )
+        daemon = self._daemon_owner()
+        admission = daemon.admission_for_run_uri(assignment.run_uri)
+        from .local_daemon import _RecoveryNotAccepted
+
+        try:
+            yield daemon._scheduled_recovery(request, "loom:terminal-recovery", admission)
+        except _RecoveryNotAccepted:
+            return None
+        return "slurm_terminal_recovery_pending"
+
+    def settle_continuation(
+        self, admission: LocalDaemonAdmission, *, accepted_at: str,
+        observe_snapshot: _slurm_retry.ObserveRetrySnapshot | None = None,
+        admit_recovery: _slurm_retry.AdmitRetryRecovery | None = None,
+    ) -> ContinuationPending | ContinuationConflict | None:
+        """Collect provider evidence before verifying and freezing a target revision."""
+        unresolved = _slurm_retry.reconcile(
+            self, admission.run_uri, accepted_at=accepted_at,
+            observe_snapshot=observe_snapshot, admit_recovery=admit_recovery,
+        )
+        if unresolved is not None:
+            return unresolved
+        if admission.state in {LocalDaemonAdmissionState.FAILED, LocalDaemonAdmissionState.CANCELLED} and (
+            self.coordinator.list_run_live_states(admission.run_uri)
+            or self.local_assignment_reconciliation_pending(admission.run_uri)
+        ):
+            return ContinuationPending("waiting_for_assignment_release")
+        return None
 
     def _reconcile_slurm_terminal_assignment(
         self,
         record: SlurmStageRecord,
         authority: _ScopedCoordinatorAuthority,
+        snapshot: AuthoritativeRunSnapshot,
     ) -> bool:
         """Mirror exact authority terminal evidence before provider release.
 
@@ -2662,7 +3408,6 @@ class LocalDaemonExecution:
         fence = record.fence
         if report is None or fence is None:
             return False
-        snapshot = authority.open_run(record.assignment.run_uri)
         stage = next(
             (
                 item
@@ -2761,19 +3506,47 @@ class LocalDaemonExecution:
     ) -> bool:
         if isinstance(request.target, SlurmRecoveryTarget):
             record = cast(SlurmStageRecord, binding[0])
+            if request.recovery_id.startswith(_slurm_retry.PROVIDER_RECOVERY_PREFIX):
+                outcome = _slurm_retry.terminal_state(self, record)
+                if (record.report is not None or self._run_cancellation_operation(request.run_uri) is not None
+                    or outcome is None or request.reason != _slurm_retry.reason(outcome)):
+                    # A cancellation, changed accounting or late worker report
+                    # supersedes an uncommitted close. Replay a CAS that already
+                    # won before a coordinator crash using the journaled evidence.
+                    snapshot = self._authority_store(request.run_uri).open_run(request.run_uri)
+                    return any(
+                        item.attempt_id == record.assignment.attempt_id and item.reason is not None
+                        and item.reason.detail.get("recovery_id") == request.recovery_id
+                        for stage in snapshot.stages if stage.stage_name == request.stage_name
+                        for item in stage.attempts
+                    )
             if record.report is not None:
                 return False
             if record.state == "unknown":
                 return True
-            if record.state != "running":
+            prestart = (
+                record.state == "granted" and record.start_consumed
+                and record.bootstrap_incarnation is not None and record.fence is not None
+                and record.process_execution_id is None
+            )
+            if record.state != "running" and not prestart:
                 return False
             submission = self.slurm_submissions.find(record.assignment.operation_id)
             return submission is not None and (
-                submission.scheduler_source == "unavailable"
-                or submission.scheduler_state == "UNKNOWN"
+                (not prestart and (submission.scheduler_source == "unavailable"
+                                   or submission.scheduler_state == "UNKNOWN"))
+                or (
+                    submission.scheduler_source == "sacct"
+                    and submission.scheduler_state in _slurm_retry.GUARDED_TERMINAL_STATES
+                    # The submission owner validates and retains the accounting
+                    # incarnation. Eligibility alone never proves containment.
+                    and submission.accounting_identity is not None
+                    and (submission.job_id, submission.cluster)
+                    == (record.job_id, record.cluster)
+                )
             )
         if self._managed_target_is_remote(request.assignment_id):
-            with sqlite3.connect(self.config.control_database) as conn:
+            with self.config.connect_database(self.config.control_database) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     "SELECT state, report_json, session_id FROM remote_assignments "
@@ -2790,8 +3563,8 @@ class LocalDaemonExecution:
                 ) not in {"GRANTED", "RUNNING"}:
                     return False
                 offer = conn.execute(
-                    "SELECT expires_at FROM agent_offers "
-                    "WHERE session_id = ? AND current = 1",
+                    "SELECT MAX(expires_at) AS expires_at FROM agent_offers "
+                    "WHERE session_id = ?",
                     (str(row["session_id"]),),
                 ).fetchone()
             observed_at = (
@@ -2799,7 +3572,13 @@ class LocalDaemonExecution:
                 if self.daemon is None
                 else self._daemon_owner()._clock()  # noqa: SLF001
             )
-            return offer is not None and str(offer["expires_at"]) < observed_at
+            # Draining invalidates current offers without erasing their expiry.
+            # Require every retained offer to have expired before recovery.
+            return (
+                offer is not None
+                and offer["expires_at"] is not None
+                and str(offer["expires_at"]) < observed_at
+            )
         return self._is_exact_retained_unknown(request.assignment_id)
 
     def resolve_recovery_evidence(
@@ -2834,8 +3613,7 @@ class LocalDaemonExecution:
         assert self.supervisor is not None
         assignment = cast(ManagedAssignment, binding[0])
         workspace = _ResidentAssignmentWorkspace(
-            self.config.agent_root, assignment.assignment_id
-        )
+            self.config.agent_root, assignment.assignment_id, sqlite_policy=self.config.sqlite_policy, durable_files=self.config.durable_files)
         raw = workspace.supervisor_launch_json()
         if raw is None:
             return "unknown", None
@@ -2893,6 +3671,9 @@ class LocalDaemonExecution:
             if request.requested_outcome == "failed"
             else StageStatus.CANCELLED
         )
+        if (request.recovery_id.startswith(_slurm_retry.PROVIDER_RECOVERY_PREFIX)
+            and not self._recovery_binding_is_unknown(request, binding)):
+            return {"recovery_id": request.recovery_id, "state": "superseded", "evidence": "TARGET_STATE_CHANGED"}
         try:
             transition = authority.close_managed_attempt_fence(
                 run_uri,
@@ -2939,6 +3720,50 @@ class LocalDaemonExecution:
             "physical_ownership": "retained",
         }
 
+    def reconcile_closed_slurm_recovery(
+        self, request: RecoverUnknownAssignment, evidence: Mapping[str, PlainData]
+    ) -> None:
+        """Hand an exact recovery close to ordinary contained provider release.
+
+        The authority close remains the terminal fact; no worker report is
+        synthesized. Replays also run for admissions already marked failed.
+        Fresh release containment, credential revocation and recovery sealing
+        remain with the existing agent/coordinator acknowledgement protocol.
+        """
+        if not isinstance(request.target, SlurmRecoveryTarget):
+            raise QueueConflictError("SLURM recovery release requires a SLURM target")
+        binding = self._recovery_binding(request)
+        record = cast(SlurmStageRecord, binding[0])
+        if record.state == "released":
+            return
+        self._validate_persisted_recovery_evidence(request, binding, evidence)
+        snapshot = self._authority_store(request.run_uri).open_run(request.run_uri)
+        matches = [
+            attempt
+            for stage in snapshot.stages if stage.stage_name == request.stage_name
+            for attempt in stage.attempts
+            if attempt.attempt == request.attempt and attempt.attempt_id == binding[4]
+        ]
+        status = StageStatus.FAILED if request.requested_outcome == "failed" else StageStatus.CANCELLED
+        if len(matches) != 1:
+            raise QueueConflictError("SLURM recovery release authority identity conflicts")
+        current = matches[0]
+        reason = current.reason
+        if (
+            current.status is not status or reason is None
+            or reason.code != "operator.recovery_close"
+            or reason.detail.get("recovery_id") != request.recovery_id
+            or reason.detail.get("assignment_id") != request.assignment_id
+            or reason.detail.get("evidence") != evidence
+        ):
+            raise QueueConflictError("SLURM recovery did not win the exact authority close")
+        self.slurm_assignments.mark_terminal(request.assignment_id)
+        try:
+            self._release_slurm_assignment(request.assignment_id)
+        except SlurmPlanningError:
+            # A later cycle/agent acknowledgement finishes the same release.
+            return
+
     def _record_recovery_reliability(
         self,
         authority: Any,
@@ -2949,62 +3774,6 @@ class LocalDaemonExecution:
         status: StageStatus,
         recorded_at: str,
     ) -> RetryDecisionRecord:
-        store: RunReliabilityStore = _AuthorityReliabilityStore(authority)
-        intent = load_managed_local_intent(
-            self.config,
-            request.run_uri,
-            slurm_profiles=self._scheduling.available_slurm_profiles(),
-        )
-        record_resolved_reliability_policy_fact(
-            store,
-            run_uri=request.run_uri,
-            stage_name=stage_name,
-            attempt=attempt,
-            resolved_runtime=intent.runtime[stage_name],
-            recorded_at=recorded_at,
-        )
-        terminal_state = (
-            StageAttemptTransactionState.FAILED
-            if status is StageStatus.FAILED
-            else StageAttemptTransactionState.CANCELLED
-        )
-        transactions = tuple(
-            item
-            for item in store.list_stage_attempt_transactions(
-                request.run_uri, stage_name=stage_name
-            )
-            if item.attempt == attempt
-            and item.state
-            in {
-                StageAttemptTransactionState.FAILED,
-                StageAttemptTransactionState.CANCELLED,
-            }
-        )
-        if transactions and any(
-            item.state is not terminal_state for item in transactions
-        ):
-            raise QueueConflictError("recovery reliability transition conflicts")
-        if not transactions:
-            record_stage_reliability_transition(
-                store,
-                run_uri=request.run_uri,
-                stage_name=stage_name,
-                attempt=attempt,
-                state=terminal_state,
-                stage_status=status,
-                recorded_at=recorded_at,
-            )
-        decisions = tuple(
-            item
-            for item in store.list_retry_decisions(
-                request.run_uri, stage_name=stage_name
-            )
-            if item.status.attempt == attempt
-        )
-        if decisions:
-            if len(decisions) != 1:
-                raise QueueConflictError("recovery retry decision conflicts")
-            return decisions[0]
         failure = (
             None
             if status is StageStatus.CANCELLED
@@ -3021,20 +3790,84 @@ class LocalDaemonExecution:
                 details={"assignment_id": request.assignment_id},
             )
         )
+        return self._record_terminal_retry(
+            authority, run_uri=request.run_uri, stage_name=stage_name, attempt=attempt,
+            status=status, recorded_at=recorded_at, failure=failure,
+        )
+
+    def _record_terminal_retry(
+        self, authority: Any, *, run_uri: str, stage_name: str, attempt: int,
+        status: StageStatus, recorded_at: str, failure: ExecutionFailure | None,
+    ) -> RetryDecisionRecord:
+        store: RunReliabilityStore = _AuthorityReliabilityStore(authority)
+        run_status = authority.open_run(run_uri).status
+        intent = load_managed_local_intent(
+            self.config,
+            run_uri,
+            slurm_profiles=self._scheduling.available_slurm_profiles(),
+        )
+        record_resolved_reliability_policy_fact(
+            store,
+            run_uri=run_uri,
+            stage_name=stage_name,
+            attempt=attempt,
+            resolved_runtime=intent.runtime[stage_name],
+            recorded_at=recorded_at,
+        )
+        terminal_state = (
+            StageAttemptTransactionState.FAILED
+            if status is StageStatus.FAILED
+            else StageAttemptTransactionState.CANCELLED
+        )
+        transactions = tuple(
+            item
+            for item in store.list_stage_attempt_transactions(
+                run_uri, stage_name=stage_name
+            )
+            if item.attempt == attempt
+            and item.state
+            in {
+                StageAttemptTransactionState.FAILED,
+                StageAttemptTransactionState.CANCELLED,
+            }
+        )
+        if transactions and any(
+            item.state is not terminal_state for item in transactions
+        ):
+            raise QueueConflictError("recovery reliability transition conflicts")
+        if not transactions:
+            record_stage_reliability_transition(
+                store,
+                run_status=run_status, run_uri=run_uri,
+                stage_name=stage_name,
+                attempt=attempt,
+                state=terminal_state,
+                stage_status=status,
+                recorded_at=recorded_at,
+            )
+        decisions = tuple(
+            item
+            for item in store.list_retry_decisions(
+                run_uri, stage_name=stage_name
+            )
+            if item.status.attempt == attempt
+        )
+        if decisions:
+            if len(decisions) != 1:
+                raise QueueConflictError("recovery retry decision conflicts")
+            return decisions[0]
         decision = record_retry_decision_for_stage_result(
             store,
-            run_uri=request.run_uri,
+            run_status=run_status, run_uri=run_uri,
             stage_name=stage_name,
             attempt=attempt,
             stage_status=status,
             recorded_at=recorded_at,
             policy=_recovery_retry_policy(
-                authority, request.run_uri, stage_name, attempt
+                authority, run_uri, stage_name, attempt
             ),
             failure=failure,
         )
-        if decision is None:
-            raise QueueServiceError("recovery retry decision was not persisted")
         return decision
 
     def _recovery_binding(
@@ -3043,6 +3876,19 @@ class LocalDaemonExecution:
         if isinstance(request.target, SlurmRecoveryTarget):
             record = self.slurm_assignments.read(request.assignment_id)
             target = request.target
+            process_execution_id = record.process_execution_id
+            if (
+                process_execution_id is None
+                and record.state in {"granted", "terminal", "logical_released", "released"}
+                and record.start_consumed and record.bootstrap_incarnation is not None
+            ):
+                from ._slurm_start import intended_execution_id
+
+                # A grant identifies a possible execution, not evidence of a
+                # started process. Exact allocation containment still gates close.
+                process_execution_id = intended_execution_id(
+                    record.assignment.assignment_id, record.bootstrap_incarnation,
+                )
             if (
                 record.assignment.operation_id != target.submission_operation_id
                 or record.assignment.profile_id != target.profile_id
@@ -3050,7 +3896,7 @@ class LocalDaemonExecution:
                 or record.cluster != target.cluster_id
                 or record.bootstrap_incarnation != target.bootstrap_incarnation_id
                 or record.fence != request.execution_fence
-                or record.process_execution_id != request.process_execution_id
+                or process_execution_id != request.process_execution_id
             ):
                 raise QueueConflictError("SLURM recovery target identity conflicts")
             binding = (
@@ -3077,7 +3923,7 @@ class LocalDaemonExecution:
             raise QueueConflictError("managed recovery target identity conflicts")
         assignment = matches[0][0]
         if remote:
-            with sqlite3.connect(self.config.control_database) as conn:
+            with self.config.connect_database(self.config.control_database) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     "SELECT r.*, s.agent_id FROM remote_assignments r "
@@ -3085,6 +3931,12 @@ class LocalDaemonExecution:
                     "WHERE r.assignment_id = ?",
                     (request.assignment_id,),
                 ).fetchone()
+            process_execution_id = self._remote_process_execution_id(request.assignment_id)
+            if process_execution_id is None and row is not None and row["state"] == "GRANTED":
+                # The agent may lose startup acknowledgement before publishing
+                # its first event. Its root execution identity is deterministic;
+                # closing still requires the exact target-owned containment proof.
+                process_execution_id = f"{request.assignment_id}:root"
             if (
                 row is None
                 or str(row["agent_id"]) != target.agent_id
@@ -3095,8 +3947,7 @@ class LocalDaemonExecution:
                 or str(row["stage_name"]) != request.stage_name
                 or int(row["attempt"]) != request.attempt
                 or str(row["attempt_id"]) != assignment.attempt_id
-                or self._remote_process_execution_id(request.assignment_id)
-                != request.process_execution_id
+                or process_execution_id != request.process_execution_id
             ):
                 raise QueueConflictError("managed recovery target identity conflicts")
         elif (
@@ -3116,7 +3967,7 @@ class LocalDaemonExecution:
         return binding
 
     def _managed_target_is_remote(self, assignment_id: str) -> bool:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             return (
                 conn.execute(
                     "SELECT 1 FROM remote_assignments WHERE assignment_id = ?",
@@ -3126,7 +3977,7 @@ class LocalDaemonExecution:
             )
 
     def _remote_process_execution_id(self, assignment_id: str) -> str | None:
-        with sqlite3.connect(self.config.execution_database) as conn:
+        with self.config.connect_database(self.config.execution_database) as conn:
             row = conn.execute(
                 "SELECT payload_json FROM coordinator_events "
                 "WHERE assignment_id = ? AND sequence = 1",
@@ -3143,7 +3994,7 @@ class LocalDaemonExecution:
         return value if isinstance(value, str) else None
 
     def _remote_result_is_complete(self, assignment_id: str) -> bool:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT report_json FROM remote_assignments WHERE assignment_id = ?",
@@ -3182,7 +4033,7 @@ class LocalDaemonExecution:
             process_execution_id=request.process_execution_id,
         )
         encoded = json.dumps(control.value(), sort_keys=True, separators=(",", ":"))
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -3204,6 +4055,8 @@ class LocalDaemonExecution:
                     ),
                 )
                 conn.commit()
+                if self.daemon is not None:
+                    self.daemon._poll_waiters.notify(control.session_id)
                 return "pending", None
             retained = AgentAssignmentControl.from_value(
                 json.loads(str(row["request_json"]))
@@ -3263,15 +4116,18 @@ class LocalDaemonExecution:
             and evidence.get("execution_fence") == request.execution_fence
         )
 
-    @staticmethod
     def _slurm_recovery_proof(
+        self,
         request: RecoverUnknownAssignment,
-        record: SlurmStageRecord,
-        profile: SlurmReadyStageProfile,
+        record: SlurmStageRecord | SlurmAgentTaskRecord,
+        profile: SlurmReadyStageProfile, *, history: dict[str, PlainData] | None = None,
     ) -> dict[str, PlainData]:
         helper = profile.containment_helper
         if helper is None:
             raise QueueServiceError("SLURM containment helper is unavailable")
+        if history is None:
+            submission = self.slurm_submissions.find(record.assignment.operation_id) if profile.accounting_history is not None else None
+            history = self._slurm_history_from_submission(profile, submission)
         return {
             "assignment_id": record.assignment.assignment_id,
             "profile_id": record.assignment.profile_id,
@@ -3283,6 +4139,7 @@ class LocalDaemonExecution:
             "bootstrap_incarnation_id": record.bootstrap_incarnation,
             "process_execution_id": request.process_execution_id,
             "execution_fence": request.execution_fence,
+            **history,
         }
 
     def _validate_persisted_recovery_evidence(
@@ -3332,8 +4189,7 @@ class LocalDaemonExecution:
 
             assert self.config.agent_root is not None
             raw = _ResidentAssignmentWorkspace(
-                self.config.agent_root, request.assignment_id
-            ).supervisor_launch_json()
+                self.config.agent_root, request.assignment_id, sqlite_policy=self.config.sqlite_policy, durable_files=self.config.durable_files).supervisor_launch_json()
             if raw is None:
                 raise QueueConflictError(
                     "managed recovery launch evidence is unavailable"
@@ -3351,6 +4207,104 @@ class LocalDaemonExecution:
                     "persisted managed recovery evidence conflicts"
                 )
 
+    def _prepared_ready_request(
+        self, record: StageWorkRecord, snapshot: AuthoritativeRunSnapshot,
+        intent: ManagedLocalIntent, *, speculative: bool = False,
+    ) -> tuple[StageWorkerRequest | None, str | None]:
+        from functools import partial
+        from ._ready_preparation import prepare_ready_request
+        from loom.fingerprints import hash_mapping
+
+        runtime = _worker_runtime(intent, record.stage_name)
+        identity = hash_mapping({
+            "stage_work_id": record.stage_work_id, "attempt_id": record.attempt_id,
+            "plan_fingerprint": record.plan_fingerprint,
+            "bound_inputs": record.bound_inputs, "upstream_commits": record.upstream_commits,
+            "runtime": runtime._to_worker_metadata(),
+        })
+        prepare = partial(
+            prepare_ready_request, root=self.config.run_store_root,
+            record=record, snapshot=snapshot,
+            stage=intent.pipeline.get_stage(record.stage_name),
+            stage_plan=next(s for s in intent.plan.ordered_stage_plans if s.stage_name == record.stage_name),
+            fingerprint_context=intent.plan.fingerprint_context, runtime=runtime,
+            produced=_produced_outputs(snapshot),
+        )
+        gpu = record.placement.resource_request.entries.get("gpu")
+        key = record.run_uri, record.stage_name
+        try:
+            result, reason = self._ready_preparations.poll(
+                key, identity, prepare, work_id=record.stage_work_id, speculative=speculative,
+                attempt_id=record.attempt_id, admission_id=record.admission_id,
+                resource_class="gpu" if gpu is not None and gpu.amount > 0 else "cpu",
+            )
+        finally:
+            queued = self._ready_preparations.request_queued_ns(key, record.stage_work_id)
+            if queued is not None:
+                self._scheduling_waits.queued(record, queued)
+                context = self._cycle_contexts.get(record.admission_id)
+                if context is not None:
+                    self._scheduling_waits.context_progress(record, timing_for(context), "request_queued", queued)
+        if reason == "stage_preparation_capacity":
+            self._scheduling_waits.prequeue(record, "preparation_capacity")
+        elif reason == "stage_preparation_superseded":
+            self._scheduling_waits.prequeue(record, "preparation_owner_held")
+
+        if reason is not None and not speculative:
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "request_preparation")
+        return result, reason
+
+    def _record_reservation(self, record: StageWorkRecord, assignment_id: str, offer: str | None) -> None:
+        available = self._ready_preparations.request_available_ns(
+            (record.run_uri, record.stage_name), record.stage_work_id,
+        )
+        self._scheduling_waits.reserved(record, assignment_id, offer, available)
+
+    def _local_offer_timing(self) -> tuple[str, int] | None:
+        observed = self._cycle_local_offer
+        if observed is None:
+            return None
+        return (f"local:{self._local_capacity_generation}:{observed.sampled_at}",
+                int((observed.sampled_at + 30) * 1_000_000_000))
+
+    def _prepared_input_descriptors(self, record, worker_request):
+        from functools import partial
+        from loom.fingerprints import hash_mapping
+        from ._ready_preparation import describe_inputs
+        return self._ready_preparations.poll(
+            (record.run_uri, record.stage_name),
+            hash_mapping(worker_request.to_dict()), partial(describe_inputs, worker_request),
+            phase="input-descriptors",
+        )
+
+    @staticmethod
+    def _assignment_input_descriptors(assignment_id, inspected):
+        return tuple((replace(descriptor, transfer_id="input-" + hashlib.sha256(
+            (assignment_id + "\0" + descriptor.logical_name + "\0" + descriptor.artifact_id).encode()
+        ).hexdigest()), path) for descriptor, path in inspected)
+
+    def _prepared_recovery_predecessors(self, record, delivery):
+        from functools import partial
+        from loom.fingerprints import hash_mapping
+        from loom.serialization import freeze_plain_data
+        from ._ready_preparation import inspect_recovery_predecessors
+        from ._shared_recovery import WIRE
+
+        wire = delivery.worker_metadata.get(WIRE)
+        if wire is None or not wire["predecessors"]:
+            return True, None
+        references = tuple(freeze_plain_data(ref) for ref in wire["predecessors"])
+        roots = freeze_plain_data(self.config.coordinator_shared_roots)
+        # Binding is recomputed from current durable ownership each cycle.
+        # Assignment/offer IDs can change without changing these closures.
+        identity = hash_mapping({"attempt_id": record.attempt_id,
+                                 "predecessors": list(references), "roots": roots})
+        return self._ready_preparations.poll(
+            (record.run_uri, record.stage_name), identity,
+            partial(inspect_recovery_predecessors, references, roots),
+            phase="recovery-predecessors",
+        )
+
     def _dispatch_slurm_ready(
         self,
         *,
@@ -3360,26 +4314,15 @@ class LocalDaemonExecution:
         snapshot: AuthoritativeRunSnapshot,
         stage_work_id: str,
     ) -> LocalDaemonExecutionOutcome | None:
-        records = tuple(
-            sorted(
-                (
-                    record
-                    for record in self.stage_work_store.list_stage_work()
-                    if record.admission_id == admission.admission_id
-                    and record.stage_work_id == stage_work_id
-                    and record.scheduling_state is SchedulingProjectionState.READY
-                    and record.placement.route.kind is ExecutionRouteKind.SLURM
-                ),
-                key=lambda item: (
-                    item.ready_at,
-                    item.ready_order,
-                    item.stage_work_id,
-                ),
-            )
-        )
-        if not records:
+        epochs = self._cycle_context_epochs.get(admission.admission_id)
+        record = self.stage_work_store.find_stage_work(stage_work_id)
+        if (
+            record is None
+            or record.admission_id != admission.admission_id
+            or record.scheduling_state is not SchedulingProjectionState.READY
+            or record.placement.route.kind is not ExecutionRouteKind.SLURM
+        ):
             return None
-        record = records[0]
         profile = self._slurm_profile(
             cast(str, record.placement.route.profile_id),
             cast(
@@ -3387,18 +4330,7 @@ class LocalDaemonExecution:
                 record.placement.route.profile_configuration_fingerprint,
             ),
         )
-        operation_id = (
-            "slurm-op-"
-            + hashlib.sha256(
-                (
-                    admission.admission_id
-                    + "\0"
-                    + record.stage_work_id
-                    + "\0"
-                    + profile.configuration_fingerprint
-                ).encode()
-            ).hexdigest()
-        )
+        operation_id = _slurm_operation_id(record)
         assignment_id = (
             "slurm-assignment-"
             + hashlib.sha256(
@@ -3406,9 +4338,29 @@ class LocalDaemonExecution:
             ).hexdigest()
         )
         try:
+            # An expired offer must not trigger preparation/report IO while the
+            # agent is trying to reconnect through this same coordinator. This
+            # is only a preflight; select again below after worker validation.
+            from .shared_execution import staging_continuation_required
+
+            stage = intent.pipeline.get_stage(record.stage_name)
+            continuing = staging_continuation_required(stage.factory.target_path, stage.stage_config, stage.fingerprint_fields)
+            continuation_options = {"require_continuation": True} if continuing else {}
+            self._select_slurm_agent(profile, **continuation_options)
             if profile.result_storage is None:
                 raise QueueServiceError(
                     "SLURM requires qualified durable result storage"
+                )
+            budget = self.config.slurm_admission
+            requested_gpus = _slurm_requested_gpu_count(record.placement.resource_request)
+            if (requested_gpus and budget is not None and budget.max_reserved_gpus is not None
+                and self.slurm_assignments.gpu_budget_defers_new_operation(
+                    operation_id, requested_gpus, budget.max_reserved_gpus,
+                )):
+                # Advisory preparation preflight. reserve() remains the atomic
+                # admission owner and rechecks the same budget at commit.
+                raise SlurmAdmissionDeferred(
+                    "slurm_gpu_capacity_reserved", "SLURM GPU reservation budget is full",
                 )
             request = map_ready_stage(
                 _check_commands=False,
@@ -3419,41 +4371,10 @@ class LocalDaemonExecution:
                 run_uri=record.run_uri,
                 attempt_id=record.attempt_id,
             )
-            stage = intent.pipeline.get_stage(record.stage_name)
-            stage_plan = next(
-                item
-                for item in intent.plan.ordered_stage_plans
-                if item.stage_name == record.stage_name
-            )
-            raw_worker_request = self.run_store.read_stage_worker_request(
-                record.run_uri,
-                record.stage_name,
-                attempt=record.attempt,
-            )
-            worker_request = (
-                StageWorkerRequest.from_dict(raw_worker_request)
-                if raw_worker_request is not None
-                else prepare_stage_attempt(
-                    run_store=self.run_store,
-                    run_uri=record.run_uri,
-                    stage=stage,
-                    stage_plan=stage_plan,
-                    produced_outputs=_produced_outputs(snapshot),
-                    fingerprint_context=intent.plan.fingerprint_context,
-                    resolved_runtime=_worker_runtime(intent, record.stage_name),
-                    metadata={
-                        "managed_output_predecessor": next(
-                            (
-                                fact.latest_commit.commit_id
-                                for fact in snapshot.stages
-                                if fact.stage_name == record.stage_name
-                                and fact.latest_commit is not None
-                            ),
-                            None,
-                        ),
-                    },
-                )
-            )
+            self._scheduling_waits.prequeue(record, "unknown")
+            worker_request, preparation_reason = self._prepared_ready_request(record, snapshot, intent)
+            if worker_request is None:
+                return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, preparation_reason)
             if (
                 worker_request.run_uri != record.run_uri
                 or worker_request.stage_name != record.stage_name
@@ -3465,7 +4386,7 @@ class LocalDaemonExecution:
                 worker_request.resolved_runtime,
                 _worker_runtime(intent, record.stage_name),
             )
-            owner_id, owner_root_id = self._select_slurm_agent(profile)
+            owner_id, owner_root_id = self._select_slurm_agent(profile, **continuation_options)
             assignment = SlurmStageAssignment(
                 agent_id=owner_id,
                 agent_root_id=owner_root_id,
@@ -3481,34 +4402,65 @@ class LocalDaemonExecution:
                 profile_configuration_fingerprint=profile.configuration_fingerprint,
                 request_digest=request.digest,
             )
-            remote_inputs: list[_RemoteArtifact] = []
-            input_paths: dict[str, Path] = {}
-            total_bytes = 0
-            for logical_name, ref in sorted(worker_request.inputs.items()):
-                transfer_id = (
-                    "input-"
-                    + hashlib.sha256(
-                        (
-                            assignment.assignment_id
-                            + "\0"
-                            + logical_name
-                            + "\0"
-                            + ref.artifact_id
-                        ).encode()
-                    ).hexdigest()
-                )
-                descriptor, source = _RemoteArtifact.from_local_ref(
-                    transfer_id=transfer_id,
-                    logical_name=logical_name,
-                    ref=ref,
-                )
-                total_bytes += descriptor.size_bytes
-                if total_bytes > MAX_TRANSFER_BYTES:
-                    raise QueueServiceError(
-                        "SLURM assignment inputs exceed the configured bound"
+            from .submitted_execution import assignment_binding
+            from ._submitted_container_policy import SubmittedContainerPolicy
+            from .shared_execution import assignment_scope
+            from loom.fingerprints import hash_mapping
+
+            fingerprint = cast(StageFingerprintRecord, worker_request.fingerprint).to_dict()
+            submitted = assignment_binding(fingerprint)
+            if submitted is not None:
+                if profile.submitted_container_policy is None:
+                    raise QueueConflictError("SLURM profile has no submitted container policy")
+                policy = SubmittedContainerPolicy.from_dict(profile.submitted_container_policy)
+                if policy.capability != submitted[1] and not policy.capability.permits(submitted[1]):
+                    raise QueueConflictError("SLURM profile does not authorize the submitted capability")
+                policy.capability.require_execution(submitted[0])
+                scope = assignment_scope(fingerprint)
+                if scope is None:
+                    raise QueueConflictError("submitted SLURM work requires shared execution")
+                inspection_identity = {
+                    "attempt_id": record.attempt_id,
+                    "profile_fingerprint": profile.configuration_fingerprint,
+                    "worker_request": worker_request.to_dict(),
+                }
+
+                def poll_inspection():
+                    validation = self._input_validations.poll(
+                        record.stage_work_id, inspection_identity,
+                        scope, self.config.coordinator_shared_roots,
                     )
+                    if validation.reason is None:
+                        self._input_validations.discard(record.stage_work_id)
+                    return validation, validation.reason
+
+                _, validation_reason = self._ready_preparations.poll_observation(
+                    (record.run_uri, record.stage_name),
+                    hash_mapping({
+                        "identity": inspection_identity, "scope": scope,
+                        "roots": self.config.coordinator_shared_roots,
+                    }),
+                    poll_inspection, phase="input-inspection",
+                )
+                if validation_reason is not None:
+                    self._scheduling_waits.record(record.run_uri, record.stage_name, "request_preparation")
+                    return LocalDaemonExecutionOutcome(
+                        LocalDaemonAdmissionState.WAITING, validation_reason,
+                    )
+            inspected, preparation_reason = self._prepared_input_descriptors(record, worker_request)
+            if inspected is None:
+                self._scheduling_waits.record(record.run_uri, record.stage_name, "request_preparation")
+                return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, preparation_reason)
+            remote_inputs = []
+            input_paths = {}
+            from loom.pipeline.stores.shared_artifacts import binding
+            for descriptor, source in self._assignment_input_descriptors(assignment.assignment_id, inspected):
+                shared_input = binding(descriptor.metadata) is not None
+                if shared_input and submitted is None:
+                    raise QueueServiceError("SLURM shared inputs require submitted container storage policy")
                 remote_inputs.append(descriptor)
-                input_paths[transfer_id] = source
+                if not shared_input:
+                    input_paths[descriptor.transfer_id] = source
             delivery = SlurmStageDelivery.from_worker_request(
                 assignment=assignment,
                 worker_request=worker_request,
@@ -3518,6 +4470,21 @@ class LocalDaemonExecution:
                 inputs=tuple(remote_inputs),
                 declared_outputs=tuple(sorted(stage.outputs)),
             )
+            from ._shared_recovery import bind_provider_delivery
+
+            with self._daemon_owner()._connection() as conn:
+                delivery = bind_provider_delivery(
+                    delivery, conn, assignment.run_uri, self.config.coordinator_shared_roots,
+                    agent_id=assignment.agent_id, slurm_assignments=self.slurm_assignments,
+                    embedded=self._embedded_recovery,
+                    verify_trees=False,
+                    cancelled_attempts=_cancelled_stage_attempts(snapshot, record.stage_name),
+                )
+            verified, preparation_reason = self._prepared_recovery_predecessors(record, delivery)
+            if verified is None:
+                self._scheduling_waits.record(record.run_uri, record.stage_name, "request_preparation")
+                return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, preparation_reason)
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "reservation")
             self.slurm_assignments.reserve(
                 assignment,
                 request_json=request.to_dict(),
@@ -3526,24 +4493,42 @@ class LocalDaemonExecution:
                 issuer_epoch=self.coordinator_epoch,
                 max_parallel_stages=intent.max_parallel_stages,
                 max_profile_outstanding=profile.max_outstanding,
+                _reservation_transaction=lambda: self._reservation_transaction(
+                    record, epochs, slurm_operation_id=assignment.operation_id,
+                ),
+                decision_revision=snapshot.revision,
+                requested_gpu_count=_slurm_requested_gpu_count(record.placement.resource_request),
+                max_reserved_gpus=(
+                    None if self.config.slurm_admission is None
+                    else self.config.slurm_admission.max_reserved_gpus
+                ),
             )
+            self._record_reservation(record, assignment_id, None)
+            self._input_validations.discard(record.stage_work_id)
+            if not self._bind_slurm_reservation(authority, assignment, snapshot.revision):
+                self._refresh_rejected_decision(admission)
+                return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, "scheduling_decision_changed")
             self._sync_slurm_agent_references()
-            authority.bind_prepared_attempt(
-                record.run_uri,
-                assignment_id=assignment_id,
-                attempt_id=record.attempt_id,
-            )
-            self.slurm_assignments.advance(
-                assignment_id, expected="reserved", next_state="bound"
-            )
+            self._ready_preparations.discard((record.run_uri, record.stage_name))
             self._drive_local_slurm(self.slurm_assignments.read(assignment_id))
             submission = self.slurm_submissions.find(operation_id)
+        except _ReservationBusy:
+            return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, "reservation_store_busy")
+        except SlurmAdmissionDeferred as exc:
+            if exc.code == "slurm_gpu_capacity_reserved":
+                self._scheduling_waits.prequeue(record, "slurm_gpu_capacity")
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "reservation")
+            return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.WAITING, exc.code)
         except SlurmResourceMappingError:
+            self._scheduling_waits.prequeue(record, "no_eligible_offer")
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "host_eligibility")
             return LocalDaemonExecutionOutcome(
                 LocalDaemonAdmissionState.WAITING,
                 "slurm_route_unmappable",
             )
         except SlurmPlanningError as exc:
+            self._scheduling_waits.prequeue(record, "capacity_unknown")
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "host_eligibility")
             diagnostic = str(exc)
             return LocalDaemonExecutionOutcome(
                 LocalDaemonAdmissionState.WAITING,
@@ -3586,7 +4571,7 @@ class LocalDaemonExecution:
             ),
         )
 
-    def _select_slurm_agent(self, profile: SlurmReadyStageProfile) -> tuple[str, str]:
+    def _select_slurm_agent(self, profile: SlurmReadyStageProfile, *, require_continuation: bool = False) -> tuple[str, str]:
         if (
             self.agent_id is not None
             and self._slurm_agent is not None
@@ -3601,13 +4586,15 @@ class LocalDaemonExecution:
             if self.daemon is None
             else self.daemon._agent_policy
         )
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             rows = conn.execute(
-                "SELECT s.agent_id, s.agent_root_id, o.offer_json FROM agent_sessions s JOIN agent_offers o ON o.session_id=s.session_id "
+                "SELECT s.agent_id, s.agent_root_id, o.offer_json, s.capabilities_json FROM agent_sessions s JOIN agent_offers o ON o.session_id=s.session_id "
                 "WHERE s.state='ACTIVE' AND s.policy_revision=? AND o.current=1 AND o.coordinator_epoch=? AND o.expires_at>=? ORDER BY s.agent_id",
                 (policy.revision, self.coordinator_epoch, utc_timestamp()),
             ).fetchall()
-        for agent_id, root_id, raw in rows:
+        for agent_id, root_id, raw, capabilities in rows:
+            if require_continuation and STAGING_CONTINUATION_CAPABILITY not in json.loads(capabilities):
+                continue
             offer = AgentOffer.from_value(json.loads(raw))
             if (
                 profile.profile_id,
@@ -3745,6 +4732,15 @@ class LocalDaemonExecution:
     ) -> _CoordinatorReloadPlan:
         """Build the complete replacement epoch before any durable mutation."""
 
+        if replacement.slurm_schema_version != self.slurm_assignments.schema_version:
+            raise QueueConflictError("changing SLURM execution schema requires a stopped-owner migration")
+        admission = replacement.slurm_admission
+        if (
+            admission is not None
+            and admission.max_reserved_gpus is not None
+            and self.slurm_assignments.reserved_gpu_count() > admission.max_reserved_gpus
+        ):
+            raise QueueConflictError("SLURM GPU budget is below retained reservations")
         if (
             replacement.agent_root is not None
             and replacement.slurm_profiles
@@ -3767,21 +4763,70 @@ class LocalDaemonExecution:
         )
         replacement_local_capacity = replacement.agent_resource_capacity
         replacement_capacity = _coordinator_capacity(replacement)
-        provider_changed = (
+        local_provider_changed = (
             replacement.gpu_occupancy_policy != self.config.gpu_occupancy_policy
             or replacement_local_capacity != self.local_capacity
-            or replacement_capacity != self.capacity
             or _provider_composition_fingerprint(replacement_providers)
             != _provider_composition_fingerprint(self.providers)
         )
-        if provider_changed:
+        provider_changed = (
+            local_provider_changed or replacement_capacity != self.capacity
+        )
+        # Enrollment adds distinct agent namespaces. Keeping every existing atom
+        # unchanged preserves all retained reservations without requiring idle
+        # workers. Local provider changes still require quiescence.
+        additive_capacity = not local_provider_changed and all(
+            atom in replacement_capacity for atom in self.capacity
+        )
+        # A fully retired remote namespace can disappear while unrelated
+        # reservations remain. Native policy validation has proved retirement;
+        # this owner separately checks its own exact capacity-holding rows.
+        removed_agents = {
+            rule.agent_id
+            for rule in self.config.agent_policy.agents
+            if not any(
+                other.agent_id == rule.agent_id
+                for other in replacement.agent_policy.agents
+            )
+        }
+        removed_keys = {
+            key
+            for rule in self.config.agent_policy.agents
+            if rule.agent_id in removed_agents
+            for key in (
+                ("cpu", f"{rule.agent_id}:cpu"),
+                ("memory", f"{rule.agent_id}:memory"),
+                *(
+                    ("gpu", f"{rule.agent_id}:{device.device_id}")
+                    for device in rule.gpu_devices
+                ),
+            )
+        }
+        retired_capacity = (
+            not local_provider_changed
+            and bool(removed_agents)
+            and all(
+                atom in replacement_capacity or atom.key in removed_keys
+                for atom in self.capacity
+            )
+        )
+        if retired_capacity:
+            with self.config.connect_database(self.config.execution_database) as conn:
+                retired_capacity = not any(
+                    conn.execute(
+                        "SELECT 1 FROM coordinator_assignments WHERE agent_id=? AND state!='released' LIMIT 1",
+                        (agent,),
+                    ).fetchone()
+                    for agent in removed_agents
+                )
+        if provider_changed and not (additive_capacity or retired_capacity):
             try:
                 retained_claims = (
                     ()
                     if self.journal is None
                     else self.journal.retained_claim_commands()
                 )
-                with sqlite3.connect(self.config.execution_database) as conn:
+                with self.config.connect_database(self.config.execution_database) as conn:
                     retained_assignment = conn.execute(
                         "SELECT 1 FROM coordinator_assignments "
                         "WHERE state != 'released' LIMIT 1"
@@ -3794,11 +4839,17 @@ class LocalDaemonExecution:
                 raise QueueConflictError(
                     "scheduling reload cannot replace capacity with retained work"
                 )
+        if not local_provider_changed:
+            # Equivalent configuration may construct fresh provider objects;
+            # retain the current instances that own live in-memory claims.
+            replacement_providers = self.providers
+            replacement_local_capacity = self.local_capacity
+        if provider_changed:
             replacement_coordinator = SQLiteCoordinatorAssignments(
                 replacement.execution_database,
                 replacement_capacity,
                 _allow_initialize=False,
-            )
+             sqlite_policy=replacement.sqlite_policy)
             try:
                 replacement_coordinator._open_existing()
             except ManagedLocalError as exc:
@@ -3806,8 +4857,6 @@ class LocalDaemonExecution:
                     "replacement coordinator capacity is unavailable"
                 ) from exc
         else:
-            replacement_providers = self.providers
-            replacement_local_capacity = self.local_capacity
             replacement_capacity = self.capacity
             replacement_coordinator = self.coordinator
         runtime_placements = self._referenced_runtime_placements()
@@ -3827,6 +4876,13 @@ class LocalDaemonExecution:
             )
             retained[(profile.profile_id, profile.configuration_fingerprint)] = profile
         for submission in self.slurm_submissions.list_nonterminal():
+            assignment = self.slurm_assignments.find_operation(
+                submission.request.operation_id
+            )
+            # Acceptance records survive scheduler completion and release. The
+            # assignment owner decides when their execution profile can retire.
+            if assignment is not None and assignment.state == "released":
+                continue
             profile = self._slurm_profile(
                 submission.request.profile_id,
                 submission.request.profile_descriptor.configuration_fingerprint,
@@ -3867,6 +4923,11 @@ class LocalDaemonExecution:
         authority_for_run = replacement.coordinator_authority_factory
         if authority_for_run is None:
             raise QueueConflictError("replacement coordinator authority is unavailable")
+        if retained:
+            # Removed profiles can still own work from the previous epoch.
+            from loom.pipeline.stores.coordinator_authority import require_slurm_authority_compatibility
+
+            require_slurm_authority_compatibility(authority_for_run)
         return _CoordinatorReloadPlan(
             scheduling=_build_scheduling_epoch(
                 epoch_id=scheduling_epoch,
@@ -4018,11 +5079,14 @@ class LocalDaemonExecution:
             LocalDaemonAdmissionState.BLOCKED.value,
         )
         try:
-            with sqlite3.connect(self.config.control_database) as conn:
+            with self.config.connect_database(self.config.control_database) as conn:
                 rows = tuple(
                     conn.execute(
                         "SELECT run_uri, intent_digest FROM managed_admissions "
-                        "WHERE state NOT IN (?, ?, ?, ?) ORDER BY admission_id",
+                        "WHERE state NOT IN (?, ?, ?, ?) OR admission_id IN ("
+                        "SELECT json_extract(value, '$.admission_id') FROM daemon_metadata "
+                        "WHERE key LIKE 'admission-retry:%' AND json_extract(value, '$.state') = 'pending') "
+                        "ORDER BY admission_id",
                         terminal,
                     )
                 )
@@ -4058,8 +5122,8 @@ class LocalDaemonExecution:
         readiness: AttemptReadiness,
         *,
         admission: LocalDaemonAdmission,
-    ) -> None:
-        snapshot = authority.open_run(run_uri)
+        snapshot: AuthoritativeRunSnapshot,
+    ) -> BackendRevision | None:
         current = next(
             (
                 stage
@@ -4076,8 +5140,8 @@ class LocalDaemonExecution:
                 raise QueueConflictError(
                     "reused stage is not terminal in authority truth"
                 )
-            self._event_observers.defer_emit(
-                self._authority_for_run(run_uri),
+            authority.defer_event(
+                self._event_observers,
                 run_uri,
                 event_type="stage.reused",
                 stage_name=stage_plan.stage_name,
@@ -4100,7 +5164,7 @@ class LocalDaemonExecution:
             raise QueueConflictError(
                 "skipped stage conflicts with authority lifecycle truth"
             )
-        authority.transition_stage(
+        transition = authority.transition_stage(
             run_uri,
             stage_plan.stage_name,
             from_status=None if current is None else current.status,
@@ -4113,9 +5177,11 @@ class LocalDaemonExecution:
                 },
             ),
         )
+        return transition.revision
 
     def _failure_policy_allows_new_work(
-        self, intent: ManagedLocalIntent, snapshot: AuthoritativeRunSnapshot
+        self, intent: ManagedLocalIntent, snapshot: AuthoritativeRunSnapshot,
+        *, exempt_graph_cancellation: bool = False,
     ) -> bool:
         if snapshot.status in {
             RunStatus.FAILED,
@@ -4124,7 +5190,7 @@ class LocalDaemonExecution:
             RunStatus.SUCCEEDED,
         }:
             return False
-        if any(stage.status is StageStatus.CANCELLED for stage in snapshot.stages):
+        if not exempt_graph_cancellation and any(stage.status is StageStatus.CANCELLED for stage in snapshot.stages):
             return False
         return intent.continue_independent or not any(
             stage.status is StageStatus.FAILED
@@ -4133,7 +5199,7 @@ class LocalDaemonExecution:
             for stage in snapshot.stages
         )
 
-    def _terminal_outcome(
+    def _terminal_steps(
         self,
         admission: LocalDaemonAdmission,
         plan: ExecutionPlan,
@@ -4141,7 +5207,7 @@ class LocalDaemonExecution:
         authority: _ScopedCoordinatorAuthority,
         *,
         continue_independent: bool = False,
-    ) -> LocalDaemonExecutionOutcome | None:
+    ) -> TerminalSteps:
         if snapshot.status is RunStatus.SUCCEEDED:
             return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.SUCCEEDED)
         if snapshot.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
@@ -4163,7 +5229,7 @@ class LocalDaemonExecution:
                 admission.queue_item_id,
                 principal_id=f"coordinator:{self.coordinator_id}",
             )
-            return self._cancel(requested, authority, plan.stage_order)
+            return (yield from self._cancel_steps(requested, authority, plan.stage_order))
         terminal_failures = tuple(
             stage_facts[name]
             for name in run_stages
@@ -4192,7 +5258,13 @@ class LocalDaemonExecution:
         if terminal_failures:
             if any(
                 state not in {"terminal", "logical_released"}
-                for _, state in self.coordinator.list_run_live_states(admission.run_uri)
+                and (
+                    not self._recovery_retains_assignment(assignment_id)
+                    or self._daemon_owner()._recovery_is_settling(assignment_id)
+                )
+                for assignment_id, state in self.coordinator.list_run_live_states(
+                    admission.run_uri
+                )
             ):
                 return LocalDaemonExecutionOutcome(
                     LocalDaemonAdmissionState.ACTIVE,
@@ -4230,23 +5302,28 @@ class LocalDaemonExecution:
             return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.SUCCEEDED)
         return None
 
-    def repair_cancelled_admission(self, admission: LocalDaemonAdmission) -> None:
+    def repair_cancelled_admission(self, identity: str, epochs: tuple[str | None, str | None]) -> bool:
         """Reconcile legacy stage cancellation that never finalized its run."""
 
+        daemon = self._daemon_owner()
+        admission = daemon._admission(identity)
         if (
             admission.state is not LocalDaemonAdmissionState.CANCELLED
             or admission.cancellation_operation_id is not None
         ):
-            return
-        intent, authority = self._admission_context(admission)
+            return True
+        intent, authority = self.prepare_admission_context(admission, epochs)
         snapshot = authority.open_run(admission.run_uri)
+        with daemon._state_guard():
+            if epochs != (daemon._epoch, daemon._scheduling_epoch) or daemon._stop.is_set():
+                raise CancelledError("legacy admission repair superseded")
         if snapshot.status in {
             RunStatus.SUCCEEDED,
             RunStatus.FAILED,
             RunStatus.INTERRUPTED,
             RunStatus.CANCELLED,
         }:
-            return
+            return True
         run_stages = {
             stage.stage_name
             for stage in intent.plan.stage_plans
@@ -4256,20 +5333,30 @@ class LocalDaemonExecution:
             stage.stage_name in run_stages and stage.status is StageStatus.CANCELLED
             for stage in snapshot.stages
         ):
-            self._daemon_owner()._cancel(
-                admission.queue_item_id,
-                principal_id=f"coordinator:{self.coordinator_id}",
-                repair_revision=admission.revision,
-            )
+            from ._coordinator_transactions import short_write
+            from .local_daemon import _request_admission_cancellation
+
+            def repair(conn: sqlite3.Connection) -> None:
+                if epochs != (daemon._epoch, daemon._scheduling_epoch) or daemon._stop.is_set():
+                    raise CancelledError("legacy admission repair superseded")
+                _request_admission_cancellation(
+                    conn, admission.queue_item_id, principal_id=f"coordinator:{self.coordinator_id}",
+                    repair_revision=admission.revision,
+                )
+
+            short_write(daemon, repair)
+            daemon._wake.set()
+        return True
 
     def _recovery_failure_is_settling(self, stage: object) -> bool:
         reason = getattr(stage, "reason", None)
-        if reason is None or getattr(reason, "code", None) != "operator.recovery_close":
+        code = getattr(reason, "code", None)
+        if code not in {"worker.slurm_bootstrap_failed", "operator.recovery_close"}:
             return False
         detail = getattr(reason, "detail", {})
-        assignment_id = (
-            detail.get("assignment_id") if isinstance(detail, Mapping) else None
-        )
+        assignment_id = detail.get("assignment_id") if isinstance(detail, Mapping) else None
+        if code == "worker.slurm_bootstrap_failed":
+            return isinstance(assignment_id, str) and self.slurm_assignments.read(assignment_id).state != "released"
         daemon = self.daemon
         return (
             isinstance(assignment_id, str)
@@ -4283,6 +5370,16 @@ class LocalDaemonExecution:
         authority: _ScopedCoordinatorAuthority,
         stage_names: Sequence[str],
     ) -> LocalDaemonExecutionOutcome:
+        return _run_progress._drive_run_steps(
+            self._cancel_steps(admission, authority, stage_names), authority, admission.run_uri,
+        )
+
+    def _cancel_steps(
+        self,
+        admission: LocalDaemonAdmission,
+        authority: _ScopedCoordinatorAuthority,
+        stage_names: Sequence[str],
+    ) -> RunSteps:
         operation_id = (
             admission.cancellation_operation_id
             or self.cancellation_operation(admission.admission_id)
@@ -4294,7 +5391,7 @@ class LocalDaemonExecution:
         # A terminal authority fact wins a late client request.  Installing a
         # cancellation epoch against it is neither needed nor generally a
         # valid authority mutation.
-        before = authority.open_run(admission.run_uri)
+        before = yield
         terminal = {
             RunStatus.SUCCEEDED: LocalDaemonAdmissionState.SUCCEEDED,
             RunStatus.FAILED: LocalDaemonAdmissionState.FAILED,
@@ -4305,6 +5402,9 @@ class LocalDaemonExecution:
             return LocalDaemonExecutionOutcome(
                 terminal[before.status], "authority_terminal_before_cancellation"
             )
+        if self._action_resolution is not None:
+            self._action_resolution.detach_graph(admission.run_uri, operation_id)
+            yield from self._action_resolution.producer_steps(admission.run_uri, authority)
         cancellation_request = CancellationEpochRequest(
             operation_id=operation_id,
             coordinator_id=self.coordinator_id,
@@ -4318,15 +5418,32 @@ class LocalDaemonExecution:
         # every other submission (including SUBMITTING-without-a-handle) for
         # reconciliation.  In particular, do not let a successful scancel
         # response turn the run terminal: it is merely a requested fact.
-        settling = self._fan_out_slurm_cancellation(admission.run_uri)
-        settling = (
-            self._fan_out_local_cancellation(admission.run_uri, authority) or settling
-        )
-        settling = (
-            self._fan_out_remote_cancellation(admission.run_uri, operation_id)
-            or settling
-        )
-        snapshot = authority.open_run(admission.run_uri)
+        # Publish durable outbound stops first. Each physical owner can then
+        # advance its own retained operation while the other owners settle.
+        remote_pending = self._fan_out_remote_cancellation(admission.run_uri, operation_id)
+        local_pending = self._fan_out_local_cancellation(admission.run_uri, authority)
+        for record in self.slurm_assignments.list_run_unreleased(admission.run_uri):
+            if (record.state == "reserved" and not self._recovery_retains_assignment(record.assignment.assignment_id)
+                    and self._attempt_cancel_requested(admission.run_uri, record.assignment.attempt_id)):
+                # The epoch fences a new bind. Exact unbind also covers a lost accepted bind reply.
+                authority.unbind_prepared_attempt(
+                    admission.run_uri, assignment_id=record.assignment.assignment_id,
+                    attempt_id=record.assignment.attempt_id,
+                )
+                self._release_unbound_slurm(record.assignment.assignment_id)
+                continue
+            if (self._bootstrap_settlement.needs_cancel_receipt(record)
+                    and not self._recovery_retains_assignment(record.assignment.assignment_id)
+                    and self._attempt_cancel_requested(admission.run_uri, record.assignment.attempt_id)):
+                yield partial(self._bootstrap_settlement.settle_cancel_binding, record, authority,
+                              self._bootstrap_failure(record))
+            record = self.slurm_assignments.read(record.assignment.assignment_id)
+            if record.state == "bootstrap_failed":
+                self.slurm_assignments.advance(record.assignment.assignment_id,
+                                               expected="bootstrap_failed", next_state="terminal")
+        slurm_pending = self._fan_out_slurm_cancellation(admission.run_uri)
+        settling = remote_pending or local_pending or slurm_pending
+        snapshot = yield
         if snapshot.status is RunStatus.CANCELLED:
             return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.CANCELLED)
         terminal = {
@@ -4364,6 +5481,8 @@ class LocalDaemonExecution:
                 LocalDaemonAdmissionState.CANCELLING,
                 "cancellation finalization did not reach a terminal authority state",
             )
+        if self._action_resolution is not None:
+            yield from self._action_resolution.producer_steps(admission.run_uri, authority)
         return LocalDaemonExecutionOutcome(final)
 
     def _fan_out_local_cancellation(
@@ -4376,8 +5495,6 @@ class LocalDaemonExecution:
         grant, launch, unknown state, or failed containment remains settling.
         """
 
-        if self.journal is None:
-            return False
         settling = False
         for assignment_id, coordinator_state in self.coordinator.list_run_live_states(
             run_uri
@@ -4388,45 +5505,65 @@ class LocalDaemonExecution:
                     or settling
                 )
                 continue
-            journal_state = self.journal.find_state(assignment_id)
-            if coordinator_state == "reserved" and journal_state is None:
-                self.coordinator.cancellation_release_unstarted(assignment_id)
+            attempt_id = self._attempt_id(assignment_id)
+            if self._action_attempt_needed(run_uri, attempt_id):
+                settling = True
                 continue
-            if coordinator_state not in {"bound", "accepted"}:
+            journal_state = None if self.journal is None else self.journal.find_state(assignment_id)
+            if journal_state is None and self.daemon is not None and self._remote_delivery_retained(assignment_id):
+                # A remote delivery has a separate agent journal and release owner.
+                settling = True
+                continue
+            if assignment_id in self._local_assignment_futures:
+                # REQUEST_DURABLE can already have an in-flight provider prepare.
+                # A local observer owns that transition until its call returns.
+                settling = True
+                continue
+            if coordinator_state not in {"reserved", "bound", "accepted"}:
                 settling = True
                 continue
             if journal_state is None:
-                authority.unbind_prepared_attempt(
-                    run_uri,
-                    assignment_id=assignment_id,
-                    attempt_id=self._attempt_id(assignment_id),
-                )
-                self.coordinator.cancellation_release_pregrant(assignment_id)
-                continue
-            if journal_state in {
-                AssignmentState.REQUEST_DURABLE,
-                AssignmentState.PREPARED,
-                AssignmentState.ACCEPTED,
-                AssignmentState.DECLINED,
-            }:
-                try:
-                    self.journal.cancel_pregrant(assignment_id, self.providers)
-                    authority.unbind_prepared_attempt(
-                        run_uri,
-                        assignment_id=assignment_id,
-                        attempt_id=self._attempt_id(assignment_id),
+                # The same bounded stop workers cover embedded and undelivered
+                # outbound reservations. An unavailable authority on one run
+                # must leave the scheduler free to dispatch its peers' stops.
+                if len(self._pregrant_aborts) < _PREGRANT_WORKERS:
+                    future = self._pregrant_abort_workers.submit(
+                        self._settle_unjournaled_reservation, authority, run_uri,
+                        assignment_id, attempt_id, coordinator_state,
                     )
-                    self.coordinator.cancellation_release_pregrant(assignment_id)
-                except Exception:
-                    settling = True
+                    self._pregrant_aborts.add(assignment_id)
+                    self._local_assignment_futures[assignment_id] = future
+                    if self.daemon is not None:
+                        future.add_done_callback(
+                            lambda done, daemon=self.daemon: daemon._wake.set() if done.exception() is None else None
+                        )
+                settling = True
                 continue
+            if (journal_state in _PREGRANT_CANCELLATION_STATES
+                and assignment_id not in self._pending_local_assignment_reconciliation):
+                # Ordinary observer failure, cancellation and restart all join
+                # the same retained assignment. Only one worker may touch it.
+                self._pending_local_assignment_reconciliation[assignment_id] = run_uri
+                self._local_assignment_retries[assignment_id] = _RecoveryRetry()
+                if self.daemon is not None:
+                    self.daemon._wake.set()
             settling = True
         return settling
+
+    def _settle_unjournaled_reservation(
+        self, authority: _ScopedCoordinatorAuthority, run_uri: str,
+        assignment_id: str, attempt_id: str, coordinator_state: str,
+    ) -> None:
+        authority.unbind_prepared_attempt(run_uri, assignment_id=assignment_id, attempt_id=attempt_id)
+        if coordinator_state == "reserved":
+            self.coordinator.cancellation_release_unstarted(assignment_id)
+        else:
+            self.coordinator.cancellation_release_pregrant(assignment_id)
 
     def _attempt_id(self, assignment_id: str) -> str:
         """Read the immutable authority attempt identity from the coordinator owner."""
 
-        with sqlite3.connect(self.coordinator.path) as conn:
+        with self.config.connect_database(self.coordinator.path) as conn:
             row = conn.execute(
                 "SELECT identity_json FROM coordinator_assignments WHERE assignment_id = ?",
                 (assignment_id,),
@@ -4442,7 +5579,7 @@ class LocalDaemonExecution:
     def _fan_out_slurm_cancellation(self, run_uri: str) -> bool:
         """Authority cancellation suppresses grants; the exact agent contains jobs."""
         for record in self.slurm_assignments.list_run_unreleased(run_uri):
-            if not self._recovery_retains_assignment(record.assignment.assignment_id):
+            if record.state != "reserved" and not self._recovery_retains_assignment(record.assignment.assignment_id):
                 self._drive_local_slurm(record)
         return any(
             not self._recovery_retains_assignment(record.assignment.assignment_id)
@@ -4457,7 +5594,8 @@ class LocalDaemonExecution:
         from .agent_sessions import AgentAssignmentControl
 
         settling = False
-        with sqlite3.connect(self.config.control_database) as conn:
+        changed_sessions: set[str] = set()
+        with self.config.connect_database(self.config.control_database) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             if (
@@ -4471,7 +5609,7 @@ class LocalDaemonExecution:
                 return False
             rows = tuple(
                 conn.execute(
-                    "SELECT assignment_id, session_id, state, fence "
+                    "SELECT assignment_id, session_id, state, fence, attempt_id "
                     "FROM remote_assignments WHERE run_uri = ? "
                     "AND state != 'RELEASED' ORDER BY assignment_id",
                     (run_uri,),
@@ -4479,6 +5617,9 @@ class LocalDaemonExecution:
             )
             for row in rows:
                 assignment_id = str(row["assignment_id"])
+                if action_attempt_needed(conn, run_uri, str(row["attempt_id"])):
+                    settling = True
+                    continue
                 if self._recovery_retains_assignment(assignment_id):
                     settling = (
                         self._daemon_owner()._recovery_is_settling(assignment_id)
@@ -4525,6 +5666,7 @@ class LocalDaemonExecution:
                             encoded,
                         ),
                     )
+                    changed_sessions.add(control.session_id)
                 else:
                     retained = AgentAssignmentControl.from_value(
                         json.loads(str(prior["request_json"]))
@@ -4544,24 +5686,66 @@ class LocalDaemonExecution:
                             "remote cancellation operation conflicts"
                         )
             conn.commit()
+        if self.daemon is not None:
+            for session_id in changed_sessions:
+                self.daemon._poll_waiters.notify(session_id)
         return settling
 
     def _candidate(self) -> Candidate:
+        """Read a synchronous candidate for explicit local inspection."""
+        return self._inspect_local_offer(self.providers, self.local_capacity, self.config).candidate
+
+    def _candidate_for_dispatch(self) -> Candidate | None:
+        daemon = self._daemon_owner()
+        epochs = (daemon._epoch, daemon._scheduling_epoch, self._local_capacity_generation)
+        now = monotonic()
+        observation = self._cycle_local_offer
+        if self._observed_offer_epochs != epochs or (observation is not None and now - observation.sampled_at >= 30):
+            self._cycle_local_offer = observation = None
+        pending = self._pending_offer
+        if pending is not None and pending[1].done():
+            submitted_epochs, completed = pending
+            self._pending_offer = None
+            if submitted_epochs == epochs:
+                try:
+                    sampled = completed.result()
+                except Exception as error:
+                    self._offer_retry.failed(error, operation_id="local-capacity-observation", state=epochs)
+                    self._cycle_local_offer = observation = None
+                else:
+                    self._offer_retry = _RecoveryRetry()
+                    if now - sampled.sampled_at < 30:
+                        self._cycle_local_offer = observation = sampled
+                        self._observed_offer_epochs = epochs
+        refresh_due = observation is None or now - observation.sampled_at >= self.config.poll_interval_seconds
+        if self._pending_offer is None and refresh_due and self._offer_retry.ready(epochs):
+            future = self._offer_worker.submit(self._inspect_local_offer, self.providers, self.local_capacity, self.config)
+            self._pending_offer = epochs, future
+            future.add_done_callback(lambda _: daemon._wake.set())
+        return observation.candidate if observation is not None else None
+
+    def _inspect_local_offer(
+        self, providers: Mapping[str, AgentResourceProvider], capacity: tuple[CapacityAtom, ...],
+        config: LocalDaemonConfig,
+    ) -> _LocalCapacityObservation:
         from .preparation import (
             PREPARATION_INPUT_CAPABILITY,
             PREPARATION_STAGED_INPUT_CAPABILITY,
         )
 
+        sampled_at = monotonic()
         inventory: dict[str, ResourceInventoryEnvelope] = {}
         availability: dict[str, ResourceAvailabilityEnvelope] = {}
-        for kind, provider in self.providers.items():
+        observations: dict[str, ObserveResult] = {}
+        for kind, provider in providers.items():
             observed = provider.observe(
                 ObserveRequest(
-                    self.config.machine_id,
+                    config.machine_id,
                     self.coordinator_epoch,
                     f"candidate-observe-{kind}-{utc_timestamp()}",
                 )
             )
+            observations[kind] = observed
             data: Mapping[str, PlainData] = {}
             if kind == "gpu":
                 data = cast(
@@ -4570,52 +5754,71 @@ class LocalDaemonExecution:
                         "devices": [
                             device.descriptor.to_dict(
                                 device_id=(
-                                    f"{self.config.machine_id}:"
+                                    f"{config.machine_id}:"
                                     f"{device.descriptor.device_id}"
                                 )
                             )
-                            for device in self.config.gpu_devices
+                            for device in config.gpu_devices
                         ]
                     },
                 )
             inventory[kind] = ResourceInventoryEnvelope(
-                self.config.machine_id,
+                config.machine_id,
                 kind,
                 observed.availability_revision,
                 data=data,
                 atoms=tuple(
                     atom
-                    for atom in self.local_capacity
+                    for atom in capacity
                     if atom.owner_resource_kind == kind
                 ),
             )
             availability[kind] = ResourceAvailabilityEnvelope(
-                self.config.machine_id,
+                config.machine_id,
                 kind,
                 observed.availability_revision,
                 data=data,
                 atoms=observed.atoms,
             )
-        profile = self.config.resident_worker_launch_profile
-        attributes: dict[str, PlainData] = {}
+        profile = config.resident_worker_launch_profile
+        with sqlite3.connect(config.execution_database) as conn:
+            outstanding = conn.execute(
+                "SELECT COUNT(*) FROM coordinator_assignments "
+                "WHERE agent_id=? AND state!='released'",
+                (self.agent_id,),
+            ).fetchone()[0]
+        attributes: dict[str, PlainData] = {"outstanding_assignments": outstanding}
         if profile is not None:
+            if profile.shared_roots:
+                try:
+                    roots = qualifications(profile.shared_roots)
+                    attributes.update(shared_attributes({"roots": roots}))
+                    if any(
+                        self._embedded_recovery.owns_root(alias, root)
+                        for alias, root in profile.shared_roots.items()
+                    ):
+                        attributes["staging_continuation_capability"] = STAGING_CONTINUATION_CAPABILITY
+                except QueueServiceError:
+                    pass  # Changed mounts withdraw shared eligibility.
             attributes["resident_profile_fingerprint"] = (
                 ResidentProfileDescriptor.from_dict(profile.descriptor).fingerprint
             )
-            if self.config.resident_preparation_ready:
+            if config.resident_preparation_ready:
                 attributes["preparation_input_capability"] = (
                     PREPARATION_INPUT_CAPABILITY
                 )
-            if self.config.resident_preparation_staged_ready:
+            if config.resident_preparation_staged_ready:
                 attributes["preparation_staged_capability"] = (
                     PREPARATION_STAGED_INPUT_CAPABILITY
                 )
-        return Candidate(
-            self.config.machine_id,
+        candidate = Candidate(
+            config.machine_id,
             inventory,
             availability,
             attributes=attributes,
         )
+        descriptors = {kind: provider.descriptor for kind, provider in providers.items()}
+        return _LocalCapacityObservation(candidate, observations, descriptors, sampled_at)
 
     def preparation_scheduling_components(
         self, snapshot: Mapping[str, PlainData]
@@ -4660,13 +5863,16 @@ class LocalDaemonExecution:
             PREPARATION_STAGED_INPUT_CAPABILITY,
         )
 
-        if not self.config.remote_profiles:
+        self._full_offer_hosts.clear()
+        if not (self.config.remote_profiles or self.config.container_capabilities):
             return {}
-        accepted_time, _snapshot_time = self._daemon_owner()._accepted_snapshot()
+        observed_ns = monotonic_ns()
+        accepted_time, accepted_second = self._daemon_owner()._accepted_snapshot()
         configured = {
             profile.profile_id: profile for profile in self.config.remote_profiles
         }
-        with sqlite3.connect(self.config.control_database) as conn:
+        configured_containers = {item.policy_id: item for item in self.config.container_capabilities}
+        with self.config.connect_database(self.config.control_database) as conn:
             conn.row_factory = sqlite3.Row
             rows = tuple(
                 conn.execute(
@@ -4683,6 +5889,12 @@ class LocalDaemonExecution:
                 )
             )
             pending_claims: dict[str, set[str]] = {}
+            outstanding = dict(
+                conn.execute(
+                    "SELECT session_id, COUNT(*) FROM remote_assignments "
+                    "WHERE state != 'RELEASED' GROUP BY session_id"
+                )
+            )
             for pending in conn.execute(
                 "SELECT a.session_id, d.request_json FROM remote_assignments a "
                 "JOIN agent_deliveries d ON d.assignment_id = a.assignment_id "
@@ -4697,6 +5909,12 @@ class LocalDaemonExecution:
             if str(row["expires_at"]) < accepted_time:
                 continue
             offer = AgentOffer.from_value(json.loads(str(row["offer_json"])))
+            if (
+                outstanding.get(str(row["session_id"]), 0)
+                >= offer.max_concurrent_assignments
+            ):
+                self._full_offer_hosts.add(str(row["agent_id"]))
+                continue
             # A successor observation never consumes an unresolved admission.
             # Once reflected, provider availability already excludes that claim.
             if pending_claims.get(str(row["session_id"]), set()) - set(
@@ -4707,6 +5925,15 @@ class LocalDaemonExecution:
                 profile
                 for profile in offer.resident_profiles
                 if configured.get(profile.profile_id) == profile
+            )
+            matching += tuple(
+                capability for capability in offer.container_execution_capabilities
+                if (configured_containers.get(capability.policy_id) == capability
+                    or (SELECTED_INPUT_WORKER_CONTRACT in capability.worker_contracts
+                        and capability.policy_id in configured_containers
+                        and configured_containers[capability.policy_id].execution_policy_fingerprint
+                        == capability.execution_policy_fingerprint))
+                and SUBMITTED_CONTAINER_CAPABILITY in json.loads(str(row["capabilities_json"]))
             )
             if not matching:
                 continue
@@ -4814,7 +6041,7 @@ class LocalDaemonExecution:
                 inventory[kind] = ResourceInventoryEnvelope(
                     agent_id,
                     kind,
-                    offer.availability_revision,
+                    scheduling_availability_revision,
                     data=data,
                     atoms=kind_inventory_atoms,
                 )
@@ -4825,10 +6052,28 @@ class LocalDaemonExecution:
                     data=data,
                     atoms=kind_availability_atoms,
                 )
-            for profile in sorted(matching, key=lambda item: item.profile_id):
+            expires_ns = observed_ns + (int(parse_timestamp(row["expires_at"]).timestamp())
+                                        - accepted_second) * 1_000_000_000
+            for profile in sorted(matching, key=_execution_target_id):
+                submitted = isinstance(profile, SubmittedContainerCapability)
                 candidate_id = ":".join(
-                    (agent_id, str(row["session_id"]), profile.profile_id)
+                    (agent_id, str(row["session_id"]),
+                     ("container:" if submitted else "") + _execution_target_id(profile))
                 )
+                identity: dict[str, PlainData]
+                if isinstance(profile, SubmittedContainerCapability):
+                    identity = {"container_policy_id": profile.policy_id,
+                                "container_policy_fingerprint": profile.fingerprint,
+                                "container_execution_policy_fingerprint": profile.execution_policy_fingerprint}
+                else:
+                    identity = {
+                        "resident_profile_id": profile.profile_id,
+                        "resident_profile_revision": profile.revision,
+                        "resident_profile_fingerprint": profile.fingerprint,
+                        "resident_project_fingerprint": profile.project_fingerprint,
+                        "resident_environment_fingerprint": profile.environment_fingerprint,
+                        "resident_executor_fingerprint": profile.executor_fingerprint,
+                    }
                 candidate = Candidate(
                     candidate_id,
                     {
@@ -4842,13 +6087,14 @@ class LocalDaemonExecution:
                     attributes={
                         "agent_id": agent_id,
                         "target": agent_id,
-                        "resident_profile_id": profile.profile_id,
-                        "resident_profile_revision": profile.revision,
-                        "resident_profile_fingerprint": profile.fingerprint,
-                        "resident_project_fingerprint": profile.project_fingerprint,
-                        "resident_environment_fingerprint": profile.environment_fingerprint,
-                        "resident_executor_fingerprint": profile.executor_fingerprint,
+                        "outstanding_assignments": outstanding.get(str(row["session_id"]), 0),
+                        **identity,
                         "artifact_capability": "regular-file-relay-v1",
+                        **(shared_attributes({"roots": dict(profile.shared_roots),
+                            **({"staging_continuation": {"capability": STAGING_CONTINUATION_CAPABILITY}}
+                               if STAGING_CONTINUATION_CAPABILITY in json.loads(str(row["capabilities_json"])) else {}),
+                           })
+                           if profile.shared_roots and self._shared_assignment_candidate(profile, json.loads(str(row["capabilities_json"]))) else {}),
                         **(
                             {
                                 "preparation_input_capability": PREPARATION_INPUT_CAPABILITY
@@ -4880,6 +6126,7 @@ class LocalDaemonExecution:
                         scheduling_availability_revision=scheduling_availability_revision,
                         inventory_revision=offer.inventory_revision,
                         offer=offer,
+                        expires_ns=expires_ns,
                         profile=profile,
                         availability_atoms=tuple(availability_atoms),
                         reflected_claim_ids=tuple(
@@ -4908,14 +6155,13 @@ class LocalDaemonExecution:
                     f"for {kind!r}"
                 )
 
-    @staticmethod
-    def _remote_eligible(
-        *,
+    def _remote_preparation_wait(
+        self, *,
         intent: ManagedLocalIntent,
         snapshot: AuthoritativeRunSnapshot,
         record: StageWorkRecord,
-    ) -> bool:
-        """Preflight the selected remote pair before any durable assignment."""
+    ) -> str | None:
+        """Preflight semantic facts; pending IO is distinct from ineligibility."""
 
         stage = intent.pipeline.get_stage(record.stage_name)
         stage_plan = next(
@@ -4923,17 +6169,17 @@ class LocalDaemonExecution:
             for item in intent.plan.ordered_stage_plans
             if item.stage_name == record.stage_name
         )
-        inputs = bind_stage_inputs(
-            stage=stage,
-            stage_plan=stage_plan,
-            produced_outputs=_produced_outputs(snapshot),
-        )
-        fingerprint = build_stage_fingerprint(
-            stage,
-            bound_inputs=inputs,
-            fingerprint_context=intent.plan.fingerprint_context,
-        ).to_dict()
         try:
+            inputs = bind_stage_inputs(
+                stage=stage,
+                stage_plan=stage_plan,
+                produced_outputs=_produced_outputs(snapshot),
+            )
+            fingerprint = build_stage_fingerprint(
+                stage,
+                bound_inputs=inputs,
+                fingerprint_context=intent.plan.fingerprint_context,
+            ).to_dict()
             _validate_remote_semantic_data(
                 fingerprint=fingerprint,
                 resolved_runtime=_worker_runtime(
@@ -4941,21 +6187,111 @@ class LocalDaemonExecution:
                 )._to_worker_metadata(),
                 worker_metadata={},
             )
-            total_bytes = 0
-            for index, (logical_name, ref) in enumerate(
-                sorted(_resident_input_refs(inputs, fingerprint).items())
-            ):
-                descriptor, _path = _RemoteArtifact.from_local_ref(
-                    transfer_id=f"preflight-{index}",
-                    logical_name=logical_name,
-                    ref=ref,
+            worker, _reason = self._prepared_ready_request(record, snapshot, intent)
+            if worker is None:
+                return "request_preparation"
+            inspected, _reason = self._prepared_input_descriptors(record, worker)
+            if inspected is None:
+                return "input_descriptors"
+        except (OSError, PlanExecutionError, StageFingerprintError, QueueConflictError, QueueServiceError):
+            return "attempt_preparation_error"
+        return None
+
+    @contextmanager
+    def _reservation_transaction(
+        self, record: StageWorkRecord, epochs: tuple[str | None, str | None] | None,
+        target: _RemoteCandidateTarget | None = None, *, slurm_operation_id: str | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        """Stage the exact reservation while cancellation and reload are fenced.
+
+        Commit the control clock first. The execution commit is the only point
+        that acquires a claim. SQLite busy at either commit leaves that claim
+        unacquired, and the reconciliation owner can yield to a later turn.
+        """
+        daemon = self._daemon_owner()
+        try:
+            with daemon._connection() as control, closing(_connect_existing_sqlite(
+                self.config.execution_database, sqlite_policy=self.config.sqlite_policy,
+            )) as execution:
+                control.execute("PRAGMA busy_timeout = 0")
+                execution.execute("PRAGMA busy_timeout = 0")
+                execution.row_factory = sqlite3.Row
+                schema = execution.execute("PRAGMA schema_version").fetchone()[0]
+                if slurm_operation_id is None:
+                    _require_coordinator_assignment_schema(execution)
+                else:
+                    _require_slurm_assignment_schema(execution, expected_version=self.slurm_assignments.schema_version)
+                with self.scheduling_reload_guard(), daemon._state_guard():
+                    committing_claim = False
+                    try:
+                        control.execute("BEGIN IMMEDIATE")
+                        self._require_reservation_authority(control, record, epochs, target, slurm_operation_id)
+                        execution.execute("BEGIN IMMEDIATE")
+                        _verify_owner_store_binding(execution, role="coordinator", stable_id=self.coordinator_id)
+                        if execution.execute("PRAGMA schema_version").fetchone()[0] != schema:
+                            raise ManagedLocalError("execution schema changed during reservation")
+                        with phase("scheduling_commit"):
+                            yield execution
+                            control.commit()
+                            committing_claim = True
+                            execution.commit()
+                    except BaseException as exc:
+                        execution.rollback()
+                        control.rollback()
+                        if sqlite_busy(exc):
+                            committing_claim = False
+                        raise
+                    finally:
+                        # Unknown execution-commit failures can already own the
+                        # claim. Invalidate a prior absence observation as well.
+                        if committing_claim:
+                            daemon._scheduling_reference_revision += 1
+                            if slurm_operation_id is not None:
+                                self.slurm_operation_revision += 1
+        except sqlite3.OperationalError as exc:
+            if not sqlite_busy(exc):
+                raise
+            raise _ReservationBusy("reservation store is busy") from exc
+
+    def _require_reservation_authority(
+        self, conn: sqlite3.Connection, record: StageWorkRecord,
+        epochs: tuple[str | None, str | None] | None, target: _RemoteCandidateTarget | None,
+        slurm_operation_id: str | None,
+    ) -> None:
+        daemon = self._daemon_owner()
+        if (daemon._stop.is_set() or daemon._execution is not self
+            or epochs != (daemon._epoch, daemon._scheduling_epoch)
+            or action_attempt_cancelled(conn, record.run_uri, record.attempt_id)):
+            raise ManagedLocalError("assignment preparation is no longer authorized")
+        if slurm_operation_id is not None:
+            # The same state guard orders a public preparation's final
+            # identity check with the execution owner's reservation.
+            if conn.execute(
+                "SELECT 1 FROM preparation_operations WHERE operation_id=? UNION ALL "
+                "SELECT 1 FROM preparation_cancellations WHERE operation_id=? LIMIT 1",
+                (slurm_operation_id, slurm_operation_id),
+            ).fetchone() is not None:
+                raise QueueConflictError("SLURM operation identity is owned by a preparation")
+        if target is not None:
+            current = conn.execute(
+                "SELECT o.offer_id, o.expires_at, s.availability_revision, r.observed_claim_ids_json "
+                "FROM agent_offers o JOIN agent_sessions s USING(session_id) "
+                "LEFT JOIN session_replacements r ON r.successor_session_id = s.session_id AND r.readiness = 'ready' "
+                "WHERE o.session_id = ? AND o.current = 1 AND s.state = 'ACTIVE' "
+                "AND o.coordinator_epoch = ? AND s.coordinator_epoch = ?",
+                (target.session_id, daemon._epoch, daemon._epoch),
+            ).fetchone()
+            if (current is None or str(current["expires_at"]) < daemon._accepted_time(conn)
+                or current["availability_revision"] != target.availability_revision):
+                raise ManagedOfferUnavailable("assignment offer changed during preparation")
+            offer_id, availability_revision = str(current["offer_id"]), str(current["availability_revision"])
+            if current["observed_claim_ids_json"] is not None:
+                offer_id, availability_revision = _replacement_scheduling_identities(
+                    offer_id=offer_id, availability_revision=availability_revision,
+                    withheld_claim_ids=tuple(sorted(json.loads(current["observed_claim_ids_json"]))),
                 )
-                total_bytes += descriptor.size_bytes
-                if total_bytes > MAX_TRANSFER_BYTES:
-                    return False
-        except (OSError, QueueConflictError, QueueServiceError):
-            return False
-        return True
+            if (offer_id, availability_revision) != (target.offer_id, target.scheduling_availability_revision):
+                raise ManagedOfferUnavailable("assignment capacity projection changed during preparation")
 
     def _execute(
         self,
@@ -4965,220 +6301,35 @@ class LocalDaemonExecution:
         authority: _ScopedCoordinatorAuthority,
         snapshot: AuthoritativeRunSnapshot,
         record: StageWorkRecord,
-        decision: object,
+        decision: SchedulingDecision,
         remote_targets: Mapping[str, _RemoteCandidateTarget],
         decision_as_of: str,
         execution_started: Callable[[], None],
     ) -> bool:
-        selected = getattr(decision, "selected")
-        claims = tuple(selected.claims)
-        if len({claim.resource_kind for claim in claims}) != len(claims):
-            raise QueueServiceError(
-                "managed daemon requires one exact claim per resource kind"
-            )
-        candidate_id = cast(str, getattr(decision, "candidate_id"))
-        remote_target = remote_targets.get(candidate_id)
-        offer_id = (
-            remote_target.offer_id
-            if remote_target is not None
-            else f"offer-{record.stage_work_id}-{record.projection_revision}"
-        )
-        assignment_id = (
-            "assignment-"
-            + hashlib.sha256(
-                (
-                    admission.admission_id
-                    + "\0"
-                    + record.stage_work_id
-                    + "\0"
-                    + offer_id
-                    + "\0"
-                    + str(record.projection_revision)
-                ).encode("utf-8")
-            ).hexdigest()
-        )
-        claim_id = f"claim-{assignment_id}"
-        assignment = ManagedAssignment(
-            assignment_id=assignment_id,
-            run_uri=record.run_uri,
-            stage_work_id=record.stage_work_id,
-            stage_name=record.stage_name,
-            attempt=record.attempt,
-            attempt_id=record.attempt_id,
-            agent_id=(
-                remote_target.agent_id
-                if remote_target is not None
-                else self.config.machine_id
-            ),
-            session_id=(
-                remote_target.session_id
-                if remote_target is not None
-                else self.coordinator_epoch
-            ),
-            offer_id=offer_id,
-            claim_id=claim_id,
-        )
-        decision_planners = self._scheduling.planners_for_record(record)
+        epochs = self._cycle_context_epochs.get(admission.admission_id)
+        if record.stage_work_id in self._local_preparing:
+            return False
+        selected = cast(CandidateEvaluation, decision.selected)
+        if len({claim.resource_kind for claim in selected.claims}) != len(selected.claims):
+            raise QueueServiceError("managed daemon requires one exact claim per resource kind")
+        remote_target = remote_targets.get(selected.candidate_id)
+        if remote_target is None and len(self._local_preparing) >= max(2, self.config.cpu_capacity):
+            return False
+        planners = self._scheduling.planners_for_record(record)
         if remote_target is None:
-            observations = {
-                kind: provider.observe(
-                    ObserveRequest(
-                        self.config.machine_id,
-                        self.coordinator_epoch,
-                        f"offer-observe-{assignment_id}-{kind}",
-                    )
-                )
-                for kind, provider in self.providers.items()
-            }
-            availability_revision = (
-                "local-"
-                + hashlib.sha256(
-                    "\0".join(
-                        observations[kind].availability_revision
-                        for kind in sorted(observations)
-                    ).encode()
-                ).hexdigest()
-            )
-            provider_descriptors = {
-                kind: provider.descriptor for kind, provider in self.providers.items()
-            }
-            offer_snapshot = ManagedOfferSnapshot(
-                agent_id=self.config.machine_id,
-                session_id=self.coordinator_epoch,
-                offer_revision=offer_id,
-                snapshot_revision=self.coordinator_epoch,
-                inventory_revision=f"inventory-{self.coordinator_epoch}",
-                availability_revision=availability_revision,
-                component_descriptors=tuple(
-                    decision_planners[kind].descriptor
-                    for kind in sorted(provider_descriptors)
-                ),
-                provider_descriptors=tuple(
-                    provider_descriptors[kind] for kind in sorted(provider_descriptors)
-                ),
-                atoms=tuple(
-                    atom
-                    for kind in sorted(observations)
-                    for atom in observations[kind].atoms
-                ),
-                reflected_claim_ids=tuple(
-                    sorted(
-                        {
-                            live_claim_id
-                            for result in observations.values()
-                            for live_claim_id in result.live_claim_ids
-                        }
-                    )
-                ),
+            observation = self._cycle_local_offer
+            if observation is None:
+                return False
+            offer = local_offer_snapshot(
+                record, observation, planners, agent_id=self.config.machine_id, session_id=self.coordinator_epoch,
             )
         else:
-            provider_descriptors = {
-                descriptor.kind: descriptor
-                for descriptor in remote_target.offer.provider_descriptors
-            }
-            offer_snapshot = ManagedOfferSnapshot(
-                agent_id=remote_target.agent_id,
-                session_id=remote_target.session_id,
-                offer_revision=remote_target.offer_id,
-                snapshot_revision=(remote_target.scheduling_availability_revision),
-                inventory_revision=remote_target.inventory_revision,
-                availability_revision=(remote_target.scheduling_availability_revision),
-                component_descriptors=tuple(
-                    decision_planners[kind].descriptor
-                    for kind in sorted(provider_descriptors)
-                ),
-                provider_descriptors=tuple(
-                    provider_descriptors[kind] for kind in sorted(provider_descriptors)
-                ),
-                atoms=remote_target.availability_atoms,
-                reflected_claim_ids=remote_target.reflected_claim_ids,
-            )
-        canonical_offer_id = self.coordinator.publish_offer(offer_snapshot)
-        if canonical_offer_id != offer_id:
-            # Reusing unchanged capacity evidence must also reuse its durable
-            # identity.  Nothing has been persisted under the proposed ID yet.
-            offer_id = canonical_offer_id
-            assignment_id = (
-                "assignment-"
-                + hashlib.sha256(
-                    (
-                        admission.admission_id
-                        + "\0"
-                        + record.stage_work_id
-                        + "\0"
-                        + offer_id
-                        + "\0"
-                        + str(record.projection_revision)
-                    ).encode("utf-8")
-                ).hexdigest()
-            )
-            assignment = replace(
-                assignment,
-                assignment_id=assignment_id,
-                offer_id=offer_id,
-                claim_id=f"claim-{assignment_id}",
-            )
-        stage = intent.pipeline.get_stage(record.stage_name)
-        stage_plan = next(
-            item
-            for item in intent.plan.ordered_stage_plans
-            if item.stage_name == record.stage_name
-        )
-        produced = _produced_outputs(snapshot)
+            offer = remote_offer_snapshot(remote_target, planners)
+        offer_id = self.coordinator.publish_offer(offer)
         runtime = _worker_runtime(intent, record.stage_name)
-        projected_status = self.run_store.read_stage_status(
-            record.run_uri, record.stage_name
-        )
-        projected_attempt = (
-            record.attempt if projected_status is None else projected_status.attempt
-        )
-        raw_worker_request = self.run_store.read_stage_worker_request(
-            record.run_uri,
-            record.stage_name,
-            attempt=projected_attempt,
-        )
-        if raw_worker_request is not None and projected_attempt != record.attempt:
-            # The run-store document projects the last attempt. The authority
-            # has already prepared the successor; prior immutable execution
-            # evidence remains with its released assignment workspace.
-            prior_failed = any(
-                attempt.attempt == projected_attempt
-                and attempt.status is StageStatus.FAILED
-                for stage_fact in snapshot.stages
-                if stage_fact.stage_name == record.stage_name
-                for attempt in stage_fact.attempts
-            )
-            if (
-                projected_status is None
-                or not prior_failed
-                or projected_attempt + 1 != record.attempt
-            ):
-                raise QueueConflictError("managed retry worker projection conflicts")
-            raw_worker_request = None
-        worker_request = (
-            StageWorkerRequest.from_dict(raw_worker_request)
-            if raw_worker_request is not None
-            else prepare_stage_attempt(
-                run_store=self.run_store,
-                run_uri=record.run_uri,
-                stage=stage,
-                stage_plan=stage_plan,
-                produced_outputs=produced,
-                fingerprint_context=intent.plan.fingerprint_context,
-                resolved_runtime=runtime,
-                metadata={
-                    "managed_output_predecessor": next(
-                        (
-                            fact.latest_commit.commit_id
-                            for fact in snapshot.stages
-                            if fact.stage_name == record.stage_name
-                            and fact.latest_commit is not None
-                        ),
-                        None,
-                    ),
-                },
-            )
-        )
+        worker_request, _preparation_reason = self._prepared_ready_request(record, snapshot, intent)
+        if worker_request is None:
+            return False
         if (
             worker_request.run_uri != record.run_uri
             or worker_request.stage_name != record.stage_name
@@ -5190,98 +6341,89 @@ class LocalDaemonExecution:
         _require_retained_resource_handoff_match(
             worker_request.resolved_runtime, runtime
         )
-        snapshot_revision = (
-            remote_target.scheduling_availability_revision
-            if remote_target is not None
-            else self.coordinator_epoch
+        dispatch = managed_dispatch(
+            admission.admission_id, record, decision, selected, planners, offer, offer_id=offer_id, as_of=decision_as_of,
         )
-        decision_receipt: dict[str, PlainData] = {
-            "policy_epoch": getattr(decision, "component_epoch"),
-            "policy_descriptor": getattr(decision, "policy_descriptor").to_dict(),
-            "stage_work_id": record.stage_work_id,
-            "candidate_id": assignment.agent_id,
-            "stage_work_revision": record.projection_revision,
-            "snapshot_revision": snapshot_revision,
-            "offer_revision": offer_id,
-            "score_summary": {"preference_vector": list(selected.preference_vector)},
-            "fallback_eligible": selected.fallback_eligible,
-            "as_of": decision_as_of,
-            "reason_codes": ["selected"],
-            "component_descriptors": [
-                decision_planners[kind].descriptor.to_dict()
-                for kind in sorted(claim.resource_kind for claim in claims)
-            ],
-            "provider_descriptors": [
-                provider_descriptors[kind].to_dict()
-                for kind in sorted(claim.resource_kind for claim in claims)
-            ],
-            "claim_contract_descriptors": [
-                descriptor.to_dict()
-                for descriptor in sorted(
-                    {claim.contract for claim in claims},
-                    key=lambda item: item.key,
-                )
-            ],
-        }
         if remote_target is not None:
-            remote_inputs: list[_RemoteArtifact] = []
-            input_paths: dict[str, Path] = {}
-            total_bytes = 0
-            transfer_refs = _resident_input_refs(
-                worker_request.inputs,
-                cast(StageFingerprintRecord, worker_request.fingerprint).to_dict(),
+            return self._dispatch_remote(
+                dispatch, remote_target, record, worker_request, admission, intent, snapshot, authority, epochs, execution_started,
             )
-            for logical_name, ref in sorted(transfer_refs.items()):
-                transfer_id = (
-                    "input-"
-                    + hashlib.sha256(
-                        (
-                            assignment.assignment_id
-                            + "\0"
-                            + logical_name
-                            + "\0"
-                            + ref.artifact_id
-                        ).encode("utf-8")
-                    ).hexdigest()
-                )
-                descriptor, path = _RemoteArtifact.from_local_ref(
-                    transfer_id=transfer_id,
-                    logical_name=logical_name,
-                    ref=ref,
-                )
-                total_bytes += descriptor.size_bytes
-                if total_bytes > MAX_TRANSFER_BYTES:
-                    raise QueueServiceError(
-                        "remote assignment inputs exceed the configured bound"
-                    )
-                remote_inputs.append(descriptor)
-                input_paths[transfer_id] = path
-            delivered = _ResidentAssignmentBundle.from_worker_request(
-                assignment_id=assignment.assignment_id,
-                stage_work_id=assignment.stage_work_id,
-                attempt_id=assignment.attempt_id,
-                offer_id=assignment.offer_id,
-                claim_id=assignment.claim_id,
-                worker_request=worker_request,
-                profile=remote_target.profile,
-                inputs=tuple(remote_inputs),
-                declared_outputs=tuple(sorted(stage.outputs)),
-                claims=claims,
-                provider_descriptors=tuple(
-                    provider_descriptors[claim.resource_kind] for claim in claims
-                ),
+        return self._dispatch_local(
+            dispatch, record, worker_request, admission, intent, authority, snapshot.revision, epochs, execution_started,
+        )
+
+    def _prepare_remote_delivery(
+        self, dispatch: ManagedDispatch, target: _RemoteCandidateTarget, record: StageWorkRecord,
+        worker_request: StageWorkerRequest, declared_outputs: tuple[str, ...], snapshot: AuthoritativeRunSnapshot,
+    ) -> tuple[_ResidentAssignmentBundle, Mapping[str, Path]] | None:
+        assignment = dispatch.assignment
+        inspected, _preparation_reason = self._prepared_input_descriptors(record, worker_request)
+        if inspected is None:
+            return None
+        materialized = self._assignment_input_descriptors(assignment.assignment_id, inspected)
+        remote_inputs = [descriptor for descriptor, _path in materialized]
+        input_paths = {descriptor.transfer_id: path for descriptor, path in materialized}
+        delivered = _ResidentAssignmentBundle.from_worker_request(
+            assignment_id=assignment.assignment_id,
+            stage_work_id=assignment.stage_work_id,
+            attempt_id=assignment.attempt_id,
+            offer_id=assignment.offer_id,
+            claim_id=assignment.claim_id,
+            worker_request=worker_request,
+            profile=target.profile,
+            inputs=tuple(remote_inputs),
+            declared_outputs=declared_outputs,
+            claims=dispatch.claims,
+            provider_descriptors=dispatch.providers,
+        )
+        from ._shared_recovery import bind_delivery
+        with self._daemon_owner()._connection() as conn:
+            delivered = bind_delivery(
+                delivered, conn, assignment.run_uri, self._daemon_owner().config.coordinator_shared_roots,
+                session_id=target.session_id, slurm_assignments=self.slurm_assignments,
+                embedded=self._embedded_recovery,
+                verify_trees=False, cancelled_attempts=_cancelled_stage_attempts(snapshot, record.stage_name),
             )
+        verified, _preparation_reason = self._prepared_recovery_predecessors(record, delivered)
+        if verified is None:
+            return None
+        return delivered, input_paths
+
+    def _dispatch_remote(
+        self, dispatch: ManagedDispatch, target: _RemoteCandidateTarget, record: StageWorkRecord,
+        worker_request: StageWorkerRequest, admission: LocalDaemonAdmission, intent: ManagedLocalIntent, snapshot: AuthoritativeRunSnapshot,
+        authority: _ScopedCoordinatorAuthority, epochs: tuple[str | None, str | None] | None,
+        execution_started: Callable[[], None],
+    ) -> bool:
+        stage = intent.pipeline.get_stage(record.stage_name)
+        prepared = self._prepare_remote_delivery(
+            dispatch, target, record, worker_request, tuple(sorted(stage.outputs)), snapshot,
+        )
+        if prepared is None or self._attempt_cancel_requested(record.run_uri, record.attempt_id):
+            return False
+        delivered, input_paths = prepared
+        assignment = dispatch.assignment
+        self._scheduling_waits.record(record.run_uri, record.stage_name, "reservation")
+        reserved = False
+        try:
             self.coordinator.reserve(
                 assignment,
-                claims,
+                dispatch.claims,
                 max_parallel_stages=intent.max_parallel_stages,
-                decision_receipt=decision_receipt,
+                decision_receipt=dispatch.receipt, decision_revision=snapshot.revision,
+                _reservation_transaction=lambda: self._reservation_transaction(record, epochs, target),
             )
-            authority.bind_prepared_attempt(
-                assignment.run_uri,
-                assignment_id=assignment.assignment_id,
-                attempt_id=assignment.attempt_id,
-            )
+            reserved = True
+            self._record_reservation(record, assignment.assignment_id, target.offer_id)
+            try:
+                authority.bind_prepared_attempt(
+                    assignment.run_uri, assignment_id=assignment.assignment_id,
+                    attempt_id=assignment.attempt_id, expected_revision=snapshot.revision,
+                )
+            except PreparedAttemptBindRejected:
+                self.coordinator.release_unbound(assignment.assignment_id)
+                self._refresh_rejected_decision(admission)
+                return False
             self.coordinator.advance(
                 assignment.assignment_id,
                 expected="reserved",
@@ -5290,29 +6432,67 @@ class LocalDaemonExecution:
             try:
                 _target_remote_delivery(
                     self._daemon_owner(),
-                    session_id=remote_target.session_id,
-                    availability_revision=remote_target.availability_revision,
+                    session_id=target.session_id,
+                    availability_revision=target.availability_revision,
                     request=delivered,
                     run_uri=assignment.run_uri,
                     input_paths=input_paths,
                 )
             except (QueueConflictError, QueueServiceError):
-                if self._remote_delivery_retained(assignment.assignment_id):
-                    execution_started()
-                    return True
-                authority.unbind_prepared_attempt(
-                    assignment.run_uri,
-                    assignment_id=assignment.assignment_id,
-                    attempt_id=assignment.attempt_id,
-                )
-                self.coordinator.release_unaccepted(
-                    assignment.assignment_id,
-                    reopen_offer=True,
-                )
-                return False
-            execution_started()
-            return True
-        accepted = Event()
+                if not self._remote_delivery_retained(assignment.assignment_id):
+                    authority.unbind_prepared_attempt(
+                        assignment.run_uri,
+                        assignment_id=assignment.assignment_id,
+                        attempt_id=assignment.attempt_id,
+                    )
+                    self.coordinator.release_unaccepted(
+                        assignment.assignment_id,
+                        reopen_offer=True,
+                    )
+                    return False
+        except Exception as error:
+            if reserved or not isinstance(error, (ManagedLocalError, CancelledError)):
+                self._pending_remote_reservations.setdefault(record.run_uri, {})[assignment.assignment_id] = assignment
+            raise
+        self._ready_preparations.discard((record.run_uri, record.stage_name))
+        execution_started()
+        return True
+
+    def _prepare_local_dispatch(
+        self, dispatch: ManagedDispatch, record: StageWorkRecord, worker_request: StageWorkerRequest,
+        epochs: tuple[str | None, str | None] | None, *, journal: SQLiteAgentJournal,
+        agent_root: Path, launch_profile: ResidentWorkerLaunchProfile,
+    ) -> _PreparedLocalWorkspace | None:
+        from loom.fingerprints import hash_mapping
+
+        # The request phase already owns the exact worker inputs. Preserve the
+        # staged assignment across observation-only projection refreshes, but
+        # a new offer, policy, claim, or epoch requires its own preparation.
+        workspace_identity = hash_mapping({
+            "epochs": list(epochs) if epochs is not None else None,
+            "decision": {key: value for key, value in dispatch.receipt.items()
+                         if key not in {"stage_work_revision", "as_of"}},
+            "claims": [claim.fingerprint for claim in dispatch.claims],
+        })
+        stage_key = (record.run_uri, record.stage_name)
+        prepared, _reason = self._ready_preparations.poll(
+            stage_key, workspace_identity, partial(
+                _prepare_local_workspace, assignment=dispatch.assignment, worker_request=worker_request,
+                claims=dispatch.claims, providers=self.providers, journal=journal, run_store=self.run_store,
+                decision_receipt=dict(dispatch.receipt), agent_root=agent_root,
+                resident_launch_profile=launch_profile, durable_files=self.config.durable_files,
+                embedded_recovery=self._embedded_recovery,
+            ), phase="local-workspace",
+        )
+        return prepared
+
+    def _dispatch_local(
+        self, dispatch: ManagedDispatch, record: StageWorkRecord, worker_request: StageWorkerRequest,
+        admission: LocalDaemonAdmission, intent: ManagedLocalIntent, authority: _ScopedCoordinatorAuthority,
+        decision_revision: BackendRevision, epochs: tuple[str | None, str | None] | None, execution_started: Callable[[], None],
+    ) -> bool:
+        if self._attempt_cancel_requested(record.run_uri, record.attempt_id):
+            return False
         journal = self.journal
         supervisor = self.supervisor
         agent_root = self.config.agent_root
@@ -5322,52 +6502,102 @@ class LocalDaemonExecution:
         if agent_root is None or launch_profile is None:
             raise QueueServiceError("local assignment binding is unavailable")
 
-        def started() -> None:
-            execution_started()
-            accepted.set()
+        prepared = self._prepare_local_dispatch(
+            dispatch, record, worker_request, epochs, journal=journal, agent_root=agent_root, launch_profile=launch_profile,
+        )
+        if prepared is None:
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "request_preparation")
+            return False
+
+        # Only the scheduling owner acquires capacity for a freshly prepared
+        # workspace. The decision CAS checks the current projection and the
+        # transaction checks cancellation and reload on the committing owner.
+        assignment = prepared.assignment
+        assignment_id = assignment.assignment_id
+        daemon = self._daemon_owner()
+        try:
+            self._scheduling_waits.record(record.run_uri, record.stage_name, "reservation")
+            self.coordinator.reserve(
+                assignment, dispatch.claims, max_parallel_stages=intent.max_parallel_stages,
+                decision_receipt=dispatch.receipt, decision_revision=decision_revision,
+                _reservation_transaction=lambda: self._reservation_transaction(record, epochs),
+            )
+        except (ManagedLocalError, CancelledError):
+            raise
+        except Exception:
+            # An execution commit may have succeeded. The recovery owner
+            # reads the exact assignment before permitting another attempt.
+            self._local_preparing[record.stage_work_id] = assignment_id
+            self._pending_local_assignment_reconciliation[assignment_id] = record.run_uri
+            self._local_assignment_retries.setdefault(assignment_id, _RecoveryRetry())
+            daemon._wake.set()
+            raise
+
+        observation = self._local_offer_timing()
+        self._record_reservation(record, assignment_id, observation[0] if observation else None)
 
         def observe_and_finalize() -> None:
-            run_managed_local_assignment(
-                coordinator=self.coordinator,
-                authority=authority,
-                journal=journal,
-                assignment=assignment,
-                worker_request=worker_request,
-                claims=claims,
-                providers=self.providers,
-                run_store=self.run_store,
-                max_parallel_stages=intent.max_parallel_stages,
-                decision_receipt=decision_receipt,
-                agent_root=agent_root,
-                supervisor=supervisor,
-                resident_launch_profile=launch_profile,
+            _run_reserved_local_assignment(
+                prepared, coordinator=self.coordinator, authority=authority, journal=journal,
+                providers=self.providers, run_store=self.run_store, supervisor=supervisor,
+                resident_launch_profile=launch_profile, embedded_recovery=self._embedded_recovery,
+                decision_revision=decision_revision,
                 cancellation_requested=lambda: self._install_cancellation_if_requested(
-                    admission, authority, intent.plan.stage_order
+                    admission, authority, intent.plan.stage_order, attempt_id=assignment.attempt_id
                 ),
-                suspend_requested=(
-                    None if self.daemon is None else self.daemon._stop.is_set
-                ),
-                execution_started=started,
+                suspend_requested=daemon._stop.is_set, execution_started=execution_started,
             )
 
-        prior = self._local_assignment_futures.get(assignment.assignment_id)
-        if prior is None:
-            prior = self._local_assignment_workers.submit(observe_and_finalize)
-            daemon = self.daemon
-            if daemon is not None:
-                prior.add_done_callback(lambda _future: daemon._wake.set())
-            self._local_assignment_futures[assignment.assignment_id] = prior
-        while not accepted.wait(timeout=0.01):
-            if prior.done():
-                # A completed no-start failure or terminal replay has no new
-                # start notification. Propagate errors, then let the next
-                # cycle project terminal truth without inventing a start.
-                prior.result()
-                return False
+        self._local_capacity_generation += 1
+        self._cycle_local_offer = None
+        future = self._local_assignment_workers.submit(observe_and_finalize)
+        self._local_assignment_futures[assignment_id] = future
+        self._local_preparing[record.stage_work_id] = assignment_id
+        future.add_done_callback(lambda _, uri=record.run_uri: self._completed_local_runs.post(uri))
+        self._ready_preparations.discard((record.run_uri, record.stage_name))
+        daemon._activate_admission(admission.admission_id)
         return True
 
+    def _recover_undelivered_remote(self, assignment: ManagedAssignment, authority: _ScopedCoordinatorAuthority) -> None:
+        """Undo interrupted pre-delivery dispatch only after joining its exact bind."""
+        identity = assignment.assignment_id
+        if self._remote_delivery_retained(identity) or self._recovery_retains_assignment(identity):
+            return
+        state = self.coordinator.prestart_state(identity)
+        if state is None:
+            return
+        if state == "reserved":
+            try:
+                authority.bind_prepared_attempt(
+                    assignment.run_uri, assignment_id=identity, attempt_id=assignment.attempt_id,
+                    expected_revision=self._reserved_decision_revision(assignment),
+                )
+            except PreparedAttemptBindRejected:
+                self.coordinator.release_unbound(identity)
+                return
+            self.coordinator.advance(identity, expected="reserved", next_state="bound")
+        authority.unbind_prepared_attempt(assignment.run_uri, assignment_id=identity, attempt_id=assignment.attempt_id)
+        self.coordinator.release_unaccepted(identity, reopen_offer=True)
+
+    def _recover_remote_reservations(self, admission: LocalDaemonAdmission, authority: _ScopedCoordinatorAuthority):
+        pending = self._pending_remote_reservations.get(admission.run_uri)
+        if pending is None:
+            return
+        for identity, assignment in tuple(pending.items()):
+            if not self._attempt_cancel_requested(assignment.run_uri, assignment.attempt_id):
+                yield partial(self._recover_undelivered_remote, assignment, authority)
+            # Cancelled assignments are joined by the existing pre-grant cancellation owner.
+            pending.pop(identity)
+        if not pending:
+            self._pending_remote_reservations.pop(admission.run_uri, None)
+
+    def _refresh_rejected_decision(self, admission: LocalDaemonAdmission) -> None:
+        self.dispatch_observations.invalidate_admission(admission.admission_id)
+        self._observed_ready.pop(admission.admission_id, None)
+        self._completed_local_runs.post(admission.run_uri)
+
     def _remote_delivery_retained(self, assignment_id: str) -> bool:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             row = conn.execute(
                 "SELECT 1 FROM remote_assignments r JOIN agent_deliveries d "
                 "ON d.assignment_id = r.assignment_id "
@@ -5381,9 +6611,10 @@ class LocalDaemonExecution:
         admission: LocalDaemonAdmission,
         authority: _ScopedCoordinatorAuthority,
         stage_names: Sequence[str],
+        *, attempt_id: str | None = None,
     ) -> bool:
         return self._install_run_cancellation_if_requested(
-            admission.run_uri, authority, stage_names
+            admission.run_uri, authority, stage_names, attempt_id=attempt_id
         )
 
     def _install_run_cancellation_if_requested(
@@ -5391,10 +6622,13 @@ class LocalDaemonExecution:
         run_uri: str,
         authority: _ScopedCoordinatorAuthority,
         stage_names: Sequence[str],
+        *, attempt_id: str | None = None,
     ) -> bool:
         operation_id = self._run_cancellation_operation(run_uri)
         if operation_id is None:
-            return False
+            return attempt_id is not None and self._attempt_cancel_requested(run_uri, attempt_id)
+        if self._action_resolution is not None:
+            self._action_resolution.detach_graph(run_uri, operation_id)
         authority.install_cancellation_epoch(
             run_uri,
             CancellationEpochRequest(
@@ -5404,7 +6638,7 @@ class LocalDaemonExecution:
                 stage_names=tuple(stage_names),
             ),
         )
-        return True
+        return attempt_id is None or self._attempt_cancel_requested(run_uri, attempt_id)
 
     def _daemon_owner(self) -> LocalDaemon:
         if self.daemon is None:
@@ -5438,14 +6672,7 @@ class LocalDaemonExecution:
 
         record = self._remote_assignment_record(assignment_id)
         authority = self._remote_authority(str(record["run_uri"]))
-        operation_id = self._run_cancellation_operation(str(record["run_uri"]))
-        if (
-            operation_id is not None
-            and authority.read_cancellation_epoch_receipt(
-                str(record["run_uri"]), operation_id
-            )
-            is not None
-        ):
+        if self._attempt_cancel_requested(str(record["run_uri"]), str(record["attempt_id"])):
             return False
         granted = authority.grant_prepared_attempt(
             str(record["run_uri"]),
@@ -5499,7 +6726,13 @@ class LocalDaemonExecution:
         )
         if granted.fencing_token != fence:
             raise QueueConflictError("remote execution fence conflicts")
-        authority.confirm_execution_started(str(record["run_uri"]), fence=granted)
+        # A granted launch may create its process after cancellation wins the
+        # authority epoch. Retain that physical start for containment without
+        # attempting the now-forbidden logical transition to running.
+        if not self._attempt_cancel_requested(
+            str(record["run_uri"]), str(record["attempt_id"])
+        ):
+            authority.confirm_execution_started(str(record["run_uri"]), fence=granted)
         state = self.coordinator.state(assignment_id)
         if state == "granted":
             self.coordinator.advance(
@@ -5527,6 +6760,15 @@ class LocalDaemonExecution:
             )
             - 1
         )
+
+    def remote_publication_fence(self, assignment_id: str, *, fence: str) -> None:
+        """Validate current authority ownership before retaining shared publication."""
+        record = self._remote_assignment_record(assignment_id)
+        authority = self._remote_authority(str(record["run_uri"]))
+        granted = authority.grant_prepared_attempt(str(record["run_uri"]),
+            assignment_id=assignment_id, attempt_id=str(record["attempt_id"]))
+        if granted.fencing_token != fence:
+            raise QueueConflictError("shared publication fence conflicts")
 
     def remote_commit(
         self,
@@ -5582,7 +6824,11 @@ class LocalDaemonExecution:
                     },
                 ),
             )
-            if report.status is StageStatus.CANCELLED and not record["start_permitted"]:
+            if report.status is StageStatus.CANCELLED and (
+                not record["start_permitted"] or report.process_created is False
+            ):
+                # An exact supervisor rejection can win after the permit reply.
+                # That positive no-start result still owns the first event.
                 self.coordinator.record_event(
                     assignment_id,
                     1,
@@ -5625,8 +6871,6 @@ class LocalDaemonExecution:
         container_metadata: Mapping[str, PlainData] | None = None,
         scheduler_metadata: Mapping[str, PlainData] | None = None,
     ) -> None:
-        if report.schema_version == 1:
-            return
         metadata: dict[str, PlainData] = {
             **dict(report.executor_metadata or {}),
             "process_created": report.process_created,
@@ -5698,38 +6942,11 @@ class LocalDaemonExecution:
         incarnation: str,
         capability: str,
     ) -> SlurmStageRecord:
-        retained = self.slurm_assignments.read_operation(operation_id)
-        profile = self._slurm_profile(
-            retained.assignment.profile_id,
-            retained.assignment.profile_configuration_fingerprint,
+        return self._bootstrap.slurm_register(
+            principal_id=principal_id, credential_id=credential_id, operation_id=operation_id,
+            request_digest=request_digest, job_id=job_id, cluster=cluster,
+            incarnation=incarnation, capability=capability,
         )
-        self._require_slurm_profile_principal(profile, principal_id, credential_id)
-        if (
-            retained.assignment.profile_id != profile.profile_id
-            or retained.assignment.profile_descriptor != profile.descriptor
-            or retained.assignment.profile_configuration_fingerprint
-            != profile.configuration_fingerprint
-            or retained.assignment.request_digest != request_digest
-        ):
-            raise QueueConflictError("SLURM bootstrap profile conflicts")
-        # A rejected capability must not associate or conflict a scheduler
-        # handle.  The assignment store owns proof, binding, consumption, and
-        # replay in one transaction; only that proof can cross the submission
-        # mutation boundary below.
-        submission_before = self.slurm_submissions.read(operation_id)
-        if submission_before.job_id is not None and (
-            submission_before.job_id != job_id or submission_before.cluster != cluster
-        ):
-            raise QueueConflictError("SLURM bootstrap job handle conflicts")
-        registered = self.slurm_assignments.register_bootstrap(
-            operation_id,
-            request_digest=request_digest,
-            job_id=job_id,
-            cluster=cluster,
-            incarnation=incarnation,
-            capability=capability,
-        )
-        return registered
 
     def slurm_input_chunk(
         self,
@@ -5741,11 +6958,9 @@ class LocalDaemonExecution:
         transfer_id: str,
         offset: int,
     ) -> tuple[bytes, bool]:
-        self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
-        )
-        return self.slurm_assignments.read_input_chunk(
-            assignment_id, incarnation, transfer_id, offset
+        return self._bootstrap.slurm_input_chunk(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, transfer_id=transfer_id, offset=offset,
         )
 
     def slurm_inputs_ready(
@@ -5756,10 +6971,10 @@ class LocalDaemonExecution:
         assignment_id: str,
         incarnation: str,
     ) -> bool:
-        self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_inputs_ready(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation,
         )
-        return self.slurm_assignments.mark_input_ready(assignment_id, incarnation)
 
     def slurm_grant(
         self,
@@ -5769,33 +6984,10 @@ class LocalDaemonExecution:
         assignment_id: str,
         incarnation: str,
     ) -> str:
-        record = self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_grant(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation,
         )
-        if not record.input_ready:
-            raise QueueConflictError("SLURM grant requires durable inputs")
-        if record.fence is not None:
-            return record.fence
-        with sqlite3.connect(self.config.control_database) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            cancellation = conn.execute(
-                "SELECT cancellation_operation_id FROM managed_admissions "
-                "WHERE run_uri = ?",
-                (record.assignment.run_uri,),
-            ).fetchone()
-            if cancellation is not None and cancellation[0] is not None:
-                raise QueueConflictError("SLURM assignment run is cancelling")
-            authority = self._remote_authority(record.assignment.run_uri)
-            fence = authority.grant_prepared_attempt(
-                record.assignment.run_uri,
-                assignment_id=assignment_id,
-                attempt_id=record.assignment.attempt_id,
-            )
-            self.slurm_assignments.mark_granted(
-                assignment_id, incarnation, fence.fencing_token
-            )
-            conn.commit()
-        return fence.fencing_token
 
     def slurm_start_permit(
         self,
@@ -5805,31 +6997,12 @@ class LocalDaemonExecution:
         assignment_id: str,
         incarnation: str,
         fence: str,
+        request_id: str | None = None,
     ) -> bool:
-        record = self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_start_permit(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, fence=fence, request_id=request_id,
         )
-        if record.fence != fence or record.state not in {
-            "granted",
-            "running",
-            "terminal",
-            "logical_released",
-            "released",
-        }:
-            raise QueueConflictError("SLURM start permit fence conflicts")
-        with sqlite3.connect(self.config.control_database) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            cancellation = conn.execute(
-                "SELECT cancellation_operation_id FROM managed_admissions "
-                "WHERE run_uri = ?",
-                (record.assignment.run_uri,),
-            ).fetchone()
-            if cancellation is not None and cancellation[0] is not None:
-                conn.commit()
-                return False
-            permitted = self.slurm_assignments.consume_start(assignment_id)
-            conn.commit()
-            return permitted
 
     def slurm_started(
         self,
@@ -5841,24 +7014,9 @@ class LocalDaemonExecution:
         fence: str,
         process_execution_id: str,
     ) -> None:
-        _safe_identifier(process_execution_id, "SLURM process execution ID")
-        record = self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
-        )
-        authority = self._remote_authority(record.assignment.run_uri)
-        granted = authority.grant_prepared_attempt(
-            record.assignment.run_uri,
-            assignment_id=assignment_id,
-            attempt_id=record.assignment.attempt_id,
-        )
-        if granted.fencing_token != fence:
-            raise QueueConflictError("SLURM execution fence conflicts")
-        authority.confirm_execution_started(record.assignment.run_uri, fence=granted)
-        self.slurm_assignments.mark_running(
-            assignment_id,
-            incarnation,
-            fence,
-            process_execution_id,
+        return self._bootstrap.slurm_started(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, fence=fence, process_execution_id=process_execution_id,
         )
 
     def slurm_declare_report(
@@ -5871,10 +7029,10 @@ class LocalDaemonExecution:
         fence: str,
         report: _RemoteExecutionReport,
     ) -> None:
-        self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_declare_report(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, fence=fence, report=report,
         )
-        self.slurm_assignments.declare_report(assignment_id, incarnation, fence, report)
 
     def slurm_output_chunk(
         self,
@@ -5888,15 +7046,9 @@ class LocalDaemonExecution:
         data: bytes,
         final: bool,
     ) -> int:
-        self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
-        )
-        return self.slurm_assignments.write_output_chunk(
-            assignment_id,
-            incarnation,
-            transfer_id,
-            offset,
-            data,
+        return self._bootstrap.slurm_output_chunk(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, transfer_id=transfer_id, offset=offset, data=data,
             final=final,
         )
 
@@ -5909,25 +7061,53 @@ class LocalDaemonExecution:
         incarnation: str,
         fence: str,
     ) -> None:
-        record = self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_commit_result(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation, fence=fence,
         )
-        self._slurm_finalize_record(record, fence)
 
-    def _slurm_finalize_record(self, record: SlurmStageRecord, fence: str) -> None:
+    def _slurm_finalize_record(
+        self, record: SlurmStageRecord, fence: str, *,
+        _defer_publication: bool = False, _publication: _SlurmPublicationRequired | None = None,
+    ) -> None:
         assignment_id = record.assignment.assignment_id
         incarnation = cast(str, record.bootstrap_incarnation)
-        report, outputs = self.slurm_assignments.committed_result(
-            assignment_id, incarnation, fence
-        )
         authority = self._remote_authority(record.assignment.run_uri)
-        granted = authority.grant_prepared_attempt(
-            record.assignment.run_uri,
-            assignment_id=assignment_id,
-            attempt_id=record.assignment.attempt_id,
+        def require_terminal_fence() -> ExecutionFence:
+            observed = authority.read_prepared_binding(
+                record.assignment.run_uri, assignment_id=assignment_id,
+                attempt_id=record.assignment.attempt_id,
+            )
+            if observed.fence is None or observed.fence.fencing_token != fence or record.fence != fence:
+                raise QueueConflictError("SLURM terminal fence conflicts")
+            return observed.fence
+
+        granted = require_terminal_fence()
+        shared_outputs = None
+        if record.report is not None and record.report.output_kind == "shared":
+            from ._shared_publication import prepare_publication, accept_publication
+
+            if _publication is not None:
+                if not _publication.validates(self, record, fence):
+                    raise QueueConflictError("SLURM publication context changed during verification")
+                publication = _publication.prepared
+            elif _defer_publication:
+                if self.slurm_assignments.schema_version >= 5:
+                    self.slurm_assignments.request_publication(assignment_id, incarnation, fence)
+                raise _SlurmPublicationRequired(self, record, fence)
+            else:
+                publication = prepare_publication(
+                    record.delivery, record.report, self.config.coordinator_shared_roots,
+                    agent_id=record.assignment.agent_id, fence=fence,
+                )
+            # Verification may perform substantial storage IO. Reauthorize the
+            # same attempt before publishing, including a concurrent cancellation.
+            require_terminal_fence()
+            assert publication is not None  # A prepared publication owns shared outputs.
+            shared_outputs = accept_publication(publication)
+        report, outputs = self.slurm_assignments.committed_result(
+            assignment_id, incarnation, fence, shared_outputs=shared_outputs,
         )
-        if granted.fencing_token != fence:
-            raise QueueConflictError("SLURM terminal fence conflicts")
         if report.status is StageStatus.SUCCEEDED:
             authority.record_output_commit(
                 record.assignment.run_uri,
@@ -6009,6 +7189,7 @@ class LocalDaemonExecution:
             ),
         )
         self.slurm_assignments.mark_terminal(assignment_id)
+        self.slurm_assignments.complete_publication(assignment_id, incarnation, fence)
 
     def slurm_release(
         self,
@@ -6018,35 +7199,11 @@ class LocalDaemonExecution:
         assignment_id: str,
         incarnation: str,
     ) -> None:
-        self._slurm_authorized_record(
-            principal_id, credential_id, assignment_id, incarnation
+        return self._bootstrap.slurm_release(
+            principal_id=principal_id, credential_id=credential_id, assignment_id=assignment_id,
+            incarnation=incarnation,
         )
-        record = self.slurm_assignments.read(assignment_id)
-        if record.state == "terminal":
-            self.slurm_assignments.advance(
-                assignment_id, expected="terminal", next_state="logical_released"
-            )
 
-    def _slurm_authorized_record(
-        self,
-        principal_id: str,
-        credential_id: str | None,
-        assignment_id: str,
-        incarnation: str,
-    ) -> SlurmStageRecord:
-        record = self.slurm_assignments.read(assignment_id)
-        profile = self._slurm_profile(
-            record.assignment.profile_id,
-            record.assignment.profile_configuration_fingerprint,
-        )
-        self._require_slurm_profile_principal(profile, principal_id, credential_id)
-        if (
-            record.assignment.profile_id != profile.profile_id
-            or record.assignment.profile_descriptor != profile.descriptor
-            or record.bootstrap_incarnation != incarnation
-        ):
-            raise QueueConflictError("SLURM bootstrap authorization conflicts")
-        return record
 
     def _slurm_profile_for_principal(
         self, principal_id: str, credential_id: str | None
@@ -6082,20 +7239,9 @@ class LocalDaemonExecution:
             None,
         )
 
-    @staticmethod
-    def _require_slurm_profile_principal(
-        profile: SlurmReadyStageProfile,
-        principal_id: str,
-        credential_id: str | None,
-    ) -> None:
-        if (
-            profile.bootstrap_principal_id != principal_id
-            or profile.credential_reference != credential_id
-        ):
-            raise QueueServiceError("SLURM bootstrap principal is not authorized")
 
     def _remote_assignment_record(self, assignment_id: str) -> sqlite3.Row:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT * FROM remote_assignments WHERE assignment_id = ?",
@@ -6136,8 +7282,16 @@ class LocalDaemonExecution:
             else daemon._recovery_fences_ordinary_terminal(assignment_id)
         )
 
+    def _action_attempt_needed(self, run_uri: str, attempt_id: str) -> bool:
+        with self.config.connect_database(self.config.control_database) as conn:
+            return action_attempt_needed(conn, run_uri, attempt_id)
+
+    def _attempt_cancel_requested(self, run_uri: str, attempt_id: str) -> bool:
+        with self.config.connect_database(self.config.control_database) as conn:
+            return action_attempt_cancelled(conn, run_uri, attempt_id)
+
     def _run_cancellation_operation(self, run_uri: str) -> str | None:
-        with sqlite3.connect(self.config.control_database) as conn:
+        with self.config.connect_database(self.config.control_database) as conn:
             row = conn.execute(
                 "SELECT cancellation_operation_id FROM managed_admissions "
                 "WHERE run_uri = ?",
@@ -6158,7 +7312,7 @@ class LocalDaemonExecution:
         if not self.config.execution_database.is_file():
             return set()
         try:
-            with sqlite3.connect(self.config.execution_database) as conn:
+            with self.config.connect_database(self.config.execution_database) as conn:
                 rows = conn.execute(
                     "SELECT assignment_id FROM coordinator_assignments "
                     "WHERE state IN ("
@@ -6169,7 +7323,7 @@ class LocalDaemonExecution:
                 capacity_holding = {str(row[0]) for row in rows}
             remote_assignment_ids: set[str] = set()
             if self.config.control_database.is_file():
-                with sqlite3.connect(self.config.control_database) as conn:
+                with self.config.connect_database(self.config.control_database) as conn:
                     table = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type = 'table' "
                         "AND name = 'remote_assignments'"
@@ -6186,40 +7340,15 @@ class LocalDaemonExecution:
         return capacity_holding - remote_assignment_ids
 
 
-def _stage_work(store: SQLiteStageWorkStore, stage_work_id: str) -> StageWorkRecord:
-    for record in store.list_stage_work():
-        if record.stage_work_id == stage_work_id:
-            return record
-    raise QueueServiceError("selected stage work disappeared before reservation")
 
 
-def _safe_identifier(value: object, field: str) -> str:
-    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:@+"
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > 160
-        or any(char not in allowed for char in value)
-    ):
-        raise QueueServiceError(f"{field} is invalid")
-    return value
+def _cancelled_stage_attempts(snapshot: AuthoritativeRunSnapshot, stage_name: str) -> frozenset[str]:
+    return frozenset(
+        attempt.attempt_id for stage in snapshot.stages if stage.stage_name == stage_name
+        for attempt in stage.attempts if attempt.status is StageStatus.CANCELLED
+    )
 
 
-def _slurm_state_diagnostic(state: str) -> str | None:
-    return {
-        "reserved": "slurm_awaiting_authority_bind",
-        "bound": "slurm_awaiting_submission",
-        "submitting": "slurm_submission_unknown",
-        "unknown": "slurm_submission_unknown",
-        "conflict": "slurm_submission_conflict",
-        "rejected": "slurm_submission_rejected",
-        "accepted": "slurm_bootstrap_awaiting_registration",
-        "granted": "slurm_bootstrap_awaiting_start",
-        "running": "slurm_loom_result_awaiting_commit",
-        "terminal": "slurm_result_committed",
-        "logical_released": "slurm_release_awaiting_acknowledgement",
-        "released": "slurm_released",
-    }.get(state)
 
 
 def _produced_outputs(
@@ -6234,122 +7363,6 @@ def _produced_outputs(
     }
 
 
-def _run_result_owner_view(
-    config: LocalDaemonConfig,
-    admission: LocalDaemonAdmission,
-    *,
-    snapshot: AuthoritativeRunSnapshot | None,
-    authority_failure: Exception | None = None,
-    clock: Callable[[], str],
-) -> Mapping[str, PlainData]:
-    """Project persisted failures and launch controls as one fail-closed view."""
-
-    observed_at = clock()
-    try:
-        if snapshot is None:
-            if authority_failure is None:
-                raise QueueServiceError("failed-stage authority is unavailable")
-            raise QueueServiceError(
-                "failed-stage authority is unavailable"
-            ) from authority_failure
-        store = LocalRunStore(config.run_store_root)
-        store.open_run(admission.run_uri)
-        raw_plan = store.read_plan(admission.run_uri)
-        if raw_plan is None:
-            raise QueueServiceError("run-store plan is unavailable")
-        plan = ExecutionPlan.from_dict(raw_plan)
-        if plan.run_uri != admission.run_uri:
-            raise QueueServiceError("run-store plan does not match admission")
-        resolved_snapshot = store.read_config_snapshot(admission.run_uri, "resolved")
-        if resolved_snapshot is None:
-            raise QueueServiceError("run-store resolved pipeline is unavailable")
-        resolved = json_loads(resolved_snapshot, path="config/resolved.json")
-        if not isinstance(resolved, Mapping) or "pipeline" not in resolved:
-            raise QueueServiceError("run-store resolved pipeline is invalid")
-        pipeline = parse_pipeline_config(resolved["pipeline"])
-        if set(plan.stage_order) != set(pipeline.stage_names):
-            raise QueueServiceError("run-store plan and pipeline disagree")
-
-        failures: list[PlainData] = []
-        controls: list[PlainData] = []
-        failed_stage_count = 0
-        stages = {stage.stage_name: stage for stage in snapshot.stages}
-        for stage_name in plan.stage_order:
-            stage = stages.get(stage_name)
-            if (
-                stage is not None
-                and stage.status
-                in {StageStatus.SUCCEEDED, StageStatus.FAILED, StageStatus.CANCELLED}
-                and stage.attempts
-            ):
-                attempt = stage.attempts[-1].attempt
-                result_payload = store.read_stage_worker_result(
-                    admission.run_uri, stage_name, attempt=attempt
-                )
-                if result_payload is not None:
-                    result = StageWorkerResult.from_dict(result_payload)
-                    if (
-                        result.run_uri != admission.run_uri
-                        or result.stage_name != stage_name
-                        or result.attempt != attempt
-                    ):
-                        raise QueueServiceError(
-                            "persisted stage result conflicts with identity"
-                        )
-                    evidence = result.executor_metadata.get("resource_controls")
-                    if evidence is not None:
-                        controls.append(
-                            {
-                                "stage_name": stage_name,
-                                "attempt": attempt,
-                                "controls": evidence,
-                            }
-                        )
-            if stage is None or stage.status is not StageStatus.FAILED:
-                continue
-            failed_stage_count += 1
-            if not stage.attempts:
-                raise QueueServiceError("failed stage has no authoritative attempt")
-            persisted = store.read_stage_failure(admission.run_uri, stage_name)
-            if persisted is None:
-                raise QueueServiceError("failed stage has no persisted failure")
-            failure = ExecutionFailure.from_dict(persisted)
-            if (
-                failure.run_uri != admission.run_uri
-                or failure.stage_name != stage_name
-                or failure.attempt != stage.attempts[-1].attempt
-            ):
-                raise QueueServiceError("persisted stage failure conflicts with status")
-            failures.append(failure.to_dict())
-        if (
-            admission.state is LocalDaemonAdmissionState.FAILED
-            and failed_stage_count == 0
-        ):
-            raise QueueServiceError("failed admission has no persisted failure")
-    except Exception as exc:
-        return {
-            "owner": "run-store",
-            "availability": "unavailable",
-            "state": "unavailable",
-            "observed_at": observed_at,
-            "freshness": "unavailable",
-            "diagnostic": "run_store_unavailable",
-            "diagnostic_failure": project_diagnostic_failure(exc),
-            "failures": [],
-        }
-    return {
-        "owner": "run-store",
-        "availability": "available",
-        "state": "populated" if failures or controls else "empty",
-        "observed_at": observed_at,
-        "freshness": "current",
-        "diagnostic": None,
-        "diagnostic_failure": None,
-        "failures": failures,
-        **({"resource_controls": controls} if controls else {}),
-    }
-
-
 def build_local_daemon_owner_views(
     config: LocalDaemonConfig,
     admissions: tuple[LocalDaemonAdmission, ...],
@@ -6358,492 +7371,20 @@ def build_local_daemon_owner_views(
     agent_id: str | None = "agent",
     clock: Callable[[], str] = utc_timestamp,
     admission_revision: int = 0,
+    observe_storage: StorageObserver | None = None,
 ) -> tuple[Mapping[str, PlainData], ...]:
     """Join labelled owner snapshots without claiming cross-owner atomicity."""
 
     if not admissions:
         return ()
     run_uris = tuple(sorted({item.run_uri for item in admissions}))
-    run_placeholders = ",".join("?" for _ in run_uris)
-    stage_work_by_run: dict[str, list[dict[str, PlainData]]] = {}
-    assignments_by_run: dict[str, list[dict[str, PlainData]]] = {}
-    slurm_by_run: dict[str, list[dict[str, PlainData]]] = {}
-    slurm_submission_by_operation: dict[str, dict[str, PlainData]] = {}
-    agent_work_by_run: dict[str, list[dict[str, PlainData]]] = {}
-    execution_available = False
-    agent_available = False
-    scheduling_revision: int | None = None
-    assignment_revision: int | None = None
-    agent_revision: int | None = None
-    admission_observed_at = clock()
-    try:
-        with _connect_existing_sqlite(config.execution_database) as conn:
-            conn.execute("BEGIN")
-            _verify_owner_store_binding(
-                conn, role="coordinator", stable_id=coordinator_id
-            )
-            revisions = {
-                str(row[0]): int(row[1])
-                for row in conn.execute(
-                    "SELECT axis, revision FROM local_daemon_status_revisions"
-                )
-            }
-            scheduling_revision = revisions["scheduling"]
-            assignment_revision = revisions["assignment"]
-            for (payload,) in conn.execute(
-                "SELECT record_json FROM stage_work WHERE run_uri IN ("
-                f"{run_placeholders}) ORDER BY stage_work_id",
-                run_uris,
-            ):
-                record = StageWorkRecord.from_dict(json.loads(str(payload)))
-                stage_work_by_run.setdefault(record.run_uri, []).append(
-                    {
-                        "stage_work_id": record.stage_work_id,
-                        "stage_name": record.stage_name,
-                        "state": record.scheduling_state.value,
-                        "projection_revision": record.projection_revision,
-                    }
-                )
-            for row in conn.execute(
-                "SELECT assignment_id, identity_json, run_uri, stage_work_id, state, "
-                "agent_id, session_id, offer_id, claim_id, receipt_json "
-                "FROM coordinator_assignments "
-                f"WHERE run_uri IN ({run_placeholders}) ORDER BY assignment_id",
-                run_uris,
-            ):
-                assignment = _assignment_from_dict(json.loads(str(row[1])))
-                if (
-                    assignment.assignment_id != str(row[0])
-                    or assignment.run_uri != str(row[2])
-                    or assignment.stage_work_id != str(row[3])
-                    or assignment.agent_id != str(row[5])
-                    or assignment.session_id != str(row[6])
-                    or assignment.offer_id != str(row[7])
-                    or assignment.claim_id != str(row[8])
-                ):
-                    raise QueueServiceError(
-                        "coordinator assignment identity conflicts with its index"
-                    )
-                assignments_by_run.setdefault(str(row[2]), []).append(
-                    {
-                        "assignment_id": str(row[0]),
-                        "target": "managed_agent",
-                        "state": str(row[4]),
-                        "run_uri": assignment.run_uri,
-                        "stage_work_id": assignment.stage_work_id,
-                        "stage_name": assignment.stage_name,
-                        "attempt": assignment.attempt,
-                        "agent_id": assignment.agent_id,
-                        "session_id": str(row[6]),
-                        "offer_id": str(row[7]),
-                        "claim_id": str(row[8]),
-                        "decline_reason_code": _read_decline_reason(
-                            conn, "coordinator_events", assignment.assignment_id
-                        ),
-                        "receipt_digest": hashlib.sha256(
-                            str(row[9]).encode("utf-8")
-                        ).hexdigest(),
-                    }
-                )
-            for operation_id, value_json in conn.execute(
-                "SELECT operation_id, value_json FROM ready_stage_submissions "
-                "WHERE operation_id IN (SELECT operation_id FROM "
-                "slurm_stage_assignments WHERE run_uri IN ("
-                f"{run_placeholders}))",
-                run_uris,
-            ):
-                submission = SlurmReadyStageSubmission.from_dict(
-                    json.loads(str(value_json))
-                )
-                slurm_submission_by_operation[str(operation_id)] = {
-                    "dispatch_state": submission.state.value,
-                    "scheduler_state": submission.scheduler_state,
-                    "scheduler_source": submission.scheduler_source,
-                    "scheduler_observed_at": submission.scheduler_observed_at,
-                    "conflicting_handles": [
-                        {"job_id": job_id, "cluster": cluster}
-                        for job_id, cluster in submission.conflicting_handles
-                    ],
-                    "cancel_requested": submission.cancel_requested,
-                }
-            for row in conn.execute(
-                "SELECT assignment_id, run_uri, state, profile_id, operation_id, "
-                "job_id, cluster, bootstrap_incarnation, input_ready, fence, "
-                "process_execution_id, report_json, identity_json FROM slurm_stage_assignments "
-                f"WHERE run_uri IN ({run_placeholders}) ORDER BY assignment_id",
-                run_uris,
-            ):
-                report_status: str | None = None
-                if row[11] is not None:
-                    report = json.loads(str(row[11]))
-                    if isinstance(report, Mapping) and isinstance(
-                        report.get("status"), str
-                    ):
-                        report_status = cast(str, report["status"])
-                slurm_by_run.setdefault(str(row[1]), []).append(
-                    {
-                        "assignment_id": str(row[0]),
-                        "target": "slurm",
-                        "agent_id": json.loads(str(row[12]))["agent_id"],
-                        "agent_root_id": json.loads(str(row[12]))["agent_root_id"],
-                        "state": str(row[2]),
-                        "profile_id": str(row[3]),
-                        "operation_id": str(row[4]),
-                        "job_id": None if row[5] is None else str(row[5]),
-                        "cluster": None if row[6] is None else str(row[6]),
-                        "bootstrap_registered": row[7] is not None,
-                        "input_ready": bool(row[8]),
-                        "fence_bound": row[9] is not None,
-                        "process_execution_id": (
-                            None if row[10] is None else str(row[10])
-                        ),
-                        "loom_result_status": report_status,
-                        "diagnostic": _slurm_state_diagnostic(str(row[2])),
-                        "submission": slurm_submission_by_operation.get(
-                            str(row[4]),
-                            {
-                                "dispatch_state": "unavailable",
-                                "scheduler_state": None,
-                                "scheduler_source": None,
-                                "scheduler_observed_at": None,
-                                "conflicting_handles": [],
-                                "cancel_requested": False,
-                            },
-                        ),
-                    }
-                )
-            execution_available = True
-    except Exception:  # corrupt owner data is unavailable, never partial healthy work
-        stage_work_by_run.clear()
-        assignments_by_run.clear()
-        slurm_by_run.clear()
-        slurm_submission_by_operation.clear()
-        scheduling_revision = None
-        assignment_revision = None
-        execution_available = False
-    execution_observed_at = clock()
-    if config.agent_root is not None and agent_id is not None:
-        try:
-            with _connect_existing_sqlite(config.agent_journal) as conn:
-                conn.execute("BEGIN")
-                _verify_owner_store_binding(
-                    conn, role="local-agent", stable_id=agent_id
-                )
-                revision_row = conn.execute(
-                    "SELECT revision FROM local_daemon_status_revision"
-                ).fetchone()
-                if revision_row is None:
-                    raise sqlite3.DatabaseError("agent status revision is missing")
-                agent_revision = int(revision_row[0])
-                assignment_ids = tuple(
-                    sorted(
-                        {
-                            cast(str, item["assignment_id"])
-                            for values in assignments_by_run.values()
-                            for item in values
-                        }
-                    )
-                )
-                assignment_placeholders = ",".join("?" for _ in assignment_ids)
-                rows = (
-                    ()
-                    if not assignment_ids
-                    else conn.execute(
-                        "SELECT assignment_id, identity_json, state, "
-                        "process_execution_id, grant_fence, availability_revision "
-                        "FROM assignments WHERE assignment_id IN ("
-                        f"{assignment_placeholders}) ORDER BY assignment_id",
-                        assignment_ids,
-                    )
-                )
-                for row in rows:
-                    assignment = _assignment_from_dict(json.loads(str(row[1])))
-                    if assignment.assignment_id != str(row[0]):
-                        raise QueueServiceError(
-                            "agent assignment identity conflicts with its index"
-                        )
-                    run_uri = assignment.run_uri
-                    agent_work_by_run.setdefault(run_uri, []).append(
-                        {
-                            "assignment_id": str(row[0]),
-                            "state": str(row[2]),
-                            "process_execution_id": (
-                                None if row[3] is None else str(row[3])
-                            ),
-                            "execution_fence": (
-                                None if row[4] is None else str(row[4])
-                            ),
-                            "availability_revision": (
-                                None if row[5] is None else str(row[5])
-                            ),
-                        }
-                    )
-                agent_available = True
-        except Exception:
-            agent_work_by_run.clear()
-            agent_revision = None
-            agent_available = False
-    agent_observed_at = clock()
+    from ._owner_journals import read_owner_journals
 
-    views: list[Mapping[str, PlainData]] = []
-    for admission in admissions:
-        authority_view: dict[str, PlainData]
-        authority_observed_at = clock()
-        snapshot: AuthoritativeRunSnapshot | None = None
-        authority_failure: Exception | None = None
-        cancellation_receipt: dict[str, PlainData] | None = None
-        try:
-            factory = config.coordinator_authority_factory
-            if factory is None:
-                raise QueueServiceError("coordinator authority factory is unavailable")
-            authority = factory(admission.run_uri)
-            snapshot = authority.open_run(admission.run_uri)
-            if admission.cancellation_operation_id is not None:
-                receipt = authority.read_cancellation_epoch_receipt(
-                    admission.run_uri, admission.cancellation_operation_id
-                )
-                cancellation_receipt = None if receipt is None else receipt.to_dict()
-        except Exception as exc:
-            authority_failure = exc
-            authority_view = {
-                "owner": "per-run-authority",
-                "availability": "unavailable",
-                "state": "unavailable",
-                "diagnostic": "authority_unavailable",
-                "observed_at": authority_observed_at,
-                "freshness": "unavailable",
-            }
-        else:
-            authority_view = {
-                "owner": "per-run-authority",
-                "availability": "available",
-                "state": snapshot.status.value,
-                "observed_at": authority_observed_at,
-                "revision": snapshot.revision.to_dict(),
-                "stages": {
-                    stage.stage_name: stage.status.value for stage in snapshot.stages
-                },
-                "artifacts": {
-                    f"{stage.stage_name}.{fact.artifact_name}": fact.artifact.to_dict()
-                    for stage in snapshot.stages
-                    for fact in stage.artifact_facts
-                },
-                "stage_reasons": {
-                    stage.stage_name: stage.reason.to_dict()
-                    for stage in snapshot.stages
-                    if stage.reason is not None
-                },
-                "attempts": [
-                    {
-                        "stage_name": stage.stage_name,
-                        "attempt": attempt.attempt,
-                        "attempt_id": attempt.attempt_id,
-                        "state": attempt.status.value,
-                        "revision": attempt.revision.to_dict(),
-                    }
-                    for stage in snapshot.stages
-                    for attempt in stage.attempts
-                ],
-                "freshness": "current",
-            }
-        run_result_view = _run_result_owner_view(
-            config,
-            admission,
-            snapshot=snapshot,
-            authority_failure=authority_failure,
-            clock=clock,
-        )
-        view = ensure_plain_data(
-            {
-                "queue_item_id": admission.queue_item_id,
-                "run_uri": admission.run_uri,
-                "admission": {
-                    "owner": "coordinator",
-                    "availability": "available",
-                    "state": admission.state.value,
-                    "accepted_at": admission.accepted_at,
-                    "intent_digest": admission.intent_digest,
-                    "authority_operation_id": admission.authority_operation_id,
-                    "revision": admission_revision,
-                    "observed_at": admission_observed_at,
-                    "freshness": "current",
-                },
-                "authority": authority_view,
-                "run_result": run_result_view,
-                "scheduling": {
-                    "owner": "coordinator-stage-work",
-                    "availability": "available"
-                    if execution_available
-                    else "unavailable",
-                    "state": (
-                        "unavailable"
-                        if not execution_available
-                        else "populated"
-                        if stage_work_by_run.get(admission.run_uri)
-                        else "empty"
-                    ),
-                    "revision": scheduling_revision,
-                    "observed_at": execution_observed_at,
-                    "freshness": ("current" if execution_available else "unavailable"),
-                    "diagnostic": None
-                    if execution_available
-                    else "execution_store_unavailable",
-                    "work": stage_work_by_run.get(admission.run_uri, []),
-                },
-                "assignment": {
-                    "owner": "coordinator-assignments",
-                    "availability": "available"
-                    if execution_available
-                    else "unavailable",
-                    "state": (
-                        "unavailable"
-                        if not execution_available
-                        else "populated"
-                        if assignments_by_run.get(admission.run_uri)
-                        else "empty"
-                    ),
-                    "revision": assignment_revision,
-                    "observed_at": execution_observed_at,
-                    "freshness": ("current" if execution_available else "unavailable"),
-                    "diagnostic": None
-                    if execution_available
-                    else "execution_store_unavailable",
-                    "assignments": assignments_by_run.get(admission.run_uri, []),
-                },
-                "slurm": {
-                    "owner": "coordinator-slurm",
-                    "availability": (
-                        "available" if execution_available else "unavailable"
-                    ),
-                    "state": (
-                        "unavailable"
-                        if not execution_available
-                        else "populated"
-                        if slurm_by_run.get(admission.run_uri)
-                        else "empty"
-                    ),
-                    "revision": assignment_revision,
-                    "observed_at": execution_observed_at,
-                    "freshness": ("current" if execution_available else "unavailable"),
-                    "diagnostic": (
-                        None if execution_available else "execution_store_unavailable"
-                    ),
-                    "assignments": slurm_by_run.get(admission.run_uri, []),
-                },
-                "execution": {
-                    "owner": "local-agent",
-                    "availability": "available" if agent_available else "unavailable",
-                    "state": (
-                        "unavailable"
-                        if not agent_available
-                        else "populated"
-                        if agent_work_by_run.get(admission.run_uri)
-                        else "empty"
-                    ),
-                    "revision": agent_revision,
-                    "observed_at": agent_observed_at,
-                    "freshness": "current" if agent_available else "unavailable",
-                    "diagnostic": None
-                    if agent_available
-                    else "agent_journal_unavailable",
-                    "journal": agent_work_by_run.get(admission.run_uri, []),
-                },
-                "cancellation": {
-                    "owner": "coordinator-and-per-run-authority",
-                    "availability": authority_view["availability"],
-                    "state": (
-                        "requested_degraded"
-                        if authority_view["availability"] == "unavailable"
-                        and admission.cancellation_operation_id is not None
-                        else "terminal"
-                        if admission.state is LocalDaemonAdmissionState.CANCELLED
-                        else "terminal_prevailed"
-                        if admission.cancellation_operation_id is not None
-                        and admission.state
-                        in {
-                            LocalDaemonAdmissionState.SUCCEEDED,
-                            LocalDaemonAdmissionState.FAILED,
-                        }
-                        else "settling"
-                        if admission.state is LocalDaemonAdmissionState.CANCELLING
-                        else "effective"
-                        if cancellation_receipt is not None
-                        else "requested"
-                        if admission.cancellation_operation_id is not None
-                        else "not_requested"
-                    ),
-                    "requested": admission.cancellation_operation_id is not None,
-                    "operation_id": admission.cancellation_operation_id,
-                    "principal": admission.cancellation_principal_id,
-                    "effective": cancellation_receipt is not None,
-                    "settling": admission.state is LocalDaemonAdmissionState.CANCELLING,
-                    "terminal": admission.state
-                    in {
-                        LocalDaemonAdmissionState.CANCELLED,
-                        LocalDaemonAdmissionState.SUCCEEDED,
-                        LocalDaemonAdmissionState.FAILED,
-                    },
-                    "receipt": cancellation_receipt,
-                    "observed_at": authority_observed_at,
-                    "freshness": (
-                        "current"
-                        if authority_view["availability"] == "available"
-                        else "unavailable"
-                    ),
-                },
-                "service": {
-                    "owner": "local-daemon",
-                    "availability": (
-                        "available"
-                        if (
-                            execution_available
-                            and agent_available
-                            and authority_view["availability"] == "available"
-                        )
-                        else "unavailable"
-                    ),
-                    "state": (
-                        "healthy"
-                        if (
-                            execution_available
-                            and agent_available
-                            and authority_view["availability"] == "available"
-                        )
-                        else "degraded"
-                    ),
-                    "diagnostic": (
-                        None
-                        if (
-                            execution_available
-                            and agent_available
-                            and authority_view["availability"] == "available"
-                        )
-                        else "owner_status_unavailable"
-                    ),
-                    "revision": {
-                        "admission": admission_revision,
-                        "scheduling": scheduling_revision,
-                        "assignment": assignment_revision,
-                        "execution": agent_revision,
-                    },
-                    "observed_at": clock(),
-                    "freshness": (
-                        "current"
-                        if (
-                            execution_available
-                            and agent_available
-                            and authority_view["availability"] == "available"
-                        )
-                        else "unavailable"
-                    ),
-                },
-            },
-            path="local_daemon_status.runs",
-        )
-        if not isinstance(view, dict):
-            raise AssertionError("local daemon owner view must be a mapping")
-        views.append(view)
-    return tuple(views)
+    view_for = read_owner_journals(
+        config, run_uris, coordinator_id=coordinator_id, agent_id=agent_id, clock=clock,
+        observe_storage=observe_storage,
+    )
+    return tuple(view_for(admission, admission_revision) for admission in admissions)
 
 
 __all__ = [

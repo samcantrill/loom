@@ -177,11 +177,18 @@ worker-local traceback files. These records are private execution diagnostics,
 not automatically sanitized public reports.
 
 Authenticated agent and SLURM report delivery accepts finite numeric details and
-native causal chains only within the schema-2 `failure` subtree. That subtree is
+native causal chains within the schema-2-and-later `failure` subtree. That subtree is
 limited to depth 512 and 256 entries per object/list; the complete agent request
 remains limited to 64 KiB. Supported clients check the same bounds before sending
 and explain which size or nesting limit to reduce. Failures are never flattened
-or silently removed to fit. Ordinary protocol JSON restrictions remain unchanged.
+or silently removed to fit. Schema-3/4 `executor_metadata` also preserves generic
+plain-data values, including finite floating-point numbers in configured runtime
+facts. It retains the ordinary envelope-relative depth limit of 8, collection
+limit of 64 and key restrictions. The transport does not interpret metadata
+parameter names or coerce their numeric values. Both outbound and inbound checks
+use these rules; nonfinite numbers and floats in integer-only envelope fields
+remain invalid. This lets a native failed-worker report retain a fractional
+timeout and proceed through result commit, resource release and explicit retry.
 Detailed inspection is the existing daemon-admission text/JSON view; the separate
 HTTP run-inspection status/location schema is unchanged and retains its 1-MiB cap.
 
@@ -318,6 +325,28 @@ stages may use different agents, but a distributed stage that combines several
 agents requires gang/all-or-none reservation, rank/rendezvous and network
 configuration, coordinated launch, and group failure/retry semantics. No
 resource planner may hide cross-agent consumption inside provider data.
+
+Managed stages can opt into spreading across eligible hosts:
+
+```yaml
+placement:
+  preferences:
+    - kind: spreading
+    - kind: gpu_model_order
+      models: [preferred-model, fallback-model]
+```
+
+`spreading` prefers the host with fewer outstanding native assignments. It counts
+preparation, reserved, running and settling assignments until their native release;
+it does not measure CPU utilization or count external processes. GPU eligibility
+and CPU/RAM reservations still apply first. All profiles on the same agent share
+the same count. When spreading is selected, it precedes the other preference
+tiers, so GPU model order breaks equal-occupancy ties. Declarations without it
+retain their previous ordering. Placement never migrates running work, promises
+equal utilization, or overrides a hard target. Each scheduling turn observes the
+current authority counts; pending unreflected claims still withhold an agent as
+before. Third-party candidates using this scorer must supply the nonnegative
+integer `outstanding_assignments` attribute; absent evidence is indeterminate.
 
 The resolved placement reuses the existing versioned `ResourceRequest` rather
 than creating a second durable request codec:
@@ -686,7 +715,7 @@ The scheduler works only with safe projections and proposes a versioned
 resource planner  resolves requests, tests feasibility, and proposes safe claims
 scheduler         validates complete claims and ranks grouped ready-stage work
 coordinator CAS   rechecks run concurrency and reserves exact work/offer revisions
-authority CAS     binds the exact still-ready prepared stage attempt
+authority CAS     binds the exact pending attempt at the revision used to check run policy
 agent provider    revalidates reality, binds, accounts, and releases locally
 ```
 
@@ -701,6 +730,14 @@ execution failure, while ambiguous acceptance remains bound and unknown.
 `SUBMITTED` means granted, not proven running: only an exact current-fence
 confirmed process-start fact advances authority to `RUNNING`; failed or
 ambiguous start remains `SUBMITTED` and cannot license another launch.
+
+A new binding compares the dispatch snapshot's run revision inside the
+authority transaction. It also checks the latest pending attempt and its
+upstream commits. A sibling failure between selection and bind invalidates the
+decision. A definite refusal releases the unstarted reservation for a fresh
+placement decision. An interrupted bind replays with the original assignment
+identity and checks the accepted binding before the revision comparison.
+Slurm agents receive the assignment after authority binding succeeds.
 
 The placement engine does not interpret dependencies. One authority-side
 planning predicate exposes only ready `PlanAction.RUN` attempts and revalidates

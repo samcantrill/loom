@@ -7,6 +7,10 @@ admission, and process launch remain protected agent-local concerns.
 
 from __future__ import annotations
 
+from ._service_signals import write_status
+from ._coordinator_transactions import short_write
+from ._phase_timing import milestone, phase
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -17,11 +21,12 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from time import monotonic, sleep
-from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, ParamSpec, TypeVar, cast, overload
 from uuid import uuid4
 
 from loom.artifacts import ArtifactRef
+from loom.pipeline.stores.shared_artifacts import binding as shared_binding
 from loom.pipeline.status import StageStatus
 from loom.scheduling import (
     CapacityAtom,
@@ -32,7 +37,9 @@ from loom.scheduling import (
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 from loom.timestamps import parse_timestamp
 
-from .errors import QueueConflictError, QueueServiceError, QueueStorageError
+from ._action_results import action_attempt_cancelled, attach_action_fence
+
+from .errors import QueueConflictError, QueueServiceError, QueueStorageError, _AgentRegistrationEpochRejected, _AgentReleaseEpochRejected
 from ._managed_local import (
     GPU_DECLINE_REASONS,
     ResourceAvailabilityStatus,
@@ -59,6 +66,7 @@ from ._remote_stage_execution import (
 )
 
 if TYPE_CHECKING:
+    from ._agent_session_replacement import SessionReplacement
     from .local_daemon import (
         LocalDaemon,
         LocalDaemonPrincipal,
@@ -66,14 +74,24 @@ if TYPE_CHECKING:
     )
 
 
+from .submitted_execution import SubmittedContainerCapability, SUBMITTED_CONTAINER_CAPABILITY
+
 PROTOCOL_VERSION = "13"
+CONTROL_WAIT_CAPABILITY = "agent-control-wait-v1"
+_MAX_RECEIVED_CONTROLS = 1025
 SLURM_SUBMISSION_CAPABILITY = "slurm-agent-jobs-v1"
+SLURM_PENDING_EFFECTS_CAPABILITY = "slurm-pending-effects-v1"
+SLURM_ASYNC_OUTPUT_CAPABILITY = "slurm-pending-output-v1"
+EVENT_BATCH_CAPABILITY = "agent-event-batch-v1"
+LIFECYCLE_CAPABILITY = "agent-lifecycle-progress-v1"
 _MAX_IDENTIFIER = 160
 _MAX_COLLECTION = 32
 _MAX_OFFER_TTL_SECONDS = 3600
 _MAX_RESOURCE_ATOM = 2**63 - 1
 _MAX_POLL_WAIT_MILLISECONDS = 5_000
-_MAX_TRANSFER_AUTHORIZATIONS = 64
+# This bounds retained history, not retries in one HTTP exchange. Long-lived
+# publications and recovery must not exhaust a one-hour lifetime allowance.
+_MAX_TRANSFER_AUTHORIZATIONS = 1_000_000
 _MAX_REMOTE_WIRE_VALUE_BYTES = 60 * 1024
 _MAX_REMOTE_EVENT_BYTES = 8 * 1024
 _SESSION_REFERENCE_KINDS = frozenset(
@@ -113,6 +131,7 @@ class AgentControlKind(StrEnum):
     DRAIN = "drain"
     RESUME = "resume"
     RELOAD = "reload"
+    PROMOTE = "promote"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +146,8 @@ class AgentControl:
     pool: str | None
     cancel_active: bool
     reason: str
+    promotion: Mapping[str, PlainData] | None = None
+    startup_hold_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -137,6 +158,18 @@ class AgentControl:
         ):
             _identifier(getattr(self, name), name)
         object.__setattr__(self, "kind", AgentControlKind(self.kind))
+        if self.kind is AgentControlKind.PROMOTE:
+            from ._profile_promotion import validate_promotion
+            validate_promotion(self.promotion)
+            if self.cancel_active:
+                raise QueueServiceError("profile promotion cannot cancel work")
+            object.__setattr__(self, "promotion", freeze_plain_data(self.promotion))
+        elif self.promotion is not None:
+            raise QueueServiceError("promotion binding requires promote control")
+        if self.startup_hold_id is not None:
+            _identifier(self.startup_hold_id, "startup_hold_id")
+            if self.kind is not AgentControlKind.RESUME:
+                raise QueueServiceError("startup hold binding requires resume control")
         if self.pool is not None:
             _identifier(self.pool, "pool")
         if not isinstance(self.cancel_active, bool):
@@ -158,6 +191,8 @@ class AgentControl:
             "pool": self.pool,
             "cancel_active": self.cancel_active,
             "reason": self.reason,
+            **({"promotion": thaw_plain_data(self.promotion)} if self.promotion is not None else {}),
+            **({"startup_hold_id": self.startup_hold_id} if self.startup_hold_id is not None else {}),
         }
 
     @classmethod
@@ -172,7 +207,7 @@ class AgentControl:
             "cancel_active",
             "reason",
         }
-        if set(value) != fields:
+        if not fields <= set(value) or set(value) - fields - {"promotion", "startup_hold_id"}:
             raise QueueServiceError("agent control fields are invalid")
         pool = value["pool"]
         if pool is not None and not isinstance(pool, str):
@@ -198,6 +233,8 @@ class AgentControl:
             pool,
             cast(bool, value["cancel_active"]),
             cast(str, value["reason"]),
+            cast(Mapping[str, PlainData] | None, value.get("promotion")),
+            cast(str | None, value.get("startup_hold_id")),
         )
 
 
@@ -366,6 +403,14 @@ class AgentPollActiveError(QueueConflictError):
     """An exact poll retry reached the still-held original poll."""
 
 
+class AgentPollFencedError(QueueConflictError):
+    """An exact poll has been fenced without a committed delivery result."""
+
+
+class AgentPollOfferUnavailable(QueueConflictError):
+    """A poll lost its offer before it could return a delivery."""
+
+
 class AgentStalePollError(QueueConflictError):
     """A poll sequence is older than the session's replayable state."""
 
@@ -444,9 +489,11 @@ class TransportPrincipalPolicy:
                 "reload",
                 "cancel_active",
                 "scheduling_reload",
+                "maintenance",
                 "recover_unknown",
                 "recover_time",
                 "replace_session",
+                "cleanup_recovery",
             }
             if not set(actions).issubset(allowed):
                 raise QueueServiceError(
@@ -518,9 +565,11 @@ class LocalOwnerOperatorPolicy:
             "reload",
             "cancel_active",
             "scheduling_reload",
+                "maintenance",
             "recover_unknown",
             "recover_time",
             "replace_session",
+            "cleanup_recovery",
         }
         _identifiers(self.actions, "local owner actions")
         _identifiers(self.agent_ids, "local owner agent targets")
@@ -681,6 +730,14 @@ class AgentProviderDescriptor:
 
 @dataclass(frozen=True, slots=True)
 class AgentOffer:
+    """Remaining provider capacity and a ceiling on unreleased resident work.
+
+    ``max_concurrent_assignments`` is a non-Boolean integer in [1, 1024].
+    It counts targeted and uncertain assignments as well as running work;
+    physical resources and per-run parallelism remain independent limits.
+    The default is omitted from the wire to preserve historical replay bytes.
+    """
+
     session_id: str
     coordinator_epoch: str
     config_revision: str
@@ -699,8 +756,18 @@ class AgentOffer:
     resource_status: tuple[ResourceAvailabilityStatus, ...] = ()
 
     external_slurm_profiles: tuple[tuple[str, str], ...] = ()
+    max_concurrent_assignments: int = 1
+    container_execution_capabilities: tuple[SubmittedContainerCapability, ...] = ()
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_concurrent_assignments, bool)
+            or not isinstance(self.max_concurrent_assignments, int)
+            or not 1 <= self.max_concurrent_assignments <= 1024
+        ):
+            raise QueueServiceError(
+                "max_concurrent_assignments must be an integer from 1 through 1024"
+            )
         profiles = tuple(tuple(item) for item in self.external_slurm_profiles)
         if any(
             len(item) != 2
@@ -804,6 +871,7 @@ class AgentOffer:
             or capacity_atoms
             or self.gpu_devices
             or self.resident_profiles
+            or self.container_execution_capabilities
         ):
             raise QueueServiceError("offer provider composition is required")
         provider_kinds = {item.descriptor.kind for item in providers}
@@ -833,6 +901,12 @@ class AgentOffer:
         if len({item.profile_id for item in profiles}) != len(profiles):
             raise QueueServiceError("offer resident profile IDs must be unique")
         object.__setattr__(self, "resident_profiles", profiles)
+        capabilities = tuple(self.container_execution_capabilities)
+        if any(not isinstance(item, SubmittedContainerCapability) for item in capabilities) or len(
+            {item.policy_id for item in capabilities}
+        ) != len(capabilities):
+            raise QueueServiceError("offer container execution capabilities are invalid")
+        object.__setattr__(self, "container_execution_capabilities", capabilities)
         devices = tuple(self.gpu_devices)
         if any(not isinstance(item, GpuDeviceDescriptor) for item in devices) or len(
             {item.device_id for item in devices}
@@ -923,6 +997,11 @@ class AgentOffer:
             "external_slurm_profiles": [
                 list(item) for item in self.external_slurm_profiles
             ],
+            **(
+                {"max_concurrent_assignments": self.max_concurrent_assignments}
+                if self.max_concurrent_assignments != 1
+                else {}
+            ),
             "session_id": self.session_id,
             "coordinator_epoch": self.coordinator_epoch,
             "config_revision": self.config_revision,
@@ -936,15 +1015,14 @@ class AgentOffer:
             "pools": list(self.pools),
             "reflected_claim_ids": list(self.reflected_claim_ids),
             "resident_profiles": [item.to_dict() for item in self.resident_profiles],
+            **({"container_execution_capabilities": [item.to_dict() for item in self.container_execution_capabilities]}
+               if self.container_execution_capabilities else {}),
             "gpu_devices": [device.to_dict() for device in self.gpu_devices],
             "resource_status": [item.to_dict() for item in self.resource_status],
         }
 
     @classmethod
     def from_value(cls, value: object) -> "AgentOffer":
-        # An earlier native-only offer has exactly the same resource meaning.
-        if isinstance(value, Mapping) and "external_slurm_profiles" not in value:
-            value = {"external_slurm_profiles": [], **value}
         expected = {
             "external_slurm_profiles",
             "session_id",
@@ -959,14 +1037,13 @@ class AgentOffer:
             "reflected_claim_ids",
             "resident_profiles",
             "gpu_devices",
+            "resource_status",
         }
-        if not isinstance(value, Mapping) or set(value) not in (
-            expected,
-            expected | {"resource_status"},
-        ):
+        if not isinstance(value, Mapping) or not expected.issubset(value) or set(value) - expected - {
+            "max_concurrent_assignments", "container_execution_capabilities"
+        }:
             raise QueueServiceError("agent offer is invalid")
-        legacy = "resource_status" not in value
-        status_values = value.get("resource_status", ())
+        status_values = value["resource_status"]
         if not isinstance(status_values, (list, tuple)):
             raise QueueServiceError("agent offer resource status is invalid")
         statuses = tuple(
@@ -1008,6 +1085,7 @@ class AgentOffer:
         pools = value["pools"]
         claims = value["reflected_claim_ids"]
         profiles = value["resident_profiles"]
+        capabilities = value.get("container_execution_capabilities", ())
         gpu_devices = value["gpu_devices"]
         provider_composition = value["provider_composition"]
         if (
@@ -1017,6 +1095,7 @@ class AgentOffer:
             or isinstance(claims, (str, bytes))
             or not isinstance(profiles, Sequence)
             or isinstance(profiles, (str, bytes))
+            or not isinstance(capabilities, (tuple, list))
             or not isinstance(gpu_devices, Sequence)
             or isinstance(gpu_devices, (str, bytes))
             or not isinstance(provider_composition, Sequence)
@@ -1024,6 +1103,9 @@ class AgentOffer:
         ):
             raise QueueServiceError("agent offer scope is invalid")
         return cls(
+            max_concurrent_assignments=cast(
+                int, value.get("max_concurrent_assignments", 1)
+            ),
             external_slurm_profiles=tuple(
                 tuple(item) for item in value["external_slurm_profiles"]
             ),
@@ -1044,29 +1126,15 @@ class AgentOffer:
             resident_profiles=tuple(
                 ResidentProfileDescriptor.from_dict(item) for item in profiles
             ),
+            container_execution_capabilities=tuple(
+                SubmittedContainerCapability.from_dict(item) for item in capabilities
+            ),
             gpu_devices=tuple(
                 GpuDeviceDescriptor.from_dict(item) for item in gpu_devices
             ),
-            gpu_atoms=() if legacy else tuple(gpu_atoms),
-            capacity_atoms=tuple(
-                atom
-                for atom in capacity_atoms
-                if not legacy or atom.owner_resource_kind != "gpu"
-            ),
-            resource_status=(
-                tuple(
-                    ResourceAvailabilityStatus(
-                        "gpu",
-                        GpuDeviceDescriptor.from_dict(item).device_id,
-                        False,
-                        "observation_unavailable",
-                        None,
-                    )
-                    for item in gpu_devices
-                )
-                if legacy
-                else statuses
-            ),
+            gpu_atoms=tuple(gpu_atoms),
+            capacity_atoms=tuple(capacity_atoms),
+            resource_status=statuses,
         )
 
     @property
@@ -1377,24 +1445,6 @@ class SessionReplacementRequest:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _ReplacementProjection:
-    value: Mapping[str, PlainData]
-    required_claim_ids: tuple[str, ...]
-    recovery_requests: tuple[Mapping[str, object], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _ReplacementOfferAdmission:
-    operation_id: str
-    request: SessionReplacementRequest
-    old_session_id: str
-    prior_readiness: str
-    decision_projection_digest: str
-    projection: _ReplacementProjection
-    durable_projection: Mapping[str, PlainData]
-
-
 class ScopedAuthorizer:
     """The one current-policy check used by direct and transport adapters."""
 
@@ -1560,29 +1610,27 @@ def _serialized_session_operation(
     def wrapped(
         service: "AgentSessionService", *args: _P.args, **kwargs: _P.kwargs
     ) -> _R:
-        with service._daemon._cycle_lock:  # type: ignore[attr-defined]
+        with service._daemon._state_guard():  # type: ignore[attr-defined]
             return method(service, *args, **kwargs)
 
     return wrapped
 
 
-def _serialized_offer_operation(
-    method: Callable[Concatenate["AgentSessionService", _P], _R],
-) -> Callable[Concatenate["AgentSessionService", _P], _R]:
-    """Also exclude assignment creation during replacement readiness."""
+def _serialized_publication_operation(
+    method: Callable[Concatenate["AgentSessionService", str, str, _P], _R],
+) -> Callable[Concatenate["AgentSessionService", str, str, _P], _R]:
+    """Serialize retries per assignment, outside the global coordinator lock."""
 
     @wraps(method)
-    def wrapped(
-        service: "AgentSessionService", *args: _P.args, **kwargs: _P.kwargs
-    ) -> _R:
-        with service._daemon._cycle_lock:  # type: ignore[attr-defined]
-            execution = service._daemon._execution  # type: ignore[attr-defined]
-            if execution is None:
-                raise QueueServiceError("remote execution owner is unavailable")
-            with execution.scheduling_reload_guard():
-                return method(service, *args, **kwargs)
+    def wrapped(service: "AgentSessionService", session_id: str, assignment_id: str,
+                *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        _identifier(assignment_id, "assignment_id")
+        with service._daemon._publication_guards.hold(assignment_id):
+            return method(service, session_id, assignment_id, *args, **kwargs)
 
     return wrapped
+
+
 
 
 class AgentSessionView:
@@ -1596,6 +1644,20 @@ class AgentSessionView:
 
     def handshake(self) -> Mapping[str, PlainData]:
         return AgentSessionService(self._daemon, self._principal).handshake()
+
+    def wait_for_controls(
+        self, session_id: str, *, received_operation_ids: Sequence[str],
+        wait_timeout_ms: int,
+    ) -> Mapping[str, PlainData]:
+        """Wait up to five seconds for controls not durably received locally.
+
+        Suppression is not acknowledgement or resource release. Waiting holds
+        neither a store transaction nor the coordinator's scheduling lock.
+        """
+        return AgentSessionService(self._daemon, self._principal).wait_for_controls(
+            session_id, received_operation_ids=received_operation_ids,
+            wait_timeout_ms=wait_timeout_ms,
+        )
 
     def register(self, request: AgentRegistration) -> AgentSession:
         return AgentSessionService(self._daemon, self._principal).register(request)
@@ -1818,6 +1880,20 @@ class AgentSessionView:
             session_id, assignment_id, fence=fence
         )
 
+    def recovery_release_ready(
+        self,
+        session_id: str,
+        assignment_id: str,
+        *,
+        fence: str,
+    ) -> Mapping[str, PlainData]:
+        """Return whether exact guarded recovery authorizes provider cleanup."""
+        return AgentSessionService(self._daemon, self._principal).recovery_release_ready(
+            session_id,
+            assignment_id,
+            fence=fence,
+        )
+
     def release_assignment(
         self,
         session_id: str,
@@ -1897,7 +1973,6 @@ class AgentSessionService:
             policy.revision,
         )
 
-    @_serialized_session_operation
     def slurm_work(
         self,
         session_id: str,
@@ -1905,8 +1980,75 @@ class AgentSessionService:
         evidence: Mapping[str, PlainData] | None = None,
         cursor: str | None = None,
     ) -> Mapping[str, PlainData]:
+        from .local_daemon_execution import _SlurmRetentionRequired, _SlurmPublicationRequired
+
+        if evidence is None:
+            # Task pages are observations. Their filesystem-backed reads must
+            # leave the mutation lock available for scheduler acknowledgements.
+            return self._slurm_work_for_session(session_id, coordinator_epoch, None, cursor)
+        with self._daemon._cycle_lock:
+            negotiated = self._slurm_work_for_session(
+                session_id, coordinator_epoch, evidence, cursor, _pending_only=True,
+            )
+            if negotiated is not None:
+                return negotiated
+        publication = evidence.get("result_operation") == "commit"
+        release = evidence.get("provider_released") is True
+        if publication or release:
+            if publication:
+                assignment_id = evidence.get("assignment_id")
+            else:
+                assignment = evidence.get("assignment")
+                if not isinstance(assignment, Mapping):
+                    raise QueueServiceError("SLURM release assignment is invalid")
+                assignment_id = assignment.get("assignment_id")
+            _identifier(assignment_id, "assignment_id")
+            with self._daemon._publication_guards.hold(cast(str, assignment_id)):
+                pending = None
+                with self._daemon._cycle_lock:
+                    try:
+                        return self._slurm_work_for_session(
+                            session_id, coordinator_epoch, evidence, cursor,
+                            _pending_only=False, **({"_defer_publication": True} if publication else {"_defer_retention": True}),
+                        )
+                    except (_SlurmRetentionRequired, _SlurmPublicationRequired) as continuation:
+                        pending = continuation
+                # No global lock or write transaction spans recursive verification.
+                # The assignment guard serializes publication and release retries.
+                if isinstance(pending, _SlurmPublicationRequired):
+                    pending.prepare()
+                    completed: dict[str, Any] = {"_publication": pending}
+                else:
+                    pending.retain()
+                    completed = {"_retained": pending}
+                with self._daemon._cycle_lock:
+                    return self._slurm_work_for_session(
+                        session_id, coordinator_epoch, evidence, cursor, _pending_only=False, **completed,
+                    )
+        with self._daemon._cycle_lock:
+            return self._slurm_work_for_session(session_id, coordinator_epoch, evidence, cursor)
+
+    @overload
+    def _slurm_work_for_session(
+        self, session_id: str, coordinator_epoch: str,
+        evidence: Mapping[str, PlainData] | None, cursor: str | None,
+        _pending_only: Literal[True], **retention: Any,
+    ) -> Mapping[str, PlainData] | None: ...
+
+    @overload
+    def _slurm_work_for_session(
+        self, session_id: str, coordinator_epoch: str,
+        evidence: Mapping[str, PlainData] | None, cursor: str | None,
+        _pending_only: Literal[False] = False, **retention: Any,
+    ) -> Mapping[str, PlainData]: ...
+
+    def _slurm_work_for_session(
+        self, session_id: str, coordinator_epoch: str,
+        evidence: Mapping[str, PlainData] | None, cursor: str | None,
+        _pending_only: bool = False, **retention,
+    ) -> Mapping[str, PlainData] | None:
         rule, revision = self._authorize("poll")
-        with self._daemon._connection() as conn:
+        with self._daemon._state_guard(), self._daemon._connection() as conn:
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id=?", (session_id,)
@@ -1919,40 +2061,45 @@ class AgentSessionService:
                 raise QueueServiceError(
                     "agent session lacks SLURM submission capability"
                 )
-        execution = self._daemon._execution
+            execution = self._daemon._execution
+            scheduling_epoch = self._daemon._scheduling_epoch
         if execution is None:
             raise QueueServiceError("SLURM assignment owner is unavailable")
+        if _pending_only and SLURM_PENDING_EFFECTS_CAPABILITY not in session.capabilities:
+            return None
         if evidence is not None:
-            return execution.acknowledge_slurm_agent(
-                session.agent_id, session.agent_root_id, evidence
-            )
-        tasks = sorted(
-            execution.slurm_agent_tasks(session.agent_id, session.agent_root_id),
-            key=lambda task: cast(
-                str, cast(Mapping[str, PlainData], task["assignment"])["assignment_id"]
-            ),
-        )
-        if cursor is not None:
-            tasks = [
-                task
-                for task in tasks
-                if cast(
-                    str,
-                    cast(Mapping[str, PlainData], task["assignment"])["assignment_id"],
+            if _pending_only:
+                result = execution.acknowledge_slurm_pending(
+                    session.agent_id, session.agent_root_id, evidence,
+                    _defer_output=SLURM_ASYNC_OUTPUT_CAPABILITY in session.capabilities,
                 )
-                > cursor
-            ]
-        selected = tasks[:1]
-        return {
-            "tasks": cast(PlainData, selected),
-            "next_cursor": None
-            if len(tasks) <= 1
-            else cast(Mapping[str, PlainData], selected[0]["assignment"])[
-                "assignment_id"
-            ],
-        }
+            else:
+                result = execution.acknowledge_slurm_agent(
+                    session.agent_id, session.agent_root_id, evidence, **retention,
+                )
+        else:
+            result = execution.slurm_agent_task_page(
+                session.agent_id, session.agent_root_id, cursor=cursor,
+            )
+        with self._daemon._state_guard(), self._daemon._connection() as conn:
+            current_rule, current_revision = self._authorize("poll")
+            current = _session_from_row(
+                conn.execute("SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone(),
+                self._daemon._require_started(), expected_principal=current_rule.principal_id,
+            )
+            self._check_current_session(current, current_rule, coordinator_epoch, current_revision)
+            if current != session or (evidence is not None and self._daemon._execution is not execution):
+                raise QueueConflictError("SLURM session changed during owner observation")
+            if evidence is None and (
+                self._daemon._execution is not execution
+                or self._daemon._scheduling_epoch != scheduling_epoch
+            ):
+                return {"tasks": [], "next_cursor": None}
+        return result
 
     def handshake(self) -> Mapping[str, PlainData]:
+        from .shared_execution import STAGING_CONTINUATION_CAPABILITY
+
         self._authorize("handshake")
         coordinator_id = self._daemon._require_started()  # type: ignore[attr-defined]
         return freeze_plain_data(
@@ -1960,7 +2107,16 @@ class AgentSessionService:
                 "protocol_version": PROTOCOL_VERSION,
                 "capabilities": [
                     "agent-sessions-v12",
+                    CONTROL_WAIT_CAPABILITY,
+                    EVENT_BATCH_CAPABILITY,
+                    LIFECYCLE_CAPABILITY,
+                    "concurrent-resident-assignments-v1",
+                    SUBMITTED_CONTAINER_CAPABILITY,
+                    "shared-assignment-reference-v1",
+                    STAGING_CONTINUATION_CAPABILITY,
                     SLURM_SUBMISSION_CAPABILITY,
+                    *([SLURM_PENDING_EFFECTS_CAPABILITY, SLURM_ASYNC_OUTPUT_CAPABILITY] if self._daemon._execution is not None
+                      and self._daemon._execution.slurm_assignments.schema_version >= 5 else []),
                     REMOTE_EXECUTION_CAPABILITY,
                     REGULAR_FILE_RELAY_CAPABILITY,
                 ],
@@ -1971,83 +2127,232 @@ class AgentSessionService:
             path="agent handshake",
         )
 
-    @_serialized_session_operation
-    def next_control(self, session_id: str) -> AgentControl | None:
-        rule, revision = self._authorize("control")
+    def wait_for_controls(
+        self, session_id: str, *, received_operation_ids: Sequence[str],
+        wait_timeout_ms: int,
+    ) -> Mapping[str, PlainData]:
         _identifier(session_id, "session_id")
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            session = _session_from_row(
-                conn.execute(
-                    "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
-                ).fetchone(),
-                self._daemon._require_started(),
-                expected_principal=rule.principal_id,
-            )  # type: ignore[attr-defined]
-            self._check_current_session(
-                session, rule, self._daemon._epoch or "", revision
-            )  # type: ignore[attr-defined]
-            row = conn.execute(
-                "SELECT operation_id, request_json FROM agent_controls WHERE session_id = ? AND state IN ('pending_delivery', 'applying') ORDER BY operation_id LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            control = AgentControl.from_value(json.loads(str(row["request_json"])))
-            if control.expected_config_revision != session.config_revision:
-                conn.execute(
-                    "UPDATE agent_controls SET state = 'failed', result_code = 'stale_revision' WHERE operation_id = ?",
-                    (control.operation_id,),
-                )
-                conn.commit()
-                return None
-            if control.cancel_active:
-                pending = tuple(
-                    conn.execute(
-                        "SELECT DISTINCT a.run_uri, a.cancellation_operation_id "
-                        "FROM remote_assignments r JOIN managed_admissions a "
-                        "ON a.run_uri = r.run_uri WHERE r.session_id = ? "
-                        "AND r.state != 'RELEASED' AND a.state NOT IN "
-                        "('SUCCEEDED', 'FAILED', 'CANCELLED')",
-                        (session_id,),
-                    )
-                )
-                for cancellation in pending:
-                    operation_id = cancellation["cancellation_operation_id"]
-                    if operation_id is None:
-                        conn.commit()
-                        return None
-                    try:
-                        execution = self._daemon._execution  # type: ignore[attr-defined]
-                        if execution is None:
-                            raise QueueServiceError(
-                                "coordinator execution is unavailable"
-                            )
-                        receipt = execution.cancellation_epoch_receipt(
-                            str(cancellation["run_uri"]),
-                            str(operation_id),
-                        )
-                    except Exception:
-                        receipt = None
-                    if receipt is None:
-                        conn.commit()
-                        return None
-            conn.execute(
-                "UPDATE agent_controls SET state = 'applying' WHERE operation_id = ?",
-                (control.operation_id,),
-            )
-            conn.commit()
-            return control
+        if (
+            isinstance(received_operation_ids, (str, bytes))
+            or not isinstance(received_operation_ids, Sequence)
+            or len(received_operation_ids) > _MAX_RECEIVED_CONTROLS
+        ):
+            raise QueueServiceError("received control IDs must be a bounded collection")
+        for operation_id in received_operation_ids:
+            if not isinstance(operation_id, str):
+                raise QueueServiceError("received control ID must be a string")
+            kind, _, identifier = operation_id.partition(":")
+            if kind not in {"agent", "assignment"}:
+                raise QueueServiceError("received control ID requires its control kind")
+            _identifier(identifier, "received control ID")
+        if len(set(received_operation_ids)) != len(received_operation_ids):
+            raise QueueServiceError("received control IDs must be unique")
+        if (isinstance(wait_timeout_ms, bool) or not isinstance(wait_timeout_ms, int)
+            or not 0 <= wait_timeout_ms <= _MAX_POLL_WAIT_MILLISECONDS):
+            raise QueueServiceError("control wait must be between zero and 5000 milliseconds")
+        received = frozenset(received_operation_ids)
+        deadline = monotonic() + wait_timeout_ms / 1000
+        daemon = self._daemon
+        # Share session invalidation/shutdown hints with work waits. A hint
+        # never acknowledges a control or authorizes its physical effect.
+        with daemon._poll_waiters.subscribe(session_id) as signal:
+            while True:
+                observed = signal.snapshot()
+                assignment, control = self._receive_controls(session_id, received, assignment=True, agent=True)
+                if assignment is not None or control is not None or monotonic() >= deadline:
+                    return {
+                        "assignment_control": None if assignment is None else assignment.value(),
+                        "control": None if control is None else control.value(),
+                    }
+                signal.wait_for_change(observed, max(0, deadline - monotonic()))
 
-    @_serialized_session_operation
+    def _poll_write(self, action: Callable[[sqlite3.Connection], _R]) -> _R:
+        return short_write(
+            self._daemon, action, before_begin=self._require_poll_running,
+            wait_phase="poll_database_busy_wait",
+        )
+
+    def _control_permissions(
+        self, assignment: bool, agent: bool
+    ) -> tuple[AgentPrincipalPolicy, str]:
+        if assignment:
+            rule = self._authorize("assignment_control")
+            if agent:
+                self._authorize("control")
+            return rule
+        return self._authorize("control")
+
+    def _inspect_controls(
+        self,
+        session_id: str,
+        received: frozenset[str],
+        *,
+        assignment: bool,
+        agent: bool,
+    ) -> sqlite3.Row | None:
+        # One SELECT supplies a coherent session and both deliverable requests.
+        def projection(table: str, kind: str) -> str:
+            return (
+                f"(SELECT request_json FROM {table} WHERE session_id=s.session_id "
+                "AND state IN ('pending_delivery','applying') "
+                f"AND '{kind}:' || operation_id NOT IN (SELECT value FROM json_each(:received)) "
+                "ORDER BY operation_id LIMIT 1)"
+            )
+
+        assignment_col = (
+            projection("remote_assignment_controls", "assignment")
+            if assignment
+            else "NULL"
+        )
+        agent_col = projection("agent_controls", "agent") if agent else "NULL"
+        with self._daemon._connection() as conn:
+            return conn.execute(
+                f"SELECT s.*, {assignment_col} AS assignment_request, {agent_col} AS agent_request "
+                "FROM agent_sessions s WHERE s.session_id=:session",
+                {"session": session_id, "received": json.dumps(sorted(received))},
+            ).fetchone()
+
+    @staticmethod
+    def _cancel_dependencies(
+        conn: sqlite3.Connection, session_id: str
+    ) -> tuple[tuple[str, str | None], ...]:
+        return tuple(
+            (row[0], row[1])
+            for row in conn.execute(
+                "SELECT DISTINCT a.run_uri, a.cancellation_operation_id FROM remote_assignments r "
+                "JOIN managed_admissions a ON a.run_uri=r.run_uri WHERE r.session_id=? "
+                "AND r.state!='RELEASED' AND a.state NOT IN ('SUCCEEDED','FAILED','CANCELLED') ORDER BY 1,2",
+                (session_id,),
+            )
+        )
+
+    def _receive_controls(
+        self,
+        session_id: str,
+        received: frozenset[str],
+        *,
+        assignment: bool,
+        agent: bool,
+    ) -> tuple[AgentAssignmentControl | None, AgentControl | None]:
+        _identifier(session_id, "session_id")
+        daemon = self._daemon
+        with daemon._state_guard():
+            self._require_poll_running()
+            rule, revision = self._control_permissions(assignment, agent)
+            coordinator, epoch = daemon._require_started(), daemon._epoch or ""
+        row = self._inspect_controls(
+            session_id, received, assignment=assignment, agent=agent
+        )
+        session = _session_from_row(
+            row, coordinator, expected_principal=rule.principal_id
+        )
+        assert row is not None
+        assignment_control = (
+            AgentAssignmentControl.from_value(json.loads(row["assignment_request"]))
+            if row["assignment_request"]
+            else None
+        )
+        control = (
+            AgentControl.from_value(json.loads(row["agent_request"]))
+            if row["agent_request"]
+            else None
+        )
+        if control is None and assignment_control is None:
+            with daemon._state_guard():
+                self._require_poll_running()
+                rule, revision = self._control_permissions(assignment, agent)
+                self._check_current_session(session, rule, epoch, revision)
+            return None, None
+
+        requirements = None
+        if (
+            control is not None
+            and control.cancel_active
+            and control.expected_config_revision == session.config_revision
+        ):
+            with daemon._connection() as conn:
+                pending = self._cancel_dependencies(conn, session_id)
+            execution = daemon._execution
+            try:
+                if all(
+                    op is not None
+                    and execution is not None
+                    and execution.cancellation_epoch_receipt(uri, op) is not None
+                    for uri, op in pending
+                ):
+                    requirements = pending
+            except Exception:
+                pass  # Incomplete authority evidence keeps the control pending.
+
+        def claim(
+            conn: sqlite3.Connection,
+        ) -> tuple[AgentAssignmentControl | None, AgentControl | None]:
+            rule, current_revision = self._control_permissions(assignment, agent)
+            current = _session_from_row(
+                conn.execute(
+                    "SELECT * FROM agent_sessions WHERE session_id=?", (session_id,)
+                ).fetchone(),
+                coordinator,
+                expected_principal=rule.principal_id,
+            )
+            self._check_current_session(current, rule, epoch, current_revision)
+
+            def transition(
+                table: str, operation_id: str, payload: str, stale: bool = False
+            ) -> bool:
+                return (
+                    conn.execute(
+                        f"UPDATE {table} SET state=?, result_code=CASE WHEN ? THEN 'stale_revision' ELSE result_code END "
+                        "WHERE operation_id=? AND session_id=? AND request_json=? AND state IN ('pending_delivery','applying')",
+                        (
+                            "failed" if stale else "applying",
+                            stale,
+                            operation_id,
+                            session_id,
+                            payload,
+                        ),
+                    ).rowcount
+                    == 1
+                )
+
+            assigned = None
+            if assignment_control and transition(
+                "remote_assignment_controls",
+                assignment_control.operation_id,
+                row["assignment_request"],
+            ):
+                assigned = assignment_control
+            if control is not None:
+                stale = control.expected_config_revision != current.config_revision
+                if (
+                    stale
+                    or not control.cancel_active
+                    or requirements == self._cancel_dependencies(conn, session_id)
+                ):
+                    if (
+                        transition(
+                            "agent_controls",
+                            control.operation_id,
+                            row["agent_request"],
+                            stale,
+                        )
+                        and not stale
+                    ):
+                        return assigned, control
+            return assigned, None
+
+        return self._poll_write(claim)
+
+    def next_control(self, session_id: str, *, received: frozenset[str] = frozenset()) -> AgentControl | None:
+        return self._receive_controls(session_id, received, assignment=False, agent=True)[1]
+
     def acknowledge_control(
         self, session_id: str, effect: AgentControlEffect
     ) -> Mapping[str, PlainData]:
-        rule, revision = self._authorize("control")
         _identifier(session_id, "session_id")
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def apply(conn: sqlite3.Connection) -> tuple[str, bool]:
+            rule, revision = self._authorize("control")
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
@@ -2073,34 +2378,28 @@ class AgentSessionService:
             if row["effect_json"] is not None:
                 if str(row["effect_json"]) != encoded:
                     raise QueueConflictError("agent control acknowledgement conflicts")
-                conn.commit()
-                return freeze_plain_data(
-                    {
-                        "operation_id": control.operation_id,
-                        "state": str(row["state"]),
-                        "code": effect.code,
-                    },
-                    path="agent control acknowledgement",
-                )
+                return str(row["state"]), False
             if control.expected_config_revision != session.config_revision:
                 raise QueueConflictError("agent control acknowledgement is stale")
             applied = effect.code == "applied"
             if applied:
+                from ._profile_promotion import promoted_capabilities
+                capabilities = promoted_capabilities(control, session.capabilities)
+                if not set(capabilities).issubset(rule.capabilities):
+                    raise QueueConflictError("promoted session capabilities are no longer authorized")
                 conn.execute(
                     "UPDATE agent_sessions SET config_revision = ?, "
-                    "inventory_revision = ?, availability_revision = ? "
+                    "inventory_revision = ?, availability_revision = ?, capabilities_json = ? "
                     "WHERE session_id = ?",
                     (
                         effect.config_revision,
                         effect.inventory_revision,
                         effect.availability_revision,
+                        json.dumps(capabilities),
                         session_id,
                     ),
                 )
-                conn.execute(
-                    "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                    (session_id,),
-                )
+                invalidate_current_offers(conn, session_id)
                 conn.execute(
                     "UPDATE agent_poll_state SET active = 0 WHERE session_id = ?",
                     (session_id,),
@@ -2112,61 +2411,30 @@ class AgentSessionService:
             ):
                 raise QueueConflictError("failed agent control changed revisions")
             state = "applied" if applied else "failed"
-            conn.execute(
+            write_status(
+                conn, "operation",
                 "UPDATE agent_controls SET state = ?, result_code = ?, "
                 "effect_json = ?, acknowledged = 1 WHERE operation_id = ?",
                 (state, effect.code, encoded, effect.operation_id),
             )
-            conn.commit()
+            return state, applied
+
+        state, applied = short_write(self._daemon, apply)
+        if applied:
+            self._daemon._poll_waiters.notify(session_id)
+            self._daemon._wake.set()
         return freeze_plain_data(
             {
-                "operation_id": control.operation_id,
+                "operation_id": effect.operation_id,
                 "state": state,
                 "code": effect.code,
             },
             path="agent control acknowledgement",
         )
 
-    @_serialized_session_operation
-    def next_assignment_control(self, session_id: str) -> AgentAssignmentControl | None:
-        rule, revision = self._authorize("assignment_control")
-        _identifier(session_id, "session_id")
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            session = _session_from_row(
-                conn.execute(
-                    "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
-                ).fetchone(),
-                self._daemon._require_started(),  # type: ignore[attr-defined]
-                expected_principal=rule.principal_id,
-            )
-            self._check_current_session(
-                session,
-                rule,
-                self._daemon._epoch or "",
-                revision,  # type: ignore[attr-defined]
-            )
-            row = conn.execute(
-                "SELECT operation_id, request_json FROM remote_assignment_controls "
-                "WHERE session_id = ? AND state IN ('pending_delivery', 'applying') "
-                "ORDER BY operation_id LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            control = AgentAssignmentControl.from_value(
-                json.loads(str(row["request_json"]))
-            )
-            conn.execute(
-                "UPDATE remote_assignment_controls SET state = 'applying' "
-                "WHERE operation_id = ?",
-                (control.operation_id,),
-            )
-            conn.commit()
-            return control
+    def next_assignment_control(self, session_id: str, *, received: frozenset[str] = frozenset()) -> AgentAssignmentControl | None:
+        return self._receive_controls(session_id, received, assignment=True, agent=False)[0]
 
-    @_serialized_session_operation
     def acknowledge_assignment_control(
         self,
         session_id: str,
@@ -2175,33 +2443,10 @@ class AgentSessionService:
         code: str,
         evidence: Mapping[str, object] | None = None,
     ) -> Mapping[str, PlainData]:
-        rule, revision = self._authorize("assignment_control")
-        _identifier(session_id, "session_id")
-        _identifier(operation_id, "operation_id")
-        if code not in {"never_started", "contained", "terminal", "unknown"}:
-            raise QueueServiceError("assignment control result code is invalid")
-        parsed_evidence = (
-            _managed_containment_evidence(evidence)
-            if code == "contained" and evidence is not None
-            else None
-        )
-        if code == "contained" and parsed_evidence is None:
-            raise QueueServiceError(
-                "contained assignment control requires supervisor evidence"
-            )
-        if code != "contained" and evidence is not None:
-            raise QueueServiceError(
-                "non-contained assignment control cannot carry containment evidence"
-            )
-        encoded_evidence = (
-            None
-            if parsed_evidence is None
-            else json.dumps(
-                dict(parsed_evidence), sort_keys=True, separators=(",", ":")
-            )
-        )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+        from ._coordinator_assignment_control import acknowledge
+
+        def authorize(conn: sqlite3.Connection) -> None:
+            rule, revision = self._authorize("assignment_control")
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
@@ -2215,53 +2460,27 @@ class AgentSessionService:
                 self._daemon._epoch or "",
                 revision,  # type: ignore[attr-defined]
             )
-            row = conn.execute(
-                "SELECT request_json, result_code, evidence_json FROM remote_assignment_controls "
-                "WHERE operation_id = ? AND session_id = ?",
-                (operation_id, session_id),
-            ).fetchone()
-            if row is None:
-                raise QueueConflictError("assignment control is unavailable")
-            control = AgentAssignmentControl.from_value(
-                json.loads(str(row["request_json"]))
-            )
-            if row["result_code"] is not None and str(row["result_code"]) != code:
-                raise QueueConflictError("assignment control result conflicts")
-            if (
-                row["evidence_json"] is not None
-                and str(row["evidence_json"]) != encoded_evidence
-            ):
-                raise QueueConflictError("assignment control evidence conflicts")
-            state = "applied" if code != "unknown" else "settling"
-            conn.execute(
-                "UPDATE remote_assignment_controls SET state = ?, result_code = ?, "
-                "evidence_json = ?, acknowledged = 1 WHERE operation_id = ?",
-                (state, code, encoded_evidence, operation_id),
-            )
-            conn.commit()
-        return freeze_plain_data(
-            {
-                "operation_id": control.operation_id,
-                "assignment_id": control.assignment_id,
-                "state": state,
-                "code": code,
-                "evidence": parsed_evidence,
-            },
-            path="assignment control acknowledgement",
+
+        return acknowledge(
+            session_id, operation_id, code=code, evidence=evidence,
+            write=lambda apply: short_write(self._daemon, apply),
+            authorize_session=authorize,
         )
 
-    @_serialized_session_operation
     def register(self, request: AgentRegistration) -> AgentSession:
-        rule, policy_revision = self._authorize("register")
-        coordinator_id = self._daemon._require_started()  # type: ignore[attr-defined]
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
+        from ._agent_session_replacement import _replacement_result
+
         if request.session_id is not None:
             raise QueueConflictError("agent callers cannot select a session ID")
         if request.retirement_verifier is None:
             raise QueueServiceError("agent retirement verifier is required")
         digest = _digest(request.value())
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def apply(conn: sqlite3.Connection) -> AgentSession:
+            self._daemon._lifetime.require_accepting()
+            rule, policy_revision = self._authorize("register")
+            coordinator_id = self._daemon._require_started()  # type: ignore[attr-defined]
+            epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
             replay = _receipt(
                 conn, rule.principal_id, "register", request.idempotency_key, digest
             )
@@ -2288,13 +2507,13 @@ class AgentSessionService:
                     raise QueueServiceError(
                         "agent registration receipt is no longer authorized"
                     )
-                conn.commit()
                 return replayed
-            if (
-                request.coordinator_id != coordinator_id
-                or request.coordinator_epoch != epoch
-            ):
-                raise QueueConflictError("coordinator identity or epoch is stale")
+            if request.coordinator_id != coordinator_id:
+                raise QueueConflictError("coordinator identity is stale")
+            if request.coordinator_epoch != epoch:
+                # Receipt replay above must run first: an old request may have
+                # succeeded before restart. Only this branch proves absence.
+                raise _AgentRegistrationEpochRejected("registration epoch was rejected without acceptance")
             previous = conn.execute(
                 "SELECT session_id, state FROM agent_sessions WHERE agent_id = ? "
                 "AND state NOT IN (?, ?) LIMIT 1",
@@ -2385,7 +2604,8 @@ class AgentSessionService:
                     withholding_reason="successor_observation_required",
                     projection=cast(Mapping[str, PlainData], projection),
                 )
-                updated = conn.execute(
+                updated = write_status(
+                    conn, "operation",
                     "UPDATE session_replacements SET successor_session_id = ?, "
                     "state = 'bound', readiness = 'withheld', "
                     "withholding_reason = 'successor_observation_required', "
@@ -2409,10 +2629,10 @@ class AgentSessionService:
                 digest,
                 session.value(),
             )
-            conn.commit()
-        return session
+            return session
 
-    @_serialized_session_operation
+        return short_write(self._daemon, apply)
+
     def reconcile(
         self,
         expected: AgentSession,
@@ -2420,7 +2640,6 @@ class AgentSessionService:
         *,
         idempotency_key: str,
     ) -> AgentSession:
-        rule, policy_revision = self._authorize("reconcile")
         _identifier(coordinator_epoch, "coordinator_epoch")
         _identifier(idempotency_key, "idempotency_key")
         request_value: dict[str, PlainData] = {
@@ -2428,8 +2647,9 @@ class AgentSessionService:
             "coordinator_epoch": coordinator_epoch,
         }
         digest = _digest(request_value)
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def apply(conn: sqlite3.Connection) -> AgentSession:
+            rule, policy_revision = self._authorize("reconcile")
             replay = _receipt(
                 conn,
                 rule.principal_id,
@@ -2460,7 +2680,6 @@ class AgentSessionService:
                     raise QueueServiceError(
                         "agent reconciliation receipt is no longer authorized"
                     )
-                conn.commit()
                 return replayed
             session = _session_from_row(
                 conn.execute(
@@ -2528,100 +2747,97 @@ class AgentSessionService:
                 digest,
                 resumed.value(),
             )
-            conn.commit()
-        return resumed
+            return resumed
 
-    @_serialized_offer_operation
+        return short_write(self._daemon, apply)
+
     def renew_offer(self, renewal: AgentOfferRenewal) -> Mapping[str, PlainData]:
         """Extend exactly the current unchanged offer once per sequence."""
-
-        rule, policy_revision = self._authorize("offer")
         digest = _digest(renewal.value())
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            session = _session_from_row(
-                conn.execute(
-                    "SELECT * FROM agent_sessions WHERE session_id = ?",
-                    (renewal.session_id,),
-                ).fetchone(),
-                self._daemon._require_started(),  # type: ignore[attr-defined]
-                expected_principal=rule.principal_id,
-            )
-            self._check_current_session(
-                session, rule, self._daemon._epoch or "", policy_revision
-            )
-            if session.availability_revision != renewal.availability_revision:
-                raise QueueConflictError("offer renewal availability revision is stale")
-            previous = conn.execute(
-                "SELECT sequence, digest, result_json FROM agent_offer_renewals "
-                "WHERE principal_id = ? AND session_id = ?",
-                (rule.principal_id, renewal.session_id),
-            ).fetchone()
-            if previous is not None:
-                previous_sequence = int(previous["sequence"])
-                if renewal.sequence < previous_sequence:
-                    raise AgentStalePollError("offer renewal sequence is stale")
-                if renewal.sequence == previous_sequence:
-                    if str(previous["digest"]) != digest:
-                        raise QueueConflictError(
-                            "offer renewal sequence was reused with different content"
-                        )
-                    value = json.loads(str(previous["result_json"]))
-                    if not isinstance(value, Mapping):
-                        raise QueueServiceError("offer renewal receipt is invalid")
-                    conn.commit()
-                    return freeze_plain_data(value, path="offer renewal receipt")
-                if renewal.sequence != previous_sequence + 1:
-                    raise AgentPollSequenceGapError("offer renewal sequence has a gap")
-            elif renewal.sequence != 1:
-                raise AgentPollSequenceGapError("offer renewal sequence has a gap")
-            current = conn.execute(
-                "SELECT offer_json FROM agent_offers WHERE offer_id = ? AND session_id = ? "
-                "AND availability_revision = ? AND coordinator_epoch = ? AND current = 1",
-                (
-                    renewal.offer_id,
-                    renewal.session_id,
-                    renewal.availability_revision,
-                    self._daemon._epoch,
-                ),  # type: ignore[attr-defined]
-            ).fetchone()
-            if current is None:
-                raise QueueConflictError("offer renewal requires the current offer")
-            offer = AgentOffer.from_value(json.loads(str(current["offer_json"])))
-            if [item.decision_dict() for item in renewal.resource_status] != [
-                item.decision_dict() for item in offer.resource_status
-            ]:
-                raise QueueConflictError("offer renewal changes resource availability")
-            accepted = self._daemon._accepted_time(conn)  # type: ignore[attr-defined]
-            expiry = _add_seconds(accepted, offer.ttl_seconds)
-            conn.execute(
-                "UPDATE agent_offers SET accepted_at = ?, expires_at = ? WHERE offer_id = ?",
-                (accepted, expiry, renewal.offer_id),
-            )
-            result: dict[str, PlainData] = {
-                "offer_id": renewal.offer_id,
-                "accepted_at": accepted,
-                "expires_at": expiry,
-                "sequence": renewal.sequence,
-                "state": "renewed",
-                "resource_status": [item.to_dict() for item in renewal.resource_status],
-            }
-            conn.execute(
-                "INSERT INTO agent_offer_renewals(principal_id, session_id, sequence, digest, result_json) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(principal_id, session_id) DO UPDATE SET "
-                "sequence = excluded.sequence, digest = excluded.digest, result_json = excluded.result_json",
-                (
-                    rule.principal_id,
-                    renewal.session_id,
-                    renewal.sequence,
-                    digest,
-                    json.dumps(result, sort_keys=True, separators=(",", ":")),
-                ),
-            )
-            conn.commit()
-            return freeze_plain_data(result, path="agent offer renewal receipt")
+        return self._poll_write(lambda conn: self._renew_offer(conn, renewal, digest))
 
-    @_serialized_offer_operation
+    def _renew_offer(self, conn: sqlite3.Connection, renewal: AgentOfferRenewal, digest: str) -> Mapping[str, PlainData]:
+        rule, policy_revision = self._authorize("offer")
+        session = _session_from_row(
+            conn.execute(
+                "SELECT * FROM agent_sessions WHERE session_id = ?",
+                (renewal.session_id,),
+            ).fetchone(),
+            self._daemon._require_started(),  # type: ignore[attr-defined]
+            expected_principal=rule.principal_id,
+        )
+        self._check_current_session(
+            session, rule, self._daemon._epoch or "", policy_revision
+        )
+        if session.availability_revision != renewal.availability_revision:
+            raise QueueConflictError("offer renewal availability revision is stale")
+        previous = conn.execute(
+            "SELECT sequence, digest, result_json FROM agent_offer_renewals "
+            "WHERE principal_id = ? AND session_id = ?",
+            (rule.principal_id, renewal.session_id),
+        ).fetchone()
+        if previous is not None:
+            previous_sequence = int(previous["sequence"])
+            if renewal.sequence < previous_sequence:
+                raise AgentStalePollError("offer renewal sequence is stale")
+            if renewal.sequence == previous_sequence:
+                if str(previous["digest"]) != digest:
+                    raise QueueConflictError(
+                        "offer renewal sequence was reused with different content"
+                    )
+                value = json.loads(str(previous["result_json"]))
+                if not isinstance(value, Mapping):
+                    raise QueueServiceError("offer renewal receipt is invalid")
+                return freeze_plain_data(value, path="offer renewal receipt")
+            if renewal.sequence != previous_sequence + 1:
+                raise AgentPollSequenceGapError("offer renewal sequence has a gap")
+        elif renewal.sequence != 1:
+            raise AgentPollSequenceGapError("offer renewal sequence has a gap")
+        current = conn.execute(
+            "SELECT offer_json FROM agent_offers WHERE offer_id = ? AND session_id = ? "
+            "AND availability_revision = ? AND coordinator_epoch = ? AND current = 1",
+            (
+                renewal.offer_id,
+                renewal.session_id,
+                renewal.availability_revision,
+                self._daemon._epoch,
+            ),  # type: ignore[attr-defined]
+        ).fetchone()
+        if current is None:
+            raise QueueConflictError("offer renewal requires the current offer")
+        offer = AgentOffer.from_value(json.loads(str(current["offer_json"])))
+        if [item.decision_dict() for item in renewal.resource_status] != [
+            item.decision_dict() for item in offer.resource_status
+        ]:
+            raise QueueConflictError("offer renewal changes resource availability")
+        accepted = self._daemon._accepted_time(conn)  # type: ignore[attr-defined]
+        expiry = _add_seconds(accepted, offer.ttl_seconds)
+        conn.execute(
+            "UPDATE agent_offers SET accepted_at = ?, expires_at = ? WHERE offer_id = ?",
+            (accepted, expiry, renewal.offer_id),
+        )
+        result: dict[str, PlainData] = {
+            "offer_id": renewal.offer_id,
+            "accepted_at": accepted,
+            "expires_at": expiry,
+            "sequence": renewal.sequence,
+            "state": "renewed",
+            "resource_status": [item.to_dict() for item in renewal.resource_status],
+        }
+        conn.execute(
+            "INSERT INTO agent_offer_renewals(principal_id, session_id, sequence, digest, result_json) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(principal_id, session_id) DO UPDATE SET "
+            "sequence = excluded.sequence, digest = excluded.digest, result_json = excluded.result_json",
+            (
+                rule.principal_id,
+                renewal.session_id,
+                renewal.sequence,
+                digest,
+                json.dumps(result, sort_keys=True, separators=(",", ":")),
+            ),
+        )
+        return freeze_plain_data(result, path="agent offer renewal receipt")
+
     def publish_offer(
         self,
         offer: AgentOffer,
@@ -2629,6 +2845,8 @@ class AgentSessionService:
         idempotency_key: str,
         expected_availability_revision: str | None = None,
     ) -> Mapping[str, PlainData]:
+        from ._agent_session_replacement import _build_replacement_projection, _projection_string, _replacement_result
+
         rule, policy_revision = self._authorize("offer")
         execution = self._daemon._execution  # type: ignore[attr-defined]
         if execution is None:
@@ -2643,11 +2861,23 @@ class AgentSessionService:
                 expected_availability_revision
             )
         digest = _digest(publication)
-        replacement_admission = _replacement_offer_admission(
-            self._daemon, offer.session_id
-        )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+        replacement_admission = _session_replacement(self._daemon).prepare_offer(offer.session_id)
+        encoded_offer = _canonical_json(offer.value())
+
+        def apply(conn: sqlite3.Connection) -> tuple[Mapping[str, PlainData], bool]:
+            if self._daemon._execution is not execution:
+                raise QueueConflictError("offer scheduling changed during preparation")
+            rule, policy_revision = self._authorize("offer")
+            if replacement_admission is not None:
+                old_row = conn.execute("SELECT * FROM agent_sessions WHERE session_id = ?", (replacement_admission.old_session_id,)).fetchone()
+                old_session = _session_from_row(old_row, self._daemon._require_started(), expected_principal=str(old_row["principal_id"]))
+                current_projection = _build_replacement_projection(
+                    conn, session=old_session,
+                    execution_facts=execution.session_replacement_assignment_facts(old_session.session_id),
+                    observed_at=self._daemon._clock(),
+                )
+                if current_projection.value != replacement_admission.projection.value:
+                    raise QueueConflictError("replacement cleanup changed during offer preparation")
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id = ?",
@@ -2661,8 +2891,7 @@ class AgentSessionService:
             )
             replay = _receipt(conn, rule.principal_id, "offer", idempotency_key, digest)
             if replay is not None:
-                conn.commit()
-                return replay
+                return replay, False
             execution.validate_agent_offer_provider_composition(offer)
             active_poll = conn.execute(
                 "SELECT sequence FROM agent_poll_state "
@@ -2724,13 +2953,15 @@ class AgentSessionService:
                 raise QueueConflictError(
                     "agent offer GPU inventory does not match protected policy"
                 )
-            if offer.resident_profiles and not {
+            if (offer.resident_profiles or offer.container_execution_capabilities) and not {
                 REMOTE_EXECUTION_CAPABILITY,
                 REGULAR_FILE_RELAY_CAPABILITY,
             }.issubset(session.capabilities):
                 raise QueueServiceError(
                     "agent session lacks remote execution capabilities"
                 )
+            if offer.container_execution_capabilities and SUBMITTED_CONTAINER_CAPABILITY not in session.capabilities:
+                raise QueueServiceError("agent session lacks submitted container capability")
             replacement = conn.execute(
                 "SELECT operation_id, old_session_id, readiness, "
                 "decision_projection_digest FROM session_replacements "
@@ -2786,10 +3017,7 @@ class AgentSessionService:
                 session = replace(
                     session, availability_revision=offer.availability_revision
                 )
-            conn.execute(
-                "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                (offer.session_id,),
-            )
+            invalidate_current_offers(conn, offer.session_id)
             conn.execute(
                 "DELETE FROM agent_offer_renewals WHERE principal_id = ? AND session_id = ?",
                 (rule.principal_id, offer.session_id),
@@ -2801,7 +3029,7 @@ class AgentSessionService:
                     offer.session_id,
                     offer.coordinator_epoch,
                     offer.availability_revision,
-                    json.dumps(offer.value(), sort_keys=True, separators=(",", ":")),
+                    encoded_offer,
                     accepted,
                     expiry,
                 ),
@@ -2826,7 +3054,8 @@ class AgentSessionService:
                     withholding_reason=None,
                     projection=replacement_admission.durable_projection,
                 )
-                updated = conn.execute(
+                updated = write_status(
+                    conn, "operation",
                     "UPDATE session_replacements SET state = 'ready', "
                     "readiness = 'ready', withholding_reason = NULL, "
                     "observed_claim_ids_json = ?, "
@@ -2854,8 +3083,12 @@ class AgentSessionService:
             _write_receipt(
                 conn, rule.principal_id, "offer", idempotency_key, digest, value
             )
-            conn.commit()
-        return freeze_plain_data(value, path="agent offer receipt")
+            return freeze_plain_data(value, path="agent offer receipt"), True
+
+        result, created = short_write(self._daemon, apply, scheduling_guard=execution.scheduling_reload_guard)
+        if created:
+            self._daemon._wake.set()
+        return result
 
     def recover_poll(
         self,
@@ -2866,7 +3099,12 @@ class AgentSessionService:
         wait_timeout_ms: int,
         coordinator_epoch: str,
     ) -> Mapping[str, PlainData]:
-        """Read an exact abandoned-epoch poll's committed or fenced outcome."""
+        """Read a retained poll's outcome without reserving new work.
+
+        Rejection recovery also proves a surviving predecessor watermark.
+        A predecessor delivery digest requires the agent to verify unchanged
+        durable ownership before discarding any rejected sequence.
+        """
         rule, policy_revision = self._authorize("poll")
         for value, name in (
             (session_id, "session_id"),
@@ -2883,8 +3121,6 @@ class AgentSessionService:
         ):
             raise QueueServiceError("work poll wait is outside the permitted range")
         epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        if coordinator_epoch == epoch:
-            raise QueueConflictError("current-epoch poll must use ordinary replay")
         request: dict[str, PlainData] = {
             "session_id": session_id,
             "availability_revision": availability_revision,
@@ -2902,18 +3138,31 @@ class AgentSessionService:
             )
             self._check_current_session(session, rule, epoch, policy_revision)
             row = conn.execute(
-                "SELECT sequence, digest, active, result_json FROM agent_poll_state "
+                "SELECT sequence, coordinator_epoch, digest, active, result_json FROM agent_poll_state "
                 "WHERE principal_id = ? AND session_id = ?",
                 (rule.principal_id, session_id),
             ).fetchone()
             if row is None:
-                # No request committed before the former process epoch ended.
                 if sequence != 1:
                     raise QueueConflictError("retained poll history is unavailable")
-                return {"state": "absent"}
-            if int(row["sequence"]) == sequence - 1:
-                # The sole outstanding next request never reached this owner.
-                return {"state": "absent"}
+                return {"state": "absent", "predecessor_sequence": 0}
+            if int(row["sequence"]) < sequence:
+                if bool(row["active"]):
+                    raise AgentPollActiveError("work poll is already active")
+                if int(row["sequence"]) != sequence - 1:
+                    raise AgentPollSequenceGapError("retained poll sequence has a gap")
+                absent: dict[str, PlainData] = {
+                    "state": "absent", "predecessor_sequence": int(row["sequence"]),
+                }
+                if row["result_json"] is not None:
+                    predecessor = _plain_result(row["result_json"], "agent poll receipt")
+                    if predecessor.get("result") == "assignment":
+                        predecessor_request = cast(Mapping[str, PlainData], predecessor["request"])
+                        absent["predecessor_delivery"] = {
+                            "assignment_id": predecessor_request["assignment_id"],
+                            "request_digest": _digest(predecessor_request),
+                        }
+                return absent
             if int(row["sequence"]) != sequence or str(row["digest"]) != _digest(
                 request
             ):
@@ -2935,12 +3184,57 @@ class AgentSessionService:
         sequence: int,
         wait_timeout_ms: int,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("poll")
-        for identifier, name in (
-            (session_id, "session_id"),
-            (availability_revision, "availability_revision"),
-        ):
-            _identifier(identifier, name)
+        """Wait on session hints, revalidating durable state before any reply."""
+        _identifier(session_id, "session_id")
+        daemon = self._daemon
+        with daemon._poll_waiters.subscribe(session_id) as signal:
+            principal_id, epoch, digest, replay = self._begin_work_poll(
+                session_id, availability_revision, sequence=sequence, wait_timeout_ms=wait_timeout_ms,
+            )
+            if replay is not None:
+                return replay
+            deadline = monotonic() + wait_timeout_ms / 1_000
+            try:
+                while True:
+                    # Snapshot BEFORE the state check to cover commit-before-wait.
+                    observed = signal.snapshot()
+                    with daemon._state_guard():
+                        self._require_poll_running()
+                        rule, _ = self._authorize("poll")
+                        if rule.principal_id != principal_id or daemon._epoch != epoch:
+                            raise QueueConflictError("coordinator epoch or poll principal is stale")
+                    offer_recheck, delivered = self._check_work_poll(
+                        principal_id=principal_id, session_id=session_id,
+                        availability_revision=availability_revision, sequence=sequence,
+                        epoch=epoch, digest=digest, deadline=deadline,
+                    )
+                    if delivered is not None:
+                        return delivered
+                    signal.wait_for_change(observed, max(0, min(deadline - monotonic(), offer_recheck)))
+            except Exception:
+                with daemon._connection() as conn:
+                    conn.execute(
+                        "UPDATE agent_poll_state SET active = 0 WHERE principal_id = ? "
+                        "AND session_id = ? AND sequence = ? AND digest = ?",
+                        (principal_id, session_id, sequence, digest),
+                    )
+                    conn.commit()
+                raise
+
+    def _require_poll_running(self) -> None:
+        if self._daemon._stop.is_set():
+            raise QueueServiceError("coordinator is stopping")
+        self._daemon._require_started()
+
+    def _begin_work_poll(
+        self,
+        session_id: str,
+        availability_revision: str,
+        *,
+        sequence: int,
+        wait_timeout_ms: int,
+    ) -> tuple[str, str, str, Mapping[str, PlainData] | None]:
+        _identifier(availability_revision, "availability_revision")
         if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
             raise QueueServiceError("work poll sequence must be positive")
         if (
@@ -2949,17 +3243,13 @@ class AgentSessionService:
             or not 1 <= wait_timeout_ms <= _MAX_POLL_WAIT_MILLISECONDS
         ):
             raise QueueServiceError("work poll wait is outside the permitted range")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        request_value: dict[str, PlainData] = {
-            "session_id": session_id,
-            "sequence": sequence,
-            "availability_revision": availability_revision,
-            "coordinator_epoch": epoch,
-            "wait_timeout_ms": wait_timeout_ms,
-        }
-        digest = _digest(request_value)
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+        def reserve(conn: sqlite3.Connection) -> tuple[str, str, str, Mapping[str, PlainData] | None]:
+            rule, policy_revision = self._authorize("poll")
+            epoch = self._daemon._epoch or ""
+            digest = _digest({
+                "session_id": session_id, "sequence": sequence, "availability_revision": availability_revision,
+                "coordinator_epoch": epoch, "wait_timeout_ms": wait_timeout_ms,
+            })
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
@@ -2996,12 +3286,11 @@ class AgentSessionService:
                     )
                 if sequence == stored_sequence and existing["result_json"] is not None:
                     value = _plain_result(existing["result_json"], "agent poll receipt")
-                    conn.commit()
-                    return value
+                    return rule.principal_id, epoch, digest, value
                 if bool(existing["active"]):
                     raise AgentPollActiveError("work poll is already active")
                 if sequence == stored_sequence:
-                    raise QueueConflictError("work poll was fenced and is not reusable")
+                    raise AgentPollFencedError("work poll was fenced and is not reusable")
             elif sequence != 1:
                 raise AgentPollSequenceGapError("work poll sequence has a gap")
             self._require_current_offer(conn, session_id, availability_revision)
@@ -3037,101 +3326,53 @@ class AgentSessionService:
                         session_id,
                     ),
                 )
-            conn.commit()
+            return rule.principal_id, epoch, digest, None
 
-        delivered = self._take_targeted_delivery(
-            principal_id=rule.principal_id,
+        return self._poll_write(reserve)
+
+    def _inspect_work_candidate(self, session_id: str) -> sqlite3.Row | None:
+        with self._daemon._connection() as conn:
+            return conn.execute(
+                "SELECT assignment_id, COALESCE(reference_json,request_json) AS payload FROM agent_deliveries "
+                "WHERE session_id=? AND state='TARGETED' ORDER BY assignment_id LIMIT 1",
+                (session_id,),
+            ).fetchone()
+
+    def _check_work_poll(
+        self,
+        *,
+        principal_id: str,
+        session_id: str,
+        availability_revision: str,
+        sequence: int,
+        epoch: str,
+        digest: str,
+        deadline: float,
+    ) -> tuple[float, Mapping[str, PlainData] | None]:
+        # A detached read can take arbitrarily long. Its result grants no rights.
+        row = self._inspect_work_candidate(session_id)
+        value: dict[str, PlainData] = {
+            "result": "wait",
+            "sequence": sequence,
+            "coordinator_epoch": epoch,
+        }
+        if row is not None:
+            value.update(result="assignment", request=json.loads(row["payload"]))
+        encoded = _canonical_json(value)
+        delay, receipt = self._take_targeted_delivery(
+            principal_id=principal_id,
             session_id=session_id,
             availability_revision=availability_revision,
             sequence=sequence,
             epoch=epoch,
             digest=digest,
+            candidate=row,
+            encoded=encoded,
+            deadline=deadline,
         )
-        if delivered is not None:
-            return delivered
-
-        deadline = monotonic() + wait_timeout_ms / 1_000
-        try:
-            while monotonic() < deadline:
-                sleep(
-                    min(
-                        self._daemon.config.poll_interval_seconds,  # type: ignore[attr-defined]
-                        max(0.0, deadline - monotonic()),
-                    )
-                )
-                rule, policy_revision = self._authorize("poll")
-                with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-                    row = conn.execute(
-                        "SELECT active, result_json FROM agent_poll_state "
-                        "WHERE principal_id = ? AND session_id = ? "
-                        "AND sequence = ? AND digest = ?",
-                        (rule.principal_id, session_id, sequence, digest),
-                    ).fetchone()
-                    if row is None or not bool(row["active"]):
-                        raise QueueConflictError("work poll was fenced")
-                    session = _session_from_row(
-                        conn.execute(
-                            "SELECT * FROM agent_sessions WHERE session_id = ?",
-                            (session_id,),
-                        ).fetchone(),
-                        self._daemon._require_started(),  # type: ignore[attr-defined]
-                        expected_principal=rule.principal_id,
-                    )
-                    self._check_current_session(session, rule, epoch, policy_revision)
-                    self._require_current_offer(conn, session_id, availability_revision)
-                delivered = self._take_targeted_delivery(
-                    principal_id=rule.principal_id,
-                    session_id=session_id,
-                    availability_revision=availability_revision,
-                    sequence=sequence,
-                    epoch=epoch,
-                    digest=digest,
-                )
-                if delivered is not None:
-                    return delivered
-            value = {
-                "result": "wait",
-                "sequence": sequence,
-                "coordinator_epoch": epoch,
-            }
-            rule, policy_revision = self._authorize("poll")
-            with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-                conn.execute("BEGIN IMMEDIATE")
-                session = _session_from_row(
-                    conn.execute(
-                        "SELECT * FROM agent_sessions WHERE session_id = ?",
-                        (session_id,),
-                    ).fetchone(),
-                    self._daemon._require_started(),  # type: ignore[attr-defined]
-                    expected_principal=rule.principal_id,
-                )
-                self._check_current_session(session, rule, epoch, policy_revision)
-                self._require_current_offer(conn, session_id, availability_revision)
-                updated = conn.execute(
-                    "UPDATE agent_poll_state SET active = 0, result_json = ? "
-                    "WHERE principal_id = ? AND session_id = ? AND sequence = ? "
-                    "AND digest = ? AND active = 1",
-                    (
-                        _canonical_json(value),
-                        rule.principal_id,
-                        session_id,
-                        sequence,
-                        digest,
-                    ),
-                ).rowcount
-                if updated != 1:
-                    raise QueueConflictError("work poll was fenced")
-                conn.commit()
-            return freeze_plain_data(value, path="agent wait")
-        except Exception:
-            with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-                conn.execute(
-                    "UPDATE agent_poll_state SET active = 0 WHERE principal_id = ? "
-                    "AND session_id = ? AND sequence = ? AND digest = ?",
-                    (rule.principal_id, session_id, sequence, digest),
-                )
-                conn.commit()
-            raise
+        return delay, None if receipt is None else _plain_result(
+            receipt, "agent poll receipt"
+        )
 
     def _take_targeted_delivery(
         self,
@@ -3142,55 +3383,80 @@ class AgentSessionService:
         sequence: int,
         epoch: str,
         digest: str,
-    ) -> Mapping[str, PlainData] | None:
-        """Consume only an already-CAS-targeted delivery for this exact session.
+        candidate: sqlite3.Row | None,
+        encoded: str,
+        deadline: float,
+    ) -> tuple[float, str | None]:
+        """Revalidate the detached candidate and commit its receipt under the current poll epoch."""
 
-        Target ownership survives a coordinator epoch change. Its original
-        delivery/assignment issuer evidence remains unchanged; the current poll
-        still commits under its own current epoch and exact request digest.
-        """
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT assignment_id, request_json FROM agent_deliveries "
-                "WHERE session_id = ? AND "
-                "state = 'TARGETED' ORDER BY assignment_id LIMIT 1",
+        def decide(conn: sqlite3.Connection) -> tuple[float, str | None]:
+            rule, policy_revision = self._authorize("poll")
+            if rule.principal_id != principal_id or self._daemon._epoch != epoch:
+                raise QueueConflictError("coordinator epoch or poll principal is stale")
+            poll = conn.execute(
+                "SELECT active,result_json FROM agent_poll_state WHERE principal_id=? AND session_id=? "
+                "AND sequence=? AND digest=?",
+                (principal_id, session_id, sequence, digest),
+            ).fetchone()
+            if poll is None:
+                raise QueueConflictError("work poll was fenced")
+            if not poll["active"] and poll["result_json"] is None:
+                raise AgentPollFencedError("work poll was fenced")
+            session = _session_from_row(
+                conn.execute(
+                    "SELECT * FROM agent_sessions WHERE session_id=?", (session_id,)
+                ).fetchone(),
+                self._daemon._require_started(),
+                expected_principal=principal_id,
+            )
+            self._check_current_session(session, rule, epoch, policy_revision)
+            if session.availability_revision != availability_revision:
+                raise QueueConflictError("work poll availability revision is stale")
+            if not poll["active"]:
+                return 0.0, str(poll["result_json"])
+            recheck = self._require_current_offer(
+                conn, session_id, availability_revision
+            )
+            if candidate is None and monotonic() < deadline:
+                return recheck, None
+            # Before a timeout receipt, recheck for a late target in the same
+            # write transaction. A new or changed target needs fresh decoding.
+            current = conn.execute(
+                "SELECT assignment_id FROM agent_deliveries WHERE session_id=? AND state='TARGETED' "
+                "ORDER BY assignment_id LIMIT 1",
                 (session_id,),
             ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            value: dict[str, PlainData] = {
-                "result": "assignment",
-                "sequence": sequence,
-                "coordinator_epoch": epoch,
-                "request": cast(PlainData, json.loads(str(row["request_json"]))),
-            }
+            if current is not None:
+                if (
+                    candidate is None
+                    or candidate["assignment_id"] != current["assignment_id"]
+                ):
+                    return 0.0, None
+                changed = conn.execute(
+                    "UPDATE agent_deliveries SET state='DELIVERED',poll_sequence=? WHERE assignment_id=? "
+                    "AND session_id=? AND state='TARGETED' AND COALESCE(reference_json,request_json)=?",
+                    (
+                        sequence,
+                        current["assignment_id"],
+                        session_id,
+                        candidate["payload"],
+                    ),
+                ).rowcount
+                if not changed:
+                    return 0.0, None
+            elif candidate is not None:
+                return 0.0, None
             updated = conn.execute(
-                "UPDATE agent_deliveries SET state = 'DELIVERED', poll_sequence = ? "
-                "WHERE assignment_id = ? AND state = 'TARGETED'",
-                (sequence, str(row["assignment_id"])),
-            ).rowcount
-            if updated != 1:
-                raise QueueConflictError("targeted delivery changed before its poll")
-            updated = conn.execute(
-                "UPDATE agent_poll_state SET active = 0, result_json = ? WHERE "
-                "principal_id = ? AND session_id = ? AND sequence = ? "
-                "AND digest = ? AND active = 1",
-                (
-                    _canonical_json(value),
-                    principal_id,
-                    session_id,
-                    sequence,
-                    digest,
-                ),
+                "UPDATE agent_poll_state SET active=0,result_json=? WHERE principal_id=? AND session_id=? "
+                "AND sequence=? AND digest=? AND active=1",
+                (encoded, principal_id, session_id, sequence, digest),
             ).rowcount
             if updated != 1:
                 raise QueueConflictError("work poll was fenced")
-            conn.commit()
-        return freeze_plain_data(value, path="agent assignment delivery")
+            return 0.0, encoded
 
-    @_serialized_session_operation
+        return self._poll_write(decide)
+
     def authorize_transfers(
         self,
         session_id: str,
@@ -3199,7 +3465,6 @@ class AgentSessionService:
         expected_revision: int,
         operation_id: str,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("authorize")
         _identifier(operation_id, "operation_id")
         if (
             isinstance(expected_revision, bool)
@@ -3207,9 +3472,10 @@ class AgentSessionService:
             or expected_revision < 0
         ):
             raise QueueServiceError("transfer authorization revision is invalid")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def apply(conn: sqlite3.Connection) -> Mapping[str, PlainData]:
+            rule, policy_revision = self._authorize("authorize")
+            epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
             self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
             self._require_remote_assignment(conn, session_id, assignment_id)
             replay = conn.execute(
@@ -3230,7 +3496,6 @@ class AgentSessionService:
                     "coordinator_epoch": str(replay["coordinator_epoch"]),
                     "expires_at": str(replay["expires_at"]),
                 }
-                conn.commit()
                 return freeze_plain_data(value, path="transfer authorization")
             current = int(
                 conn.execute(
@@ -3243,7 +3508,7 @@ class AgentSessionService:
                 raise QueueConflictError("transfer authorization revision is stale")
             if current >= _MAX_TRANSFER_AUTHORIZATIONS:
                 raise QueueConflictError(
-                    "transfer authorization renewal exceeded its bound"
+                    f"transfer authorization history exceeded its bound: limit={_MAX_TRANSFER_AUTHORIZATIONS} observed={current + 1}"
                 )
             revision = current + 1
             authorization_id = f"authorization-{uuid4()}"
@@ -3264,18 +3529,19 @@ class AgentSessionService:
                     expires_at,
                 ),
             )
-            conn.commit()
-        return freeze_plain_data(
-            {
-                "authorization_id": authorization_id,
-                "revision": revision,
-                "coordinator_epoch": epoch,
-                "expires_at": expires_at,
-            },
-            path="transfer authorization",
-        )
+            return freeze_plain_data(
+                {
+                    "authorization_id": authorization_id,
+                    "revision": revision,
+                    "coordinator_epoch": epoch,
+                    "expires_at": expires_at,
+                },
+                path="transfer authorization",
+            )
 
-    @_serialized_session_operation
+        return short_write(self._daemon, apply)
+
+    @_serialized_publication_operation
     def read_input_chunk(
         self,
         session_id: str,
@@ -3286,21 +3552,12 @@ class AgentSessionService:
         authorization_id: str,
         authorization_revision: int,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("input")
         _identifier(transfer_id, "transfer_id")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise QueueServiceError("input transfer offset is invalid")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
-            self._require_remote_assignment(conn, session_id, assignment_id)
-            self._require_transfer_authorization(
-                conn,
-                assignment_id,
-                authorization_id,
-                authorization_revision,
-                epoch,
-            )
+
+        def locate(conn: sqlite3.Connection):
+            stamp = self._transfer_authority(conn, session_id, assignment_id, authorization_id, authorization_revision, "input")
             row = conn.execute(
                 "SELECT size_bytes, private_path FROM remote_transfers WHERE "
                 "assignment_id = ? AND direction = 'input' AND transfer_id = ? "
@@ -3313,9 +3570,18 @@ class AgentSessionService:
             if offset > size:
                 raise QueueConflictError("input transfer offset exceeds its size")
             path = Path(str(row["private_path"]))
-            with path.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read(TRANSFER_CHUNK_BYTES)
+            return stamp, size, path
+
+        stamp, size, path = short_write(self._daemon, locate)
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            data = stream.read(TRANSFER_CHUNK_BYTES)
+
+        def revalidate(conn: sqlite3.Connection) -> None:
+            if self._transfer_authority(conn, session_id, assignment_id, authorization_id, authorization_revision, "input") != stamp:
+                raise QueueConflictError("remote input authority changed during reading")
+
+        short_write(self._daemon, revalidate)
         return freeze_plain_data(
             {
                 "transfer_id": transfer_id,
@@ -3327,99 +3593,186 @@ class AgentSessionService:
             path="remote input chunk",
         )
 
-    @_serialized_session_operation
+    @_serialized_publication_operation
     def accept_assignment(
-        self,
-        session_id: str,
-        assignment_id: str,
-        *,
-        request_digest: str,
+        self, session_id: str, assignment_id: str, *, request_digest: str,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("accept")
+        return self.prepare_accept(session_id, assignment_id, request_digest=request_digest)(True)
+
+    def prepare_accept(
+        self, session_id: str, assignment_id: str, *, request_digest: str,
+    ) -> Callable[[bool], Mapping[str, PlainData]]:
+        """Retain the exact authority grant without holding control writes over IO."""
         _secret_digest(request_digest, "request digest")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
+
+        def capture(conn: sqlite3.Connection) -> tuple[sqlite3.Row, int]:
+            rule, revision = self._authorize("accept")
+            self._require_remote_session(conn, rule, revision, session_id, self._daemon._epoch or "")
             row = self._require_remote_assignment(conn, session_id, assignment_id)
             delivery = conn.execute(
-                "SELECT request_json, state FROM agent_deliveries "
-                "WHERE assignment_id = ? AND session_id = ?",
+                "SELECT rowid, state FROM agent_deliveries WHERE assignment_id = ? AND session_id = ?",
                 (assignment_id, session_id),
             ).fetchone()
             if delivery is None or str(delivery["state"]) != "DELIVERED":
                 raise QueueConflictError("remote assignment was not delivered")
-            if (
-                hashlib.sha256(str(delivery["request_json"]).encode()).hexdigest()
-                != request_digest
-            ):
-                raise QueueConflictError("remote durable request digest conflicts")
-            if row["fence"] is not None:
-                conn.commit()
-                return freeze_plain_data(
-                    {
-                        "assignment_id": assignment_id,
-                        "fence": str(row["fence"]),
-                        "state": str(row["state"]),
-                    },
-                    path="remote assignment grant",
-                )
-            cancellation = conn.execute(
-                "SELECT cancellation_operation_id FROM managed_admissions "
-                "WHERE run_uri = ?",
-                (str(row["run_uri"]),),
-            ).fetchone()
-            if cancellation is not None and cancellation[0] is not None:
+            return row, int(delivery["rowid"])
+
+        with self._daemon._state_guard(), self._daemon._connection() as conn:
+            row, delivery_id = capture(conn)
+            cancelled = action_attempt_cancelled(conn, str(row["run_uri"]), str(row["attempt_id"]))
+        with self._daemon._connection() as conn:
+            payload = conn.execute("SELECT request_json FROM agent_deliveries WHERE rowid=? AND assignment_id=? AND session_id=?",
+                                   (delivery_id, assignment_id, session_id)).fetchone()
+        if payload is None:
+            raise QueueConflictError("remote delivery changed before grant")
+        request_json = str(payload[0])
+        if hashlib.sha256(request_json.encode()).hexdigest() != request_digest:
+            raise QueueConflictError("remote durable request digest conflicts")
+        fence = row["fence"]
+        if fence is None:
+            if cancelled:
                 raise QueueConflictError("remote assignment run is cancelling")
             fence = self._remote_execution().remote_accept(assignment_id)
-            conn.execute(
-                "UPDATE remote_assignments SET state = 'GRANTED', fence = ? "
-                "WHERE assignment_id = ?",
-                (fence, assignment_id),
+
+        def retain_grant(conn: sqlite3.Connection) -> str:
+            current, current_id = capture(conn)
+            if current_id != delivery_id or (current["fence"] is not None and current["fence"] != fence):
+                raise QueueConflictError("remote grant authority changed during observation")
+            if current["fence"] is None:
+                # A grant that raced cancellation remains authoritative. Retain
+                # its fence for cleanup; start_permit checks the current barrier.
+                attach_action_fence(conn, str(current["run_uri"]), str(current["attempt_id"]), assignment_id, fence)
+                conn.execute("UPDATE remote_assignments SET state = 'GRANTED', fence = ? WHERE assignment_id = ?",
+                             (fence, assignment_id))
+                state = "GRANTED"
+            else:
+                state = str(current["state"])
+            return state
+
+        # The execution authority has already granted the fence. Make it
+        # discoverable for cancellation even if the peer never polls again.
+        short_write(self._daemon, retain_grant)
+        request = _ResidentAssignmentBundle.from_remote_dict(json.loads(request_json))
+        from ._shared_staging_continuation import WIRE as staging_wire, finish_grant_continuation, requested
+        if requested(request) or staging_wire in request.worker_metadata:
+            with self._daemon._connection() as conn:
+                machine = conn.execute(
+                    "SELECT agent_root_id FROM agent_sessions WHERE session_id=?", (session_id,),
+                ).fetchone()[0]
+
+            def live_owner():
+                with self._daemon._state_guard(), self._daemon._connection() as conn:
+                    current, current_id = capture(conn)
+                    if (current_id != delivery_id or current["fence"] != fence
+                        or current["state"] != "GRANTED" or current["start_permitted"]
+                        or action_attempt_cancelled(conn, str(current["run_uri"]), str(current["attempt_id"]))):
+                        raise QueueConflictError("staging continuation grant is no longer live")
+                if not self._remote_execution().remote_start_permit(assignment_id, fence=str(fence)):
+                    raise QueueConflictError("staging continuation grant is cancelled")
+                from ._shared_publication import identity
+                return identity(request, agent_id=str(machine), fence=str(fence))
+
+            finish_grant_continuation(
+                request, self._daemon.config.coordinator_shared_roots,
+                agent_id=str(machine), fence=str(fence), connection=self._daemon._connection,
+                require_live_owner=live_owner,
             )
-            conn.commit()
-        return freeze_plain_data(
-            {"assignment_id": assignment_id, "fence": fence, "state": "GRANTED"},
-            path="remote assignment grant",
+
+        def finish(wait: bool) -> Mapping[str, PlainData]:
+            with self._daemon._connection() as conn:
+                if not wait:
+                    conn.execute("PRAGMA busy_timeout=0")
+                with self._daemon._state_guard():
+                    current, current_id = capture(conn)
+                    if current_id != delivery_id or current["fence"] != fence:
+                        raise QueueConflictError("remote grant changed before acknowledgement")
+            return freeze_plain_data({"assignment_id": assignment_id, "fence": str(fence), "state": str(current["state"])},
+                                     path="remote assignment grant")
+
+        return finish
+
+    @_serialized_publication_operation
+    def start_permit(self, session_id: str, assignment_id: str, *, fence: str) -> bool:
+        return self.prepare_start_permit(session_id, assignment_id, fence=fence)(True)
+
+    def prepare_start_permit(self, session_id: str, assignment_id: str, *, fence: str) -> Callable[[bool], bool]:
+        """Linearize permission against cancellation after authority observation."""
+        _identifier(fence, "fence")
+
+        from ._shared_staging_continuation import (
+            WIRE as staging_wire, expected_grant_receipt, requested, require_grant_receipt,
         )
 
-    @_serialized_session_operation
-    def start_permit(self, session_id: str, assignment_id: str, *, fence: str) -> bool:
-        """Check the effective run barrier immediately before local launch."""
-
-        rule, policy_revision = self._authorize("start_permit")
-        _identifier(fence, "fence")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
+        def capture(conn: sqlite3.Connection):
+            rule, revision = self._authorize("start_permit")
+            session = self._require_remote_session(conn, rule, revision, session_id, self._daemon._epoch or "")
             row = self._require_remote_assignment(conn, session_id, assignment_id)
-            if row["fence"] != fence or str(row["state"]) not in {
-                "GRANTED",
-                "RUNNING",
-            }:
+            if row["fence"] != fence or str(row["state"]) not in {"GRANTED", "RUNNING"}:
                 raise QueueConflictError("remote start permit fence is stale")
-            cancellation = conn.execute(
-                "SELECT cancellation_operation_id FROM managed_admissions "
-                "WHERE run_uri = ?",
-                (str(row["run_uri"]),),
+            if action_attempt_cancelled(conn, str(row["run_uri"]), str(row["attempt_id"])):
+                return None
+            # request_json is immutable after delivery insertion. Only state and
+            # poll_sequence change on this row during its lifetime.
+            delivery = conn.execute(
+                "SELECT rowid FROM agent_deliveries WHERE assignment_id=? AND session_id=?",
+                (assignment_id, session_id),
             ).fetchone()
-            if cancellation is not None and cancellation[0] is not None:
-                conn.commit()
-                return False
-            permitted = self._remote_execution().remote_start_permit(
-                assignment_id, fence=fence
-            )
-            if permitted:
-                conn.execute(
-                    "UPDATE remote_assignments SET start_permitted = 1 "
-                    "WHERE assignment_id = ? AND fence = ?",
-                    (assignment_id, fence),
-                )
-            conn.commit()
-            return permitted
+            return (session.agent_root_id, None if delivery is None else int(delivery[0]),
+                    self._daemon._epoch, self._daemon._scheduling_epoch, revision, session.coordinator_epoch)
 
-    @_serialized_session_operation
+        def refused(wait: bool) -> bool:
+            with self._daemon._connection() as conn:
+                if not wait:
+                    conn.execute("PRAGMA busy_timeout=0")
+                with self._daemon._state_guard():
+                    capture(conn)
+            return False
+
+        with self._daemon._connection() as conn:
+            with self._daemon._state_guard():
+                original = capture(conn)
+            if original is None:
+                return refused
+            root_id, delivery_id = original[:2]
+            expected = None
+            if delivery_id is not None:
+                payload = conn.execute(
+                    "SELECT request_json FROM agent_deliveries WHERE rowid=? AND assignment_id=? AND session_id=?",
+                    (delivery_id, assignment_id, session_id),
+                ).fetchone()
+                if payload is None:
+                    raise QueueConflictError("remote start delivery changed")
+                request = _ResidentAssignmentBundle.from_remote_dict(json.loads(payload[0]))
+                if requested(request) or staging_wire in request.worker_metadata:
+                    expected = expected_grant_receipt(request, root_id, fence)
+
+            def check(current_conn: sqlite3.Connection) -> bool:
+                current = capture(current_conn)
+                if current is None:
+                    return False
+                if current != original:
+                    raise QueueConflictError("remote start delivery changed")
+                require_grant_receipt(current_conn, assignment_id, expected)
+                return True
+
+            with self._daemon._state_guard():
+                if not check(conn):
+                    return refused
+
+        permitted = self._remote_execution().remote_start_permit(assignment_id, fence=fence)
+
+        def apply(conn: sqlite3.Connection) -> bool:
+            if not check(conn) or not permitted:
+                return False
+            conn.execute(
+                "UPDATE remote_assignments SET start_permitted = 1 WHERE assignment_id = ? AND fence = ?",
+                (assignment_id, fence),
+            )
+            return True
+
+        return lambda wait: short_write(self._daemon, apply, wait_for_writer=wait)
+
+    @_serialized_publication_operation
     def decline_assignment(
         self,
         session_id: str,
@@ -3435,7 +3788,7 @@ class AgentSessionService:
         ):
             raise QueueServiceError("remote decline reason is invalid")
         epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
+        with self._daemon._state_guard(), self._daemon._connection() as conn:  # type: ignore[attr-defined]
             session = self._require_remote_session(
                 conn, rule, policy_revision, session_id, epoch
             )
@@ -3485,8 +3838,10 @@ class AgentSessionService:
             session.pools,
             session.state,
         )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def finish_decline(conn: sqlite3.Connection) -> None:
+            rule, policy_revision = self._authorize("decline")
+            self._require_remote_session(conn, rule, policy_revision, session_id, self._daemon._epoch or "")
             conn.execute(
                 "UPDATE remote_assignments SET state = 'RELEASED', "
                 "next_availability_revision = ? WHERE assignment_id = ?",
@@ -3497,10 +3852,7 @@ class AgentSessionService:
                 "WHERE session_id = ?",
                 (availability_revision, session_id),
             )
-            conn.execute(
-                "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                (session_id,),
-            )
+            invalidate_current_offers(conn, session_id)
             conn.execute(
                 "UPDATE agent_coordinator_references SET resolved = 1 WHERE "
                 "session_id = ? AND reference_kind = 'delivery' "
@@ -3513,10 +3865,13 @@ class AgentSessionService:
                 "WHERE assignment_id = ?",
                 (assignment_id,),
             )
-            conn.commit()
+
+        short_write(self._daemon, finish_decline)
+        self._daemon._poll_waiters.notify(session_id)
+        self._daemon._wake_admission(str(row["run_uri"]))
         return resumed
 
-    @_serialized_session_operation
+    @_serialized_publication_operation
     def confirm_started(
         self,
         session_id: str,
@@ -3525,11 +3880,21 @@ class AgentSessionService:
         fence: str,
         process_execution_id: str,
     ) -> Mapping[str, PlainData]:
+        return self.prepare_started(session_id, assignment_id, fence=fence, process_execution_id=process_execution_id)(True)
+
+    def prepare_started(
+        self,
+        session_id: str,
+        assignment_id: str,
+        *,
+        fence: str,
+        process_execution_id: str,
+    ) -> Callable[[bool], Mapping[str, PlainData]]:
         rule, policy_revision = self._authorize("started")
         _identifier(fence, "fence")
         _identifier(process_execution_id, "process_execution_id")
         epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
+        with self._daemon._state_guard(), self._daemon._connection() as conn:  # type: ignore[attr-defined]
             self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
             row = self._require_remote_assignment(conn, session_id, assignment_id)
             if row["fence"] != fence or str(row["state"]) not in {
@@ -3540,19 +3905,31 @@ class AgentSessionService:
         self._remote_execution().remote_started(
             assignment_id, fence=fence, process_execution_id=process_execution_id
         )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
+
+        def record_started(conn: sqlite3.Connection) -> None:
+            rule, policy_revision = self._authorize("started")
+            self._require_remote_session(conn, rule, policy_revision, session_id, self._daemon._epoch or "")
+            current = self._require_remote_assignment(conn, session_id, assignment_id)
+            if current["fence"] != fence or current["state"] not in {"GRANTED", "RUNNING"}:
+                raise QueueConflictError("remote start grant changed before confirmation")
             conn.execute(
                 "UPDATE remote_assignments SET state = 'RUNNING' "
-                "WHERE assignment_id = ? AND fence = ?",
+                "WHERE assignment_id = ? AND fence = ? AND state IN ('GRANTED', 'RUNNING')",
                 (assignment_id, fence),
             )
-            conn.commit()
-        return freeze_plain_data(
-            {"assignment_id": assignment_id, "state": "RUNNING"},
-            path="remote start confirmation",
-        )
 
-    @_serialized_session_operation
+        def finish(wait: bool) -> Mapping[str, PlainData]:
+            short_write(self._daemon, record_started, wait_for_writer=wait)
+            if str(row["state"]) != "RUNNING":
+                self._daemon._wake_admission(str(row["run_uri"]))
+            return freeze_plain_data(
+                {"assignment_id": assignment_id, "state": "RUNNING"},
+                path="remote start confirmation",
+            )
+
+        return finish
+
+    @_serialized_publication_operation
     def report_event(
         self,
         session_id: str,
@@ -3576,7 +3953,7 @@ class AgentSessionService:
         ):
             raise QueueServiceError("remote event payload exceeds its bound")
         epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
+        with self._daemon._state_guard(), self._daemon._connection() as conn:  # type: ignore[attr-defined]
             self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
             row = self._require_remote_assignment(conn, session_id, assignment_id)
             if str(row["state"]) not in {
@@ -3598,69 +3975,102 @@ class AgentSessionService:
             path="remote event acknowledgement",
         )
 
-    @_serialized_session_operation
+    def _result_authority(self, action: str):
+        self._daemon._require_started()
+        self._daemon._require_wait_running()
+        rule, revision = self._authorize(action)
+        return rule, (revision, self._daemon._epoch or "", self._daemon._scheduling_epoch)
+
+    def _declaration_authority(self, conn, session_id, assignment_id, *, fence,
+                               authorization_id, authorization_revision, encoded,
+                               authorization_admitted=False):
+        rule, stamp = self._result_authority("output_manifest")
+        revision, epoch, _ = stamp
+        self._require_remote_session(conn, rule, revision, session_id, epoch)
+        row = self._require_remote_assignment(conn, session_id, assignment_id)
+        self._require_transfer_authorization(conn, assignment_id, authorization_id,
+                                             authorization_revision, epoch,
+                                             check_expiry=not authorization_admitted)
+        if row["fence"] != fence or str(row["state"]) not in {
+            "GRANTED", "RUNNING", "RESULT_RETAINED", "TERMINAL",
+        }:
+            raise QueueConflictError("remote result fence is stale")
+        delivery = conn.execute(
+            "SELECT request_json FROM agent_deliveries WHERE assignment_id = ?",
+            (assignment_id,),
+        ).fetchone()
+        if delivery is None:
+            raise QueueConflictError("remote delivered request is unavailable")
+        if row["report_json"] is not None and str(row["report_json"]) != encoded:
+            raise QueueConflictError("remote result replay conflicts")
+        session = conn.execute("SELECT agent_root_id FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return row, str(delivery["request_json"]), str(session["agent_root_id"]), stamp
+
+    @staticmethod
+    def _validate_output_request(request, report, roots) -> None:
+        output_mismatch = (
+            set(item.logical_name for item in report.outputs) != set(request.declared_outputs)
+            if report.status is StageStatus.SUCCEEDED else bool(report.outputs)
+        )
+        if report.stage_name != request.stage_name or report.attempt != request.attempt or output_mismatch:
+            raise QueueConflictError("remote result does not match its request")
+        from ._preparation_report_transfer import native_role
+        from ._shared_publication import selected
+
+        if report.output_kind == "preparation_report" and not native_role(request.fingerprint):
+            raise QueueConflictError("preparation transfer targets another stage role")
+        if (report.status is StageStatus.SUCCEEDED and native_role(request.fingerprint)
+            and selected(request) is None and report.output_kind != "preparation_report"):
+            raise QueueConflictError("native preparation transfer capability is missing")
+        if selected(request) is not None and report.status is StageStatus.SUCCEEDED:
+            if report.output_kind != "shared":
+                raise QueueConflictError("shared publication report capability is missing")
+            if not roots:
+                raise QueueConflictError("coordinator shared root mapping is unavailable")
+        elif any(shared_binding(item.metadata) is not None for item in report.outputs):
+            raise QueueConflictError("shared output was not admitted")
+
+    @_serialized_publication_operation
     def declare_outputs(
-        self,
-        session_id: str,
-        assignment_id: str,
-        *,
-        fence: str,
-        authorization_id: str,
-        authorization_revision: int,
-        report: _RemoteExecutionReport,
+        self, session_id: str, assignment_id: str, *, fence: str,
+        authorization_id: str, authorization_revision: int, report: _RemoteExecutionReport,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("output_manifest")
         _identifier(fence, "fence")
         if report.assignment_id != assignment_id:
             raise QueueConflictError("remote report targets another assignment")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
         encoded = _canonical_json(report.to_dict())
         if len(encoded.encode("utf-8")) > _MAX_REMOTE_WIRE_VALUE_BYTES:
             raise QueueServiceError("remote result manifest exceeds its bound")
         digest = hashlib.sha256(encoded.encode()).hexdigest()
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
-            row = self._require_remote_assignment(conn, session_id, assignment_id)
-            self._require_transfer_authorization(
-                conn,
-                assignment_id,
-                authorization_id,
-                authorization_revision,
-                epoch,
+        def authority(conn: sqlite3.Connection, *, admitted: bool):
+            return self._declaration_authority(
+                conn, session_id, assignment_id, fence=fence, authorization_id=authorization_id,
+                authorization_revision=authorization_revision, encoded=encoded, authorization_admitted=admitted,
             )
-            if row["fence"] != fence or str(row["state"]) not in {
-                "GRANTED",
-                "RUNNING",
-                "RESULT_RETAINED",
-                "TERMINAL",
-            }:
-                raise QueueConflictError("remote result fence is stale")
-            delivery = conn.execute(
-                "SELECT request_json FROM agent_deliveries WHERE assignment_id = ?",
-                (assignment_id,),
-            ).fetchone()
-            if delivery is None:
-                raise QueueConflictError("remote delivered request is unavailable")
-            request = _ResidentAssignmentBundle.from_remote_dict(
-                json.loads(str(delivery["request_json"]))
-            )
-            output_mismatch = (
-                set(item.logical_name for item in report.outputs)
-                != set(request.declared_outputs)
-                if report.status is StageStatus.SUCCEEDED
-                else bool(report.outputs)
-            )
-            if (
-                report.stage_name != request.stage_name
-                or report.attempt != request.attempt
-                or output_mismatch
-            ):
-                raise QueueConflictError("remote result does not match its request")
+
+        def capture(conn: sqlite3.Connection):
+            return authority(conn, admitted=False), self._daemon.config.coordinator_shared_roots
+
+        (row, payload, agent_id, stamp), roots = short_write(self._daemon, capture)
+        request = _ResidentAssignmentBundle.from_remote_dict(json.loads(payload))
+        self._validate_output_request(request, report, roots)
+        from ._shared_publication import selected, prepare_publication, accept_publication
+
+        prepared = None
+        if row["report_json"] is None and selected(request) is not None and report.status is StageStatus.SUCCEEDED:
+            self._remote_execution().remote_publication_fence(assignment_id, fence=fence)
+            prepared = prepare_publication(request, report, roots, agent_id=agent_id, fence=fence)
+        shared_outputs = None if prepared is None else accept_publication(prepared)
+
+        def retain(conn: sqlite3.Connection) -> Mapping[str, PlainData]:
+            # Expiry bounds admission of an RPC, not the duration of its verified
+            # filesystem work. Recheck its epoch, session, fence and policy;
+            # every later RPC still needs a currently unexpired authorization.
+            row, current_payload, current_agent, current_stamp = authority(conn, admitted=True)
+            if (current_stamp != stamp or current_payload != payload or current_agent != agent_id
+                or self._daemon.config.coordinator_shared_roots != roots):
+                raise QueueConflictError("remote publication authority changed during verification")
             if row["report_json"] is not None:
-                if str(row["report_json"]) != encoded:
-                    raise QueueConflictError("remote result replay conflicts")
-                conn.commit()
                 return freeze_plain_data(
                     {"assignment_id": assignment_id, "state": str(row["state"])},
                     path="remote output manifest",
@@ -3673,11 +4083,14 @@ class AgentSessionService:
                     / "outputs"
                     / item.logical_name
                 )
+                if shared_outputs is not None:
+                    from loom.io.uris import uri_to_path
+                    target = uri_to_path(shared_outputs[item.logical_name].uri)
                 conn.execute(
                     "INSERT INTO remote_transfers(assignment_id, direction, "
                     "transfer_id, logical_name, digest, size_bytes, private_path, "
                     "received_bytes, finalized, descriptor_json) "
-                    "VALUES (?, 'output', ?, ?, ?, ?, ?, 0, 0, ?)",
+                    "VALUES (?, 'output', ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         assignment_id,
                         item.transfer_id,
@@ -3685,6 +4098,8 @@ class AgentSessionService:
                         item.digest,
                         item.size_bytes,
                         str(target),
+                        item.size_bytes if shared_outputs is not None else 0,
+                        int(shared_outputs is not None),
                         _canonical_json(item.to_dict()),
                     ),
                 )
@@ -3702,26 +4117,26 @@ class AgentSessionService:
                     "result_code = ?, acknowledged = 1 WHERE assignment_id = ?",
                     (code, assignment_id),
                 )
-            conn.commit()
-        return freeze_plain_data(
-            {"assignment_id": assignment_id, "state": "RESULT_RETAINED"},
-            path="remote output manifest",
-        )
+            return freeze_plain_data(
+                {"assignment_id": assignment_id, "state": "RESULT_RETAINED"},
+                path="remote output manifest",
+            )
 
-    @_serialized_session_operation
+        return short_write(self._daemon, retain)
+
+    def _transfer_authority(self, conn, session_id, assignment_id, authorization_id, authorization_revision, action):
+        rule, stamp = self._result_authority(action)
+        revision, epoch, _ = stamp
+        self._require_remote_session(conn, rule, revision, session_id, epoch)
+        self._require_remote_assignment(conn, session_id, assignment_id)
+        self._require_transfer_authorization(conn, assignment_id, authorization_id, authorization_revision, epoch)
+        return stamp
+
+    @_serialized_publication_operation
     def upload_output_chunk(
-        self,
-        session_id: str,
-        assignment_id: str,
-        transfer_id: str,
-        *,
-        offset: int,
-        data: bytes,
-        final: bool,
-        authorization_id: str,
-        authorization_revision: int,
+        self, session_id: str, assignment_id: str, transfer_id: str, *,
+        offset: int, data: bytes, final: bool, authorization_id: str, authorization_revision: int,
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("output")
         _identifier(transfer_id, "transfer_id")
         if (
             isinstance(offset, bool)
@@ -3732,148 +4147,187 @@ class AgentSessionService:
             or not isinstance(final, bool)
         ):
             raise QueueServiceError("remote output chunk is invalid")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
-            self._require_remote_assignment(conn, session_id, assignment_id)
-            self._require_transfer_authorization(
-                conn,
-                assignment_id,
-                authorization_id,
-                authorization_revision,
-                epoch,
-            )
+
+        def capture(conn):
+            stamp = self._transfer_authority(conn, session_id, assignment_id, authorization_id, authorization_revision, "output")
             row = conn.execute(
-                "SELECT digest, size_bytes, private_path, received_bytes, "
-                "finalized FROM remote_transfers WHERE assignment_id = ? AND "
-                "direction = 'output' AND transfer_id = ?",
+                "SELECT digest, size_bytes, private_path, received_bytes, finalized, descriptor_json "
+                "FROM remote_transfers WHERE assignment_id = ? AND direction = 'output' AND transfer_id = ?",
                 (assignment_id, transfer_id),
             ).fetchone()
             if row is None:
                 raise QueueConflictError("remote output transfer is not declared")
-            target = Path(str(row["private_path"]))
-            received = int(row["received_bytes"])
-            size = int(row["size_bytes"])
-            if bool(row["finalized"]):
-                if offset + len(data) > size:
-                    raise QueueConflictError("output replay exceeds durable content")
-                with target.open("rb") as stream:
-                    stream.seek(offset)
-                    if stream.read(len(data)) != data:
-                        raise QueueConflictError(
-                            "output replay conflicts with durable bytes"
-                        )
-                return freeze_plain_data(
-                    {"transfer_id": transfer_id, "received_bytes": size, "final": True},
-                    path="remote output chunk",
-                )
-            if _published_file_matches(
-                target, size_bytes=size, digest=str(row["digest"])
-            ):
-                received = size
-                conn.execute(
-                    "UPDATE remote_transfers SET received_bytes = ?, finalized = 1 "
-                    "WHERE assignment_id = ? AND direction = 'output' "
-                    "AND transfer_id = ?",
-                    (received, assignment_id, transfer_id),
-                )
-                if offset + len(data) > size:
-                    raise QueueConflictError("output replay exceeds durable content")
-                if _read_regular_file_range(target, offset, len(data)) != data:
-                    raise QueueConflictError(
-                        "output replay conflicts with durable bytes"
-                    )
-                conn.commit()
-                return freeze_plain_data(
-                    {"transfer_id": transfer_id, "received_bytes": size, "final": True},
-                    path="remote output chunk",
-                )
-            staging = target.with_name(f".{transfer_id}.part")
-            received = _append_exact_chunk(staging, offset, received, data)
-            if received > size:
-                raise QueueConflictError("remote output exceeds declared size")
-            should_finalize = final or received == size
-            if should_finalize:
-                if received != size or _file_digest(staging) != str(row["digest"]):
-                    raise QueueConflictError(
-                        "remote output bytes do not match their manifest"
-                    )
-                _publish_staged_file(staging, target)
-                conn.execute(
-                    "UPDATE remote_transfers SET received_bytes = ?, finalized = 1 "
-                    "WHERE assignment_id = ? AND direction = 'output' "
-                    "AND transfer_id = ?",
-                    (received, assignment_id, transfer_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE remote_transfers SET received_bytes = ? WHERE "
-                    "assignment_id = ? AND direction = 'output' AND transfer_id = ?",
-                    (received, assignment_id, transfer_id),
-                )
-            conn.commit()
-        return freeze_plain_data(
-            {
-                "transfer_id": transfer_id,
-                "received_bytes": received,
-                "final": should_finalize,
-            },
-            path="remote output chunk",
-        )
+            return row, stamp
 
-    @_serialized_session_operation
+        row, stamp = short_write(self._daemon, capture)
+        with phase("output_retention", operation_id=assignment_id):
+            received, should_finalize = _retain_output_chunk(row, transfer_id, offset, data, final)
+
+        def record_offset(conn: sqlite3.Connection) -> None:
+            current, current_stamp = capture(conn)
+            if tuple(current) != tuple(row) or current_stamp != stamp:
+                raise QueueConflictError("remote transfer authority changed during retention")
+            conn.execute(
+                "UPDATE remote_transfers SET received_bytes = ?, finalized = ? WHERE assignment_id = ? "
+                "AND direction = 'output' AND transfer_id = ?",
+                (received, int(should_finalize), assignment_id, transfer_id),
+            )
+
+        short_write(self._daemon, record_offset)
+        return freeze_plain_data({"transfer_id": transfer_id, "received_bytes": received, "final": should_finalize},
+                                 path="remote output chunk")
+
+    def _commit_authority(self, conn, session_id, assignment_id, fence):
+        rule, stamp = self._result_authority("result")
+        revision, epoch, _ = stamp
+        self._require_remote_session(conn, rule, revision, session_id, epoch)
+        row = self._require_remote_assignment(conn, session_id, assignment_id)
+        if row["fence"] != fence or str(row["state"]) not in {"RESULT_RETAINED", "TERMINAL", "RELEASED"}:
+            raise QueueConflictError("remote terminal result fence is stale")
+        if row["report_json"] is None:
+            raise QueueConflictError("remote terminal report is unavailable")
+        transfers = tuple(conn.execute(
+            "SELECT assignment_id, logical_name, private_path, descriptor_json, finalized FROM "
+            "remote_transfers WHERE assignment_id = ? AND direction = 'output' ORDER BY logical_name",
+            (assignment_id,),
+        ))
+        if any(not item["finalized"] for item in transfers):
+            raise QueueConflictError("remote output manifest is incomplete")
+        return row, transfers, stamp
+
+    @_serialized_publication_operation
     def commit_result(
         self, session_id: str, assignment_id: str, *, fence: str
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("result")
         _identifier(fence, "fence")
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            self._require_remote_session(conn, rule, policy_revision, session_id, epoch)
-            row = self._require_remote_assignment(conn, session_id, assignment_id)
-            if row["fence"] != fence or str(row["state"]) not in {
-                "RESULT_RETAINED",
-                "TERMINAL",
-                "RELEASED",
-            }:
-                raise QueueConflictError("remote terminal result fence is stale")
-            if row["report_json"] is None:
-                raise QueueConflictError("remote terminal report is unavailable")
-            report = _RemoteExecutionReport.from_dict(
-                json.loads(str(row["report_json"]))
-            )
-            pending = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM remote_transfers WHERE assignment_id = ? "
-                    "AND direction = 'output' AND finalized = 0",
-                    (assignment_id,),
-                ).fetchone()[0]
-            )
-            if pending:
-                raise QueueConflictError("remote output manifest is incomplete")
-            outputs = self._coordinator_output_refs(conn, assignment_id)
+        with self._daemon._state_guard(), self._daemon._connection() as conn:
+            row, transfers, stamp = self._commit_authority(conn, session_id, assignment_id, fence)
             if str(row["state"]) in {"TERMINAL", "RELEASED"}:
                 return freeze_plain_data(
                     {"assignment_id": assignment_id, "state": str(row["state"])},
                     path="remote result commit",
                 )
-        self._remote_execution().remote_commit(
-            assignment_id, fence=fence, report=report, outputs=outputs
-        )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute(
-                "UPDATE remote_assignments SET state = 'TERMINAL' "
-                "WHERE assignment_id = ?",
-                (assignment_id,),
+            encoded = str(row["report_json"])
+        report = _RemoteExecutionReport.from_dict(json.loads(encoded))
+        outputs = self._coordinator_output_refs(transfers)
+        with self._daemon._state_guard():
+            with self._daemon._connection() as conn:
+                current, current_transfers, current_stamp = self._commit_authority(
+                    conn, session_id, assignment_id, fence)
+                if (current_stamp != stamp or str(current["report_json"]) != encoded
+                    or current_transfers != transfers or current["state"] != row["state"]):
+                    raise QueueConflictError("remote commit authority changed during verification")
+        # The execution owner rechecks the current attempt's fence before
+        # recording the bounded artifact references and terminal state.
+        from ._phase_timing import phase
+        with phase("result_commit", operation_id=assignment_id):
+            self._remote_execution().remote_commit(
+                assignment_id, fence=fence, report=report, outputs=outputs
             )
-            conn.commit()
+
+        def record_terminal(conn: sqlite3.Connection) -> None:
+            current, current_transfers, current_stamp = self._commit_authority(conn, session_id, assignment_id, fence)
+            if current_stamp != stamp or str(current["report_json"]) != encoded or current_transfers != transfers:
+                raise QueueConflictError("remote commit authority changed during authority operation")
+            conn.execute("UPDATE remote_assignments SET state = 'TERMINAL' WHERE assignment_id = ?",
+                         (assignment_id,))
+
+        short_write(self._daemon, record_terminal)
+        self._daemon._wake_admission(str(row["run_uri"]))
         return freeze_plain_data(
             {"assignment_id": assignment_id, "state": "TERMINAL"},
             path="remote result commit",
         )
 
-    @_serialized_session_operation
+    def _same_session_recovery(
+        self,
+        conn: sqlite3.Connection,
+        session: AgentSession,
+        remote: sqlite3.Row,
+    ) -> "RecoverUnknownAssignment | None":
+        from ._agent_session_replacement import _qualifying_replacement_recovery
+
+        from .local_daemon import ManagedRecoveryTarget, RecoverUnknownAssignment
+
+        control_row = conn.execute(
+            "SELECT * FROM remote_assignment_controls WHERE assignment_id = ?",
+            (remote["assignment_id"],),
+        ).fetchone()
+        if control_row is None:
+            return None
+        control = AgentAssignmentControl.from_value(json.loads(control_row["request_json"]))
+        facts = self._remote_execution().session_replacement_assignment_facts(
+            session.session_id
+        )
+        execution = next(
+            (
+                item
+                for item in facts
+                if item.get("assignment_id") == remote["assignment_id"]
+            ),
+            None,
+        )
+        if execution is None:
+            return None
+        for row in conn.execute("SELECT * FROM recovery_operations WHERE state = 'closed'"):
+            recovery = RecoverUnknownAssignment.from_dict(json.loads(row["request_json"]))
+            if not isinstance(recovery.target, ManagedRecoveryTarget):
+                continue
+            qualified = _qualifying_replacement_recovery(
+                row,
+                recovery,
+                session=session,
+                execution=execution,
+                remote=remote,
+                control_row=control_row,
+                control=control,
+            )
+            if qualified is not None:
+                self._remote_execution().validate_session_replacement_recovery(recovery)
+                return recovery
+        return None
+
+    @_serialized_publication_operation
+    def recovery_release_ready(
+        self,
+        session_id: str,
+        assignment_id: str,
+        *,
+        fence: str,
+    ) -> Mapping[str, PlainData]:
+        """Authorize provider cleanup only after exact guarded authority closure."""
+        from ._agent_session_replacement import _replacement_cleanup_recovery
+
+        rule, revision = self._authorize("release")
+        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
+            session = self._require_remote_cleanup_session(
+                conn,
+                rule,
+                revision,
+                session_id,
+                self._daemon._epoch or "",  # type: ignore[attr-defined]
+            )
+            remote = self._require_remote_assignment(conn, session_id, assignment_id)
+            if remote["fence"] != fence:
+                raise QueueConflictError("recovery release fence is stale")
+            if (
+                remote["state"] == "RELEASED"
+                and remote["provider_release_proof_json"] is not None
+            ):
+                # The exact release was committed; let a lost reply settle the
+                # old root's retained reference using that immutable proof.
+                return {"ready": True}
+            if session.state is AgentSessionState.REPLACED:
+                recovery, _ = _replacement_cleanup_recovery(
+                    conn, session_id=session_id, assignment_id=assignment_id, fence=fence
+                )
+                self._remote_execution().validate_session_replacement_recovery(recovery)
+                ready = True
+            else:
+                ready = self._same_session_recovery(conn, session, remote) is not None
+            return {"ready": ready}
+
+    @_serialized_publication_operation
     def release_assignment(
         self,
         session_id: str,
@@ -3883,6 +4337,22 @@ class AgentSessionService:
         availability_revision: str,
         provider_release_proof: AgentProviderReleaseProof,
     ) -> AgentSession:
+        return self.prepare_release(
+            session_id, assignment_id, fence=fence, availability_revision=availability_revision,
+            provider_release_proof=provider_release_proof,
+        )(True)
+
+    def prepare_release(
+        self,
+        session_id: str,
+        assignment_id: str,
+        *,
+        fence: str,
+        availability_revision: str,
+        provider_release_proof: AgentProviderReleaseProof,
+    ) -> Callable[[bool], AgentSession]:
+        from ._agent_session_replacement import _replacement_cleanup_recovery, _replacement_cleanup_result
+
         rule, policy_revision = self._authorize("release")
         _identifier(fence, "fence")
         _identifier(availability_revision, "availability_revision")
@@ -3893,7 +4363,6 @@ class AgentSessionService:
         released_claim_id: str | None = None
         proof_json = _canonical_json(provider_release_proof.redacted_value())
         with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
             session = self._require_remote_cleanup_session(
                 conn, rule, policy_revision, session_id, epoch
             )
@@ -3901,40 +4370,37 @@ class AgentSessionService:
             replaced = session.state is AgentSessionState.REPLACED
             if row["fence"] != fence:
                 raise QueueConflictError("remote release fence is stale")
+            retained_proof = row["provider_release_proof_json"]
+            _verify_retirement_secret(
+                conn, session.session_id, provider_release_proof.retirement_secret
+            )
+            if retained_proof is None and str(row["state"]) == "RELEASED":
+                raise QueueConflictError("released assignment lacks its provider proof")
+            if retained_proof is not None and str(retained_proof) != proof_json:
+                raise QueueConflictError("remote provider release proof conflicts")
             _require_matching_provider_release_proof(
                 session,
                 provider_release_proof,
                 assignment_id=assignment_id,
                 fence=fence,
                 availability_revision=availability_revision,
+                retained=retained_proof is not None,
             )
-            _verify_retirement_secret(
-                conn, session.session_id, provider_release_proof.retirement_secret
-            )
-            retained_proof = row["provider_release_proof_json"]
-            if retained_proof is not None and str(retained_proof) != proof_json:
-                raise QueueConflictError("remote provider release proof conflicts")
             if str(row["state"]) == "RELEASED":
-                if (
-                    row["next_availability_revision"] != availability_revision
-                    or retained_proof is None
-                ):
+                if row["next_availability_revision"] != availability_revision:
                     raise QueueConflictError("remote release replay conflicts")
-                conn.commit()
-                return AgentSession(
-                    session.session_id,
-                    session.coordinator_id,
-                    session.coordinator_epoch,
-                    session.agent_id,
-                    session.agent_root_id,
-                    session.policy_revision,
-                    session.config_revision,
-                    session.inventory_revision,
-                    availability_revision,
-                    session.capabilities,
-                    session.pools,
-                    session.state,
-                )
+                def replay(wait: bool) -> AgentSession:
+                    with self._daemon._connection() as current_conn:
+                        if not wait:
+                            current_conn.execute("PRAGMA busy_timeout=0")
+                        with self._daemon._state_guard():
+                            current_rule, revision = self._authorize("release")
+                            current = self._require_remote_cleanup_session(
+                                current_conn, current_rule, revision, session_id, self._daemon._epoch or "",
+                            )
+                            # A RELEASED assignment and its retained proof are immutable.
+                            return replace(current, availability_revision=availability_revision)
+                return replay
             if replaced:
                 recovery, released_claim_id = _replacement_cleanup_recovery(
                     conn,
@@ -3953,18 +4419,65 @@ class AgentSessionService:
                     != str(control["operation_id"])
                     or provider_release_proof.claim_id != released_claim_id
                 ):
-                    raise QueueConflictError(
-                        "replacement provider release proof is stale"
-                    )
+                    raise QueueConflictError("replacement provider release proof is stale")
             elif str(row["state"]) != "TERMINAL":
-                raise QueueConflictError("remote release fence is stale")
+                recovery = self._same_session_recovery(conn, session, row)
+                if recovery is None:
+                    raise QueueConflictError("remote release fence is stale")
+                control = conn.execute(
+                    "SELECT operation_id FROM remote_assignment_controls WHERE assignment_id = ?",
+                    (assignment_id,),
+                ).fetchone()
+                facts = self._remote_execution().session_replacement_assignment_facts(
+                    session_id
+                )
+                fact = next(
+                    item for item in facts if item.get("assignment_id") == assignment_id
+                )
+                if (
+                    control is None
+                    or provider_release_proof.recovery_control_operation_id
+                    != control["operation_id"]
+                    or provider_release_proof.claim_id != fact.get("claim_id")
+                ):
+                    raise QueueConflictError("recovery provider release proof is stale")
+
+        def retain_proof(conn: sqlite3.Connection) -> None:
+            rule, policy_revision = self._authorize("release")
+            current_session = self._require_remote_cleanup_session(
+                conn, rule, policy_revision, session_id, self._daemon._epoch or "")
+            current = self._require_remote_assignment(conn, session_id, assignment_id)
+            if (current_session != session or tuple(current) != tuple(row)):
+                raise QueueConflictError("remote release authority changed during observation")
             if retained_proof is None:
                 conn.execute(
                     "UPDATE remote_assignments SET provider_release_proof_json = ? "
                     "WHERE assignment_id = ?",
                     (proof_json, assignment_id),
                 )
-            conn.commit()
+
+        short_write(self._daemon, retain_proof)
+        # The persisted provider proof and guarded terminal/containment checks
+        # above are the sole seal trigger, including a supervisor-proven death
+        # without a worker result. A sealed reference or known budget failure
+        # precedes reusable authority release.
+        with self._daemon._connection() as conn:
+            retained_row = self._require_remote_assignment(conn, session_id, assignment_id)
+            delivery = conn.execute("SELECT request_json FROM agent_deliveries WHERE assignment_id = ?", (assignment_id,)).fetchone()
+            if delivery is None or retained_row["provider_release_proof_json"] != proof_json:
+                raise QueueConflictError("recovery delivery ownership is unavailable")
+            request = _ResidentAssignmentBundle.from_remote_dict(json.loads(delivery["request_json"]))
+            roots = self._daemon.config.coordinator_shared_roots
+        from ._shared_recovery import seal, retain_seal
+        sealed = seal(request, roots, agent_id=session.agent_root_id, fence=fence)
+
+        def record_seal(conn: sqlite3.Connection) -> None:
+            current = self._require_remote_assignment(conn, session_id, assignment_id)
+            if current["provider_release_proof_json"] != proof_json or current["fence"] != fence:
+                raise QueueConflictError("recovery release proof changed during retention")
+            retain_seal(conn, request, sealed)
+
+        short_write(self._daemon, record_seal)
         if recovery is None:
             self._remote_execution().remote_release(assignment_id)
         else:
@@ -3983,8 +4496,13 @@ class AgentSessionService:
             session.pools,
             session.state,
         )
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+
+        def record_release(conn: sqlite3.Connection) -> None:
+            rule, policy_revision = self._authorize("release")
+            current_session = self._require_remote_cleanup_session(
+                conn, rule, policy_revision, session_id, self._daemon._epoch or "")
+            if current_session != session:
+                raise QueueConflictError("remote release session changed during authority release")
             updated = conn.execute(
                 "UPDATE remote_assignments SET state = 'RELEASED', "
                 "next_availability_revision = ? WHERE assignment_id = ? "
@@ -3994,14 +4512,10 @@ class AgentSessionService:
             if updated != 1:
                 raise QueueConflictError("remote provider release proof is unavailable")
             conn.execute(
-                "UPDATE agent_sessions SET availability_revision = ? "
-                "WHERE session_id = ?",
+                "UPDATE agent_sessions SET availability_revision = ? WHERE session_id = ?",
                 (availability_revision, session_id),
             )
-            conn.execute(
-                "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                (session_id,),
-            )
+            invalidate_current_offers(conn, session_id)
             conn.execute(
                 "UPDATE agent_coordinator_references SET resolved = 1 WHERE "
                 "session_id = ? AND reference_kind = 'delivery' AND reference_id = ?",
@@ -4020,9 +4534,7 @@ class AgentSessionService:
                     (session_id,),
                 ).fetchone()
                 if replacement is None:
-                    raise QueueConflictError(
-                        "replacement cleanup decision is unavailable"
-                    )
+                    raise QueueConflictError("replacement cleanup decision is unavailable")
                 try:
                     observed = json.loads(str(replacement["observed_claim_ids_json"]))
                 except json.JSONDecodeError as exc:
@@ -4045,7 +4557,8 @@ class AgentSessionService:
                         "replacement cleanup claim is not currently withheld"
                     )
                 result = _replacement_cleanup_result(replacement["result_json"])
-                conn.execute(
+                write_status(
+                    conn, "operation",
                     "UPDATE session_replacements SET observed_claim_ids_json = ?, "
                     "result_json = ? "
                     "WHERE old_session_id = ?",
@@ -4058,8 +4571,15 @@ class AgentSessionService:
                         session_id,
                     ),
                 )
-            conn.commit()
-        return resumed
+
+        def finish(wait: bool) -> AgentSession:
+            short_write(self._daemon, record_release, wait_for_writer=wait)
+            milestone("assignment_released", assignment_id=assignment_id, session_id=session_id)
+            self._daemon._poll_waiters.notify(session_id)
+            self._daemon._wake_admission(str(row["run_uri"]))
+            return resumed
+
+        return finish
 
     def _require_remote_session(
         self,
@@ -4134,6 +4654,8 @@ class AgentSessionService:
         authorization_id: str,
         revision: int,
         epoch: str,
+        *,
+        check_expiry: bool = True,
     ) -> None:
         _identifier(authorization_id, "authorization_id")
         row = conn.execute(
@@ -4145,27 +4667,24 @@ class AgentSessionService:
         if (
             row is None
             or str(row["coordinator_epoch"]) != epoch
-            or str(row["expires_at"]) < self._daemon._accepted_time(conn)  # type: ignore[attr-defined]
+            or (check_expiry and str(row["expires_at"]) < self._daemon._accepted_time(conn))  # type: ignore[attr-defined]
         ):
             raise AgentTransferAuthorizationStaleError(
                 "remote transfer authorization is stale"
             )
 
     @staticmethod
-    def _coordinator_output_refs(
-        conn: sqlite3.Connection, assignment_id: str
-    ) -> dict[str, ArtifactRef]:
+    def _coordinator_output_refs(transfers: Sequence[sqlite3.Row]) -> dict[str, ArtifactRef]:
         outputs: dict[str, ArtifactRef] = {}
-        for row in conn.execute(
-            "SELECT logical_name, private_path, descriptor_json FROM "
-            "remote_transfers WHERE assignment_id = ? AND direction = 'output' "
-            "AND finalized = 1 ORDER BY logical_name",
-            (assignment_id,),
-        ):
+        for row in transfers:
             descriptor = _RemoteOutputArtifact.from_dict(
                 json.loads(str(row["descriptor_json"]))
             )
             path = Path(str(row["private_path"]))
+            if descriptor.preparation_report_transfer is not None:
+                from ._preparation_report_transfer import publish
+                outputs[str(row["logical_name"])] = publish(descriptor, path)
+                continue
             outputs[str(row["logical_name"])] = ArtifactRef(
                 artifact_id=descriptor.artifact_id,
                 uri=path.resolve().as_uri(),
@@ -4178,6 +4697,9 @@ class AgentSessionService:
                 created_at=descriptor.created_at,
                 metadata=descriptor.metadata,
             )
+        from ._shared_publication import verify_outputs
+
+        verify_outputs(outputs)
         return outputs
 
     def _remote_execution(self):  # type: ignore[no-untyped-def]
@@ -4186,17 +4708,21 @@ class AgentSessionService:
             raise QueueServiceError("remote execution owner is unavailable")
         return execution
 
-    @_serialized_session_operation
     def service_lifetime(
         self, session_id: str, coordinator_epoch: str, generation: str, action: str
     ) -> Mapping[str, PlainData]:
         """Authorize this process generation's retirement from accepted work."""
-        rule, policy_revision = self._authorize("retire")
         daemon = self._daemon
-        if coordinator_epoch != daemon._epoch or action not in {"observe", "closed"}:
-            raise QueueConflictError("service retirement generation is stale")
         _identifier(generation, "service generation")
-        with daemon._connection() as conn:
+        if action not in {"observe", "closed"}:
+            raise QueueConflictError("service retirement generation is stale")
+        inspected = False
+        idle_owners = None
+
+        def transition(conn):
+            rule, _ = self._authorize("retire")
+            if coordinator_epoch != daemon._epoch:
+                raise QueueConflictError("service retirement generation is stale")
             session = _session_from_row(
                 conn.execute(
                     "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
@@ -4239,17 +4765,16 @@ class AgentSessionService:
                     state = "authorized"
                 elif session.state is not AgentSessionState.ACTIVE:
                     raise QueueConflictError("service retirement session is not active")
-                elif daemon._lifetime.retained():
+                elif not inspected:
+                    return None
+                elif daemon._lifetime.retained_at(conn, idle_owners):
                     state = "retained"
                 else:
                     if not _coordinator_references_empty(conn, session_id):
                         raise QueueConflictError(
                             "agent session has unresolved references"
                         )
-                    conn.execute(
-                        "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                        (session_id,),
-                    )
+                    invalidate_current_offers(conn, session_id)
                     conn.execute(
                         "UPDATE agent_poll_state SET active = 0 WHERE session_id = ?",
                         (session_id,),
@@ -4268,27 +4793,33 @@ class AgentSessionService:
                 "INSERT INTO daemon_metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, _canonical_json(result)),
             )
-            conn.commit()
+            return result
+
+        result = short_write(daemon, transition)
+        if result is None:
+            idle_owners = daemon._lifetime.sample_idle_owners()
+            inspected = True
+            result = short_write(daemon, transition)
+            assert result is not None
+        if result["state"] == "authorized":
+            daemon._poll_waiters.notify(session_id)
         return result
 
-    @_serialized_session_operation
     def retire_clean(
         self, proof: AgentRetirementProof, *, idempotency_key: str
     ) -> Mapping[str, PlainData]:
-        rule, policy_revision = self._authorize("retire")
         _identifier(idempotency_key, "idempotency_key")
-        if proof.agent_id != rule.agent_id:
-            raise QueueServiceError("agent session is not authorized")
         digest = _digest(proof.value())
-        epoch = self._daemon._epoch or ""  # type: ignore[attr-defined]
 
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+        def fence_session(conn: sqlite3.Connection) -> Mapping[str, PlainData] | None:
+            rule, policy_revision = self._authorize("retire")
+            if proof.agent_id != rule.agent_id:
+                raise QueueServiceError("agent session is not authorized")
+            epoch = self._daemon._epoch or ""
             replay = _receipt(
                 conn, rule.principal_id, "retire", idempotency_key, digest
             )
             if replay is not None:
-                conn.commit()
                 return replay
             session = _session_from_row(
                 conn.execute(
@@ -4301,10 +4832,7 @@ class AgentSessionService:
             self._check_retirable_session(session, rule, epoch, policy_revision)
             _require_matching_retirement_proof(session, proof)
             _verify_retirement_secret(conn, session.session_id, proof.retirement_secret)
-            conn.execute(
-                "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                (session.session_id,),
-            )
+            invalidate_current_offers(conn, session.session_id)
             conn.execute(
                 "UPDATE agent_poll_state SET active = 0 WHERE session_id = ?",
                 (session.session_id,),
@@ -4313,10 +4841,14 @@ class AgentSessionService:
                 "UPDATE agent_sessions SET state = ? WHERE session_id = ?",
                 (AgentSessionState.RETIRING.value, session.session_id),
             )
-            conn.commit()
+            return None
 
-        with self._daemon._connection() as conn:  # type: ignore[attr-defined]
-            conn.execute("BEGIN IMMEDIATE")
+        replay = short_write(self._daemon, fence_session)
+        if replay is not None:
+            return replay
+        self._daemon._poll_waiters.notify(proof.session_id)
+
+        def finish(conn: sqlite3.Connection) -> Mapping[str, PlainData]:
             rule, _policy_revision = self._authorize("retire")
             if proof.agent_id != rule.agent_id:
                 raise QueueServiceError("agent session is not authorized")
@@ -4324,7 +4856,6 @@ class AgentSessionService:
                 conn, rule.principal_id, "retire", idempotency_key, digest
             )
             if replay is not None:
-                conn.commit()
                 return replay
             session = _session_from_row(
                 conn.execute(
@@ -4342,7 +4873,6 @@ class AgentSessionService:
             _require_matching_retirement_proof(session, proof)
             _verify_retirement_secret(conn, session.session_id, proof.retirement_secret)
             if not _coordinator_references_empty(conn, proof.session_id):
-                conn.commit()
                 raise QueueConflictError("agent session has unresolved references")
             conn.execute(
                 "INSERT INTO agent_retirement_proofs(session_id, proof_json) "
@@ -4371,8 +4901,9 @@ class AgentSessionService:
                 digest,
                 value,
             )
-            conn.commit()
-        return freeze_plain_data(value, path="agent retirement")
+            return freeze_plain_data(value, path="agent retirement")
+
+        return short_write(self._daemon, finish)
 
     def _check_current_session(
         self,
@@ -4414,998 +4945,78 @@ class AgentSessionService:
         conn: sqlite3.Connection,
         session_id: str,
         availability_revision: str,
-    ) -> None:
+    ) -> float:
+        """Validate the offer and return a hint for its next expiry check."""
         offer = conn.execute(
             "SELECT expires_at FROM agent_offers WHERE session_id = ? "
             "AND coordinator_epoch = ? AND availability_revision = ? AND current = 1",
-            (session_id, self._daemon._epoch, availability_revision),  # type: ignore[attr-defined]
+            (session_id, self._daemon._epoch, availability_revision),
         ).fetchone()
-        if offer is None or str(offer["expires_at"]) < self._daemon._accepted_time(
-            conn
-        ):  # type: ignore[attr-defined]
-            raise QueueConflictError("work poll requires a current offer")
+        if offer is None:
+            raise AgentPollOfferUnavailable("work poll requires a current offer")
+        accepted = self._daemon._accepted_time(conn)
+        expires = str(offer["expires_at"])
+        if expires < accepted:
+            raise AgentPollOfferUnavailable("work poll requires a current offer")
+        # Strict expiry permits equality. Wait for the next representable
+        # accepted-time tick, rather than repeatedly checking the same timestamp.
+        fraction = re.search(r"\.(\d+)", accepted)
+        tick = 10 ** -len(fraction[1]) if fraction is not None else 1.0
+        return max(
+            tick,
+            (parse_timestamp(expires) - parse_timestamp(accepted)).total_seconds() + tick,
+        )
+
+
+def _session_replacement(daemon: LocalDaemon) -> SessionReplacement:
+    from ._agent_session_replacement import SessionReplacement
+
+    return SessionReplacement(
+        connection=daemon._connection,
+        current_execution=lambda: daemon._execution,
+        coordinator_id=daemon._require_started,
+        clock=daemon._clock,
+        accepted_time=daemon._accepted_time,
+        write_guarded=lambda apply, guard: short_write(daemon, apply, scheduling_guard=guard),
+        notify=lambda session_id: daemon._poll_waiters.notify(session_id),
+    )
 
 
 def replace_agent_session(
-    daemon: "LocalDaemon",
-    principal: "LocalDaemonPrincipal",
+    daemon: LocalDaemon,
+    principal: LocalDaemonPrincipal,
     request: SessionReplacementRequest,
 ) -> Mapping[str, PlainData]:
-    """Durably decide a guarded replacement from complete coordinator facts.
-
-    This is intentionally a coordinator operation, rather than an agent RPC:
-    possession of an agent credential or an empty new journal is not evidence
-    that the previous session stopped.  The later ordinary registration is the
-    only place that allocates the successor identity.
-    """
-
-    daemon._authorizer().require_operator(  # type: ignore[attr-defined]
-        principal, "replace_session", agent_id=request.agent_id
-    )
-    encoded = _canonical_json(request.to_dict())
-    digest = _digest(request.to_dict())
-    execution = daemon._execution  # type: ignore[attr-defined]
-    if execution is None:
-        raise QueueServiceError("replacement coordinator execution is unavailable")
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        prior = conn.execute(
-            "SELECT principal_id, request_json, request_digest, result_json "
-            "FROM session_replacements WHERE operation_id = ?",
-            (request.operation_id,),
-        ).fetchone()
-        if prior is not None:
-            return _replacement_replay(
-                prior,
-                principal_id=principal.subject,
-                request_json=encoded,
-                request_digest=digest,
-            )
-        old = conn.execute(
-            "SELECT * FROM agent_sessions WHERE agent_id = ? AND state = ?",
-            (request.agent_id, AgentSessionState.ACTIVE.value),
-        ).fetchone()
-        if old is None:
-            raise QueueConflictError("agent has no current session to replace")
-        old_session = _session_from_row(
-            old,
-            daemon._require_started(),  # type: ignore[attr-defined]
-            expected_principal=str(old["principal_id"]),
-        )
-    execution_facts = execution.session_replacement_assignment_facts(
-        old_session.session_id
-    )
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        candidate = _build_replacement_projection(
-            conn,
-            session=old_session,
-            execution_facts=execution_facts,
-            observed_at=daemon._clock(),  # type: ignore[attr-defined]
-        )
-    authority_facts = _replacement_authority_facts(daemon, candidate)
-    current_execution_facts = execution.session_replacement_assignment_facts(
-        old_session.session_id
-    )
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        conn.execute("BEGIN IMMEDIATE")
-        raced = conn.execute(
-            "SELECT principal_id, request_json, request_digest, result_json "
-            "FROM session_replacements WHERE operation_id = ?",
-            (request.operation_id,),
-        ).fetchone()
-        if raced is not None:
-            result = _replacement_replay(
-                raced,
-                principal_id=principal.subject,
-                request_json=encoded,
-                request_digest=digest,
-            )
-            conn.commit()
-            return result
-        current = conn.execute(
-            "SELECT * FROM agent_sessions WHERE session_id = ?",
-            (old_session.session_id,),
-        ).fetchone()
-        current_session = _session_from_row(
-            current,
-            daemon._require_started(),  # type: ignore[attr-defined]
-            expected_principal=str(old["principal_id"]),
-        )
-        if current_session != old_session:
-            raise QueueConflictError("old session changed before replacement fence")
-        conn.execute(
-            "UPDATE agent_controls SET state = 'superseded', "
-            "result_code = 'session_replaced' WHERE session_id = ? "
-            "AND state IN ('pending_delivery','applying')",
-            (old_session.session_id,),
-        )
-        projection = _build_replacement_projection(
-            conn,
-            session=old_session,
-            execution_facts=current_execution_facts,
-            observed_at=daemon._clock(),  # type: ignore[attr-defined]
-        )
-        _require_monotonic_replacement_projection(candidate.value, projection.value)
-        durable_projection = _bind_replacement_authority_facts(
-            projection, authority_facts
-        )
-        conn.execute(
-            "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-            (old_session.session_id,),
-        )
-        conn.execute(
-            "UPDATE agent_poll_state SET active = 0 WHERE session_id = ?",
-            (old_session.session_id,),
-        )
-        updated = conn.execute(
-            "UPDATE agent_sessions SET state = ? WHERE session_id = ? AND state = ?",
-            (
-                AgentSessionState.REPLACED.value,
-                old_session.session_id,
-                AgentSessionState.ACTIVE.value,
-            ),
-        ).rowcount
-        if updated != 1:
-            raise QueueConflictError("old session changed before replacement fence")
-        conn.execute(
-            "INSERT INTO agent_session_tombstones(session_id, state) VALUES (?, ?)",
-            (old_session.session_id, AgentSessionState.REPLACED.value),
-        )
-        decided_at = daemon._accepted_time(conn)  # type: ignore[attr-defined]
-        result = _replacement_result(
-            request=request,
-            old_session_id=old_session.session_id,
-            successor_session_id=None,
-            state="decision",
-            readiness="withheld",
-            withholding_reason="successor_registration_required",
-            projection=durable_projection,
-        )
-        projection_json = _canonical_json(durable_projection)
-        conn.execute(
-            "INSERT INTO session_replacements("
-            "operation_id, principal_id, request_json, request_digest, agent_id, "
-            "old_session_id, successor_session_id, state, readiness, "
-            "withholding_reason, decision_projection_json, "
-            "decision_projection_digest, required_claim_ids_json, "
-            "observed_claim_ids_json, successor_observation_digest, "
-            "readiness_projection_digest, result_json, decided_at, ready_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, NULL, 'decision', 'withheld', ?, ?, ?, "
-            "?, '[]', NULL, NULL, ?, ?, NULL)",
-            (
-                request.operation_id,
-                principal.subject,
-                encoded,
-                digest,
-                request.agent_id,
-                old_session.session_id,
-                "successor_registration_required",
-                projection_json,
-                hashlib.sha256(projection_json.encode("utf-8")).hexdigest(),
-                json.dumps(projection.required_claim_ids, separators=(",", ":")),
-                _canonical_json(result),
-                decided_at,
-            ),
-        )
-        conn.commit()
-    return freeze_plain_data(result, path="session replacement receipt")
-
-
-def _replacement_replay(
-    row: sqlite3.Row,
-    *,
-    principal_id: str,
-    request_json: str,
-    request_digest: str,
-) -> Mapping[str, PlainData]:
-    if (
-        str(row["principal_id"]) != principal_id
-        or str(row["request_json"]) != request_json
-        or str(row["request_digest"]) != request_digest
-    ):
-        raise QueueConflictError("session replacement operation conflicts")
-    try:
-        result = json.loads(str(row["result_json"]))
-    except json.JSONDecodeError as exc:
-        raise QueueStorageError("session replacement result is invalid") from exc
-    if not isinstance(result, Mapping):
-        raise QueueStorageError("session replacement result is invalid")
-    return freeze_plain_data(result, path="session replacement receipt")
-
-
-def _build_replacement_projection(
-    conn: sqlite3.Connection,
-    *,
-    session: AgentSession,
-    execution_facts: Sequence[Mapping[str, PlainData]],
-    observed_at: str,
-) -> _ReplacementProjection:
-    """Join every supported old-session owner or fail closed."""
-
-    from .local_daemon import ManagedRecoveryTarget, RecoverUnknownAssignment
-
-    execution_by_id: dict[str, Mapping[str, PlainData]] = {}
-    for fact in execution_facts:
-        assignment_id = _projection_string(fact, "assignment_id")
-        if assignment_id in execution_by_id:
-            raise QueueConflictError("old session coordinator inventory conflicts")
-        if (
-            _projection_string(fact, "agent_id") != session.agent_id
-            or _projection_string(fact, "session_id") != session.session_id
-        ):
-            raise QueueConflictError("old session coordinator inventory conflicts")
-        execution_by_id[assignment_id] = fact
-    remote_rows = tuple(
-        conn.execute(
-            "SELECT * FROM remote_assignments WHERE session_id = ? "
-            "ORDER BY assignment_id",
-            (session.session_id,),
-        )
-    )
-    remote_by_id = {str(row["assignment_id"]): row for row in remote_rows}
-    if not set(remote_by_id).issubset(execution_by_id):
-        raise QueueConflictError("old session coordinator inventory is incomplete")
-    deliveries = {
-        str(row["assignment_id"]): row
-        for row in conn.execute(
-            "SELECT assignment_id, session_id, availability_revision, "
-            "coordinator_epoch, state, poll_sequence FROM agent_deliveries "
-            "WHERE session_id = ? ORDER BY assignment_id",
-            (session.session_id,),
-        )
-    }
-    if set(deliveries) != set(remote_by_id):
-        raise QueueConflictError("old session delivery inventory is incomplete")
-    reference_rows = tuple(
-        conn.execute(
-            "SELECT reference_kind, reference_id, resolved "
-            "FROM agent_coordinator_references WHERE session_id = ? "
-            "ORDER BY reference_kind, reference_id",
-            (session.session_id,),
-        )
-    )
-    references = {
-        str(row["reference_id"]): row
-        for row in reference_rows
-        if str(row["reference_kind"]) == "delivery"
-    }
-    if len(references) != len(reference_rows) or set(references) != set(remote_by_id):
-        raise QueueConflictError("old session reference inventory is incomplete")
-    coverage_rows = tuple(
-        conn.execute(
-            "SELECT assignment_id, reference_class "
-            "FROM agent_replacement_coverage WHERE session_id = ? "
-            "ORDER BY assignment_id, reference_class",
-            (session.session_id,),
-        )
-    )
-    expected_coverage = {
-        (assignment_id, reference_class)
-        for assignment_id in remote_by_id
-        for reference_class in _REPLACEMENT_ASSIGNMENT_REFERENCE_CLASSES
-    }
-    actual_coverage = {
-        (str(row["assignment_id"]), str(row["reference_class"]))
-        for row in coverage_rows
-    }
-    if actual_coverage != expected_coverage:
-        raise QueueConflictError("old session agent-owner coverage is incomplete")
-    assignment_controls = {
-        str(row["assignment_id"]): row
-        for row in conn.execute(
-            "SELECT * FROM remote_assignment_controls WHERE session_id = ? "
-            "ORDER BY assignment_id",
-            (session.session_id,),
-        )
-    }
-    if not set(assignment_controls).issubset(remote_by_id):
-        raise QueueConflictError("old session assignment-control parent is missing")
-    recovery_rows: list[tuple[sqlite3.Row, RecoverUnknownAssignment]] = []
-    for row in conn.execute(
-        "SELECT recovery_id, request_json, request_digest, state, evidence_json, "
-        "result_json FROM recovery_operations ORDER BY recovery_id"
-    ):
-        try:
-            decoded = json.loads(str(row["request_json"]))
-            if not isinstance(decoded, Mapping):
-                raise QueueServiceError("recovery request is invalid")
-            recovery = RecoverUnknownAssignment.from_dict(decoded)
-        except (json.JSONDecodeError, QueueServiceError) as exc:
-            raise QueueConflictError(
-                "old session recovery inventory is unavailable"
-            ) from exc
-        target = recovery.target
-        if (
-            isinstance(target, ManagedRecoveryTarget)
-            and target.session_id == session.session_id
-        ):
-            if target.agent_id != session.agent_id:
-                raise QueueConflictError(
-                    "old session recovery target identity conflicts"
-                )
-            recovery_rows.append((row, recovery))
-    recovery_by_assignment: dict[
-        str, list[tuple[sqlite3.Row, RecoverUnknownAssignment]]
-    ] = {}
-    for row, recovery in recovery_rows:
-        recovery_by_assignment.setdefault(recovery.assignment_id, []).append(
-            (row, recovery)
-        )
-    if not set(recovery_by_assignment).issubset(remote_by_id):
-        raise QueueConflictError("old session recovery parent is missing")
-
-    assignments: list[PlainData] = []
-    required_claim_ids: list[str] = []
-    recovery_requests: list[Mapping[str, object]] = []
-    transfer_count = 0
-    authorization_count = 0
-    released_count = 0
-    contained_count = 0
-    for assignment_id, execution in sorted(execution_by_id.items()):
-        remote = remote_by_id.get(assignment_id)
-        coordinator_state = _projection_string(execution, "state")
-        immutable: dict[str, PlainData] = {
-            name: cast(PlainData, execution[name])
-            for name in (
-                "assignment_id",
-                "run_uri",
-                "stage_work_id",
-                "stage_name",
-                "attempt",
-                "attempt_id",
-                "agent_id",
-                "session_id",
-                "offer_id",
-                "claim_id",
-                "receipt_digest",
-                "atom_count",
-                "atoms_digest",
-                "event_count",
-                "events_digest",
-            )
-        }
-        if remote is None:
-            if coordinator_state != "released":
-                raise QueueConflictError(
-                    "old session assignment target inventory is incomplete"
-                )
-            assignments.append(
-                {
-                    **immutable,
-                    "coordinator_state": coordinator_state,
-                    "remote_state": None,
-                    "classification": "released",
-                    "release_kind": "before_delivery",
-                    "delivery_state": None,
-                    "reference_resolved": True,
-                    "transfer_count": 0,
-                    "authorization_count": 0,
-                    "assignment_control_state": None,
-                    "assignment_control_code": None,
-                    "recovery_id": None,
-                    "recovery_request_digest": None,
-                    "recovery_revision": None,
-                }
-            )
-            released_count += 1
-            continue
-        if (
-            str(remote["run_uri"]) != immutable["run_uri"]
-            or str(remote["stage_work_id"]) != immutable["stage_work_id"]
-            or str(remote["stage_name"]) != immutable["stage_name"]
-            or int(remote["attempt"]) != immutable["attempt"]
-            or str(remote["attempt_id"]) != immutable["attempt_id"]
-        ):
-            raise QueueConflictError("old session assignment identity conflicts")
-        delivery = deliveries[assignment_id]
-        reference = references[assignment_id]
-        if (
-            str(delivery["session_id"]) != session.session_id
-            or str(delivery["availability_revision"])
-            != str(remote["availability_revision"])
-            or str(delivery["coordinator_epoch"]) != str(remote["issuer_epoch"])
-        ):
-            raise QueueConflictError("old session delivery identity conflicts")
-        transfers = tuple(
-            conn.execute(
-                "SELECT direction, transfer_id, size_bytes, received_bytes, "
-                "finalized, descriptor_json FROM remote_transfers "
-                "WHERE assignment_id = ? ORDER BY direction, transfer_id",
-                (assignment_id,),
-            )
-        )
-        if any(
-            int(row["size_bytes"]) < 0
-            or int(row["received_bytes"]) < 0
-            or int(row["received_bytes"]) > int(row["size_bytes"])
-            or (bool(row["finalized"]) and row["descriptor_json"] is None)
-            for row in transfers
-        ):
-            raise QueueConflictError("old session transfer inventory conflicts")
-        authorizations = tuple(
-            conn.execute(
-                "SELECT authorization_id, revision, operation_id, expires_at "
-                "FROM remote_transfer_authorizations WHERE assignment_id = ? "
-                "ORDER BY revision",
-                (assignment_id,),
-            )
-        )
-        transfer_count += len(transfers)
-        authorization_count += len(authorizations)
-        control_row = assignment_controls.get(assignment_id)
-        control = (
-            None
-            if control_row is None
-            else AgentAssignmentControl.from_value(
-                json.loads(str(control_row["request_json"]))
-            )
-        )
-        if control is not None and (
-            control.session_id != session.session_id
-            or control.assignment_id != assignment_id
-        ):
-            raise QueueConflictError(
-                "old session assignment-control identity conflicts"
-            )
-        fully_released = (
-            coordinator_state == "released"
-            and str(remote["state"]) == "RELEASED"
-            and bool(reference["resolved"])
-            and all(bool(row["finalized"]) for row in transfers)
-            and (
-                control_row is None
-                or (
-                    bool(control_row["acknowledged"])
-                    and str(control_row["state"])
-                    not in {"pending_delivery", "applying", "settling"}
-                )
-            )
-        )
-        recovery_id: str | None = None
-        recovery_digest: str | None = None
-        recovery_revision: int | None = None
-        if fully_released:
-            classification = "released"
-            released_count += 1
-        else:
-            matches = recovery_by_assignment.get(assignment_id, [])
-            qualifying = [
-                _qualifying_replacement_recovery(
-                    row,
-                    recovery,
-                    session=session,
-                    execution=execution,
-                    remote=remote,
-                    control_row=control_row,
-                    control=control,
-                )
-                for row, recovery in matches
-                if str(row["state"]) == "closed"
-            ]
-            qualifying = [item for item in qualifying if item is not None]
-            if len(qualifying) != 1 or any(
-                str(row["state"]) in {"pending", "evidence_confirmed"}
-                for row, _recovery in matches
-            ):
-                raise QueueConflictError(
-                    "old session assignment is neither released nor contained"
-                )
-            recovery, result = qualifying[0]
-            classification = "contained"
-            recovery_id = recovery.recovery_id
-            recovery_digest = _digest(recovery.to_dict())
-            recovery_revision = cast(int, result["revision"])
-            required_claim_ids.append(_projection_string(execution, "claim_id"))
-            recovery_requests.append(recovery.to_dict())
-            contained_count += 1
-        assignments.append(
-            {
-                **immutable,
-                "coordinator_state": coordinator_state,
-                "remote_state": str(remote["state"]),
-                "classification": classification,
-                "release_kind": "delivered" if fully_released else None,
-                "delivery_state": str(delivery["state"]),
-                "reference_resolved": bool(reference["resolved"]),
-                "transfer_count": len(transfers),
-                "authorization_count": len(authorizations),
-                "assignment_control_state": (
-                    None if control_row is None else str(control_row["state"])
-                ),
-                "assignment_control_code": (
-                    None
-                    if control_row is None or control_row["result_code"] is None
-                    else str(control_row["result_code"])
-                ),
-                "recovery_id": recovery_id,
-                "recovery_request_digest": recovery_digest,
-                "recovery_revision": recovery_revision,
-            }
-        )
-    if len(set(required_claim_ids)) != len(required_claim_ids):
-        raise QueueConflictError("old session retained claim identity conflicts")
-    current_offer = conn.execute(
-        "SELECT expires_at FROM agent_offers WHERE session_id = ? AND current = 1",
-        (session.session_id,),
-    ).fetchone()
-    available = (
-        current_offer is not None and str(current_offer["expires_at"]) >= observed_at
-    )
-    if not assignments and available:
-        raise QueueConflictError(
-            "empty active session must use ordinary clean retirement"
-        )
-    controls = tuple(
-        conn.execute(
-            "SELECT operation_id, state, result_code, acknowledged "
-            "FROM agent_controls WHERE session_id = ? ORDER BY operation_id",
-            (session.session_id,),
-        )
-    )
-    control_values: list[PlainData] = [
-        {
-            "operation_id": str(row["operation_id"]),
-            "state": str(row["state"]),
-            "code": (None if row["result_code"] is None else str(row["result_code"])),
-            "acknowledged": bool(row["acknowledged"]),
-        }
-        for row in controls
-    ]
-    value: dict[str, PlainData] = {
-        "projection_version": 1,
-        "session": {
-            "session_id": session.session_id,
-            "agent_id": session.agent_id,
-            "agent_root_id": session.agent_root_id,
-            "policy_revision": session.policy_revision,
-            "config_revision": session.config_revision,
-            "inventory_revision": session.inventory_revision,
-            "coordinator_epoch": session.coordinator_epoch,
-        },
-        "assignments": assignments,
-        "owner_counts": {
-            "assignments": len(assignments),
-            "released": released_count,
-            "contained": contained_count,
-            "deliveries": len(deliveries),
-            "references": len(reference_rows),
-            "coverage_tokens": len(coverage_rows),
-            "transfers": transfer_count,
-            "transfer_authorizations": authorization_count,
-            "controls": len(controls),
-            "assignment_controls": len(assignment_controls),
-            "offers": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM agent_offers WHERE session_id = ?",
-                    (session.session_id,),
-                ).fetchone()[0]
-            ),
-            "polls": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM agent_poll_state WHERE session_id = ?",
-                    (session.session_id,),
-                ).fetchone()[0]
-            ),
-        },
-        "controls": control_values,
-    }
-    return _ReplacementProjection(
-        value=freeze_plain_data(value, path="session replacement projection"),
-        required_claim_ids=tuple(sorted(required_claim_ids)),
-        recovery_requests=tuple(recovery_requests),
+    return _session_replacement(daemon).replace(
+        request,
+        principal_id=principal.subject,
+        authorize=lambda: daemon._authorizer().require_operator(
+            principal, "replace_session", agent_id=request.agent_id,
+        ),
     )
 
 
-def _qualifying_replacement_recovery(
-    row: sqlite3.Row,
-    recovery: "RecoverUnknownAssignment",
-    *,
-    session: AgentSession,
-    execution: Mapping[str, PlainData],
-    remote: sqlite3.Row,
-    control_row: sqlite3.Row | None,
-    control: AgentAssignmentControl | None,
-) -> tuple["RecoverUnknownAssignment", Mapping[str, object]] | None:
-    from .local_daemon import RecoverUnknownAssignment
-
-    if not isinstance(recovery, RecoverUnknownAssignment):
-        return None
-    target = recovery.target
-    if (
-        recovery.assignment_id != remote["assignment_id"]
-        or recovery.run_uri != remote["run_uri"]
-        or recovery.stage_work_id != remote["stage_work_id"]
-        or recovery.stage_name != remote["stage_name"]
-        or recovery.attempt != remote["attempt"]
-        or target.agent_id != session.agent_id  # type: ignore[union-attr]
-        or target.session_id != session.session_id  # type: ignore[union-attr]
-        or recovery.execution_fence != remote["fence"]
-        or control_row is None
-        or control is None
-        or control.fence != recovery.execution_fence
-        or control.process_execution_id != recovery.process_execution_id
-        or not bool(control_row["acknowledged"])
-        or str(control_row["result_code"]) != "contained"
-    ):
-        return None
-    try:
-        evidence = json.loads(str(row["evidence_json"]))
-        result = json.loads(str(row["result_json"]))
-        control_evidence = json.loads(str(control_row["evidence_json"]))
-    except (TypeError, json.JSONDecodeError):
-        return None
-    if not isinstance(evidence, Mapping) or not isinstance(result, Mapping):
-        return None
-    try:
-        managed = _managed_containment_evidence(evidence)
-    except QueueServiceError:
-        return None
-    if (
-        managed.get("agent_id") != session.agent_id
-        or managed.get("session_id") != session.session_id
-        or managed.get("assignment_id") != remote["assignment_id"]
-        or managed.get("process_execution_id") != recovery.process_execution_id
-        or managed.get("execution_fence") != recovery.execution_fence
-        or control_evidence != evidence
-        or result.get("recovery_id") != recovery.recovery_id
-        or result.get("state") != "closed"
-        or result.get("evidence") != evidence
-        or result.get("physical_ownership") != "retained"
-        or isinstance(result.get("revision"), bool)
-        or not isinstance(result.get("revision"), int)
-        or _projection_string(execution, "claim_id") == ""
-    ):
-        return None
-    return recovery, result
-
-
-def _replacement_offer_admission(
-    daemon: "LocalDaemon", successor_session_id: str
-) -> _ReplacementOfferAdmission | None:
-    execution = daemon._execution  # type: ignore[attr-defined]
-    if execution is None:
-        raise QueueServiceError("replacement coordinator execution is unavailable")
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        row = conn.execute(
-            "SELECT r.*, s.principal_id AS old_principal_id "
-            "FROM session_replacements r JOIN agent_sessions s "
-            "ON s.session_id = r.old_session_id "
-            "WHERE r.successor_session_id = ?",
-            (successor_session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        if str(row["state"]) not in {"bound", "ready"} or str(row["readiness"]) not in {
-            "withheld",
-            "ready",
-        }:
-            raise QueueConflictError("replacement readiness state is invalid")
-        old_row = conn.execute(
-            "SELECT * FROM agent_sessions WHERE session_id = ? AND state = ?",
-            (str(row["old_session_id"]), AgentSessionState.REPLACED.value),
-        ).fetchone()
-        if old_row is None:
-            raise QueueConflictError("replacement old-session fence is unavailable")
-        tombstone = conn.execute(
-            "SELECT state FROM agent_session_tombstones WHERE session_id = ?",
-            (str(row["old_session_id"]),),
-        ).fetchone()
-        if (
-            tombstone is None
-            or str(tombstone["state"]) != AgentSessionState.REPLACED.value
-        ):
-            raise QueueConflictError("replacement old-session tombstone is unavailable")
-        old_session = _session_from_row(
-            old_row,
-            daemon._require_started(),  # type: ignore[attr-defined]
-            expected_principal=str(row["old_principal_id"]),
-        )
-        try:
-            request_value = json.loads(str(row["request_json"]))
-            decision_value = json.loads(str(row["decision_projection_json"]))
-            required_value = json.loads(str(row["required_claim_ids_json"]))
-        except json.JSONDecodeError as exc:
-            raise QueueStorageError("session replacement decision is invalid") from exc
-        if not isinstance(request_value, Mapping) or not isinstance(
-            decision_value, Mapping
-        ):
-            raise QueueStorageError("session replacement decision is invalid")
-        request = SessionReplacementRequest.from_dict(request_value)
-        decision = freeze_plain_data(
-            decision_value, path="session replacement decision"
-        )
-        if not isinstance(decision, Mapping):
-            raise QueueStorageError("session replacement decision is invalid")
-        encoded_decision = _canonical_json(cast(Mapping[str, PlainData], decision))
-        if hashlib.sha256(encoded_decision.encode("utf-8")).hexdigest() != str(
-            row["decision_projection_digest"]
-        ):
-            raise QueueStorageError("session replacement decision digest conflicts")
-        if (
-            not isinstance(required_value, list)
-            or any(not isinstance(item, str) for item in required_value)
-            or len(set(required_value)) != len(required_value)
-        ):
-            raise QueueStorageError("session replacement claim inventory is invalid")
-    execution_facts = execution.session_replacement_assignment_facts(
-        old_session.session_id
-    )
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        projection = _build_replacement_projection(
-            conn,
-            session=old_session,
-            execution_facts=execution_facts,
-            observed_at=daemon._clock(),  # type: ignore[attr-defined]
-        )
-    _require_monotonic_replacement_projection(
-        cast(Mapping[str, PlainData], decision), projection.value
-    )
-    decision_required = sorted(
-        _projection_string(cast(Mapping[str, PlainData], item), "claim_id")
-        for item in cast(Sequence[object], decision.get("assignments", ()))
-        if isinstance(item, Mapping) and item.get("classification") == "contained"
-    )
-    if decision_required != sorted(cast(list[str], required_value)):
-        raise QueueStorageError("session replacement claim inventory conflicts")
-    authority_facts = _replacement_authority_facts(daemon, projection)
-    durable_projection = _bind_replacement_authority_facts(projection, authority_facts)
-    return _ReplacementOfferAdmission(
-        operation_id=str(row["operation_id"]),
-        request=request,
-        old_session_id=old_session.session_id,
-        prior_readiness=str(row["readiness"]),
-        decision_projection_digest=str(row["decision_projection_digest"]),
-        projection=projection,
-        durable_projection=durable_projection,
-    )
-
-
-def _replacement_cleanup_recovery(
-    conn: sqlite3.Connection,
-    *,
-    session_id: str,
-    assignment_id: str,
-    fence: str,
-) -> tuple["RecoverUnknownAssignment", str]:
-    """Return the one durable recovery that permits exact late release."""
-
-    from .local_daemon import ManagedRecoveryTarget, RecoverUnknownAssignment
-
-    replacement = conn.execute(
-        "SELECT decision_projection_json FROM session_replacements "
-        "WHERE old_session_id = ?",
+def invalidate_current_offers(conn: sqlite3.Connection, session_id: str) -> None:
+    """Withdraw only the current offers while retaining all session history."""
+    conn.execute(
+        "UPDATE agent_offers INDEXED BY agent_offers_current_session "
+        "SET current = 0 WHERE session_id = ? AND current = 1",
         (session_id,),
-    ).fetchone()
-    if replacement is None:
-        raise QueueConflictError("replacement cleanup decision is unavailable")
-    try:
-        projection = json.loads(str(replacement["decision_projection_json"]))
-    except json.JSONDecodeError as exc:
-        raise QueueStorageError("session replacement decision is invalid") from exc
-    if not isinstance(projection, Mapping) or not isinstance(
-        projection.get("assignments"), list
-    ):
-        raise QueueStorageError("session replacement decision is invalid")
-    matches = [
-        item
-        for item in projection["assignments"]
-        if isinstance(item, Mapping) and item.get("assignment_id") == assignment_id
-    ]
-    if (
-        len(matches) != 1
-        or matches[0].get("classification") != "contained"
-        or not isinstance(matches[0].get("recovery_id"), str)
-        or not isinstance(matches[0].get("claim_id"), str)
-    ):
-        raise QueueConflictError("replacement cleanup is not containment-covered")
-    recovery_id = cast(str, matches[0]["recovery_id"])
-    row = conn.execute(
-        "SELECT request_json, state, evidence_json, result_json "
-        "FROM recovery_operations WHERE recovery_id = ?",
-        (recovery_id,),
-    ).fetchone()
-    if row is None or str(row["state"]) != "closed" or row["evidence_json"] is None:
-        raise QueueConflictError("replacement cleanup recovery is unavailable")
-    try:
-        value = json.loads(str(row["request_json"]))
-        if not isinstance(value, Mapping):
-            raise QueueServiceError("recovery request is invalid")
-        recovery = RecoverUnknownAssignment.from_dict(value)
-    except (json.JSONDecodeError, QueueServiceError) as exc:
-        raise QueueStorageError("replacement cleanup recovery is invalid") from exc
-    target = recovery.target
-    if (
-        not isinstance(target, ManagedRecoveryTarget)
-        or target.session_id != session_id
-        or recovery.assignment_id != assignment_id
-        or recovery.execution_fence != fence
-    ):
-        raise QueueConflictError("replacement cleanup recovery identity conflicts")
-    return recovery, cast(str, matches[0]["claim_id"])
+    )
 
 
-def _replacement_authority_facts(
-    daemon: "LocalDaemon", projection: _ReplacementProjection
-) -> Mapping[str, Mapping[str, PlainData]]:
-    from .local_daemon import RecoverUnknownAssignment
-
-    execution = daemon._execution  # type: ignore[attr-defined]
-    if execution is None:
-        raise QueueServiceError("replacement coordinator execution is unavailable")
-    facts: dict[str, Mapping[str, PlainData]] = {}
-    for raw in projection.recovery_requests:
-        recovery = RecoverUnknownAssignment.from_dict(raw)
-        fact = execution.validate_session_replacement_recovery(recovery)
-        if recovery.recovery_id in facts:
-            raise QueueConflictError("replacement recovery inventory conflicts")
-        facts[recovery.recovery_id] = fact
-    return facts
-
-
-def _bind_replacement_authority_facts(
-    projection: _ReplacementProjection,
-    authority_facts: Mapping[str, Mapping[str, PlainData]],
-) -> Mapping[str, PlainData]:
-    value = thaw_plain_data(projection.value, path="session replacement projection")
-    if not isinstance(value, dict):
-        raise QueueStorageError("session replacement projection is invalid")
-    assignments = value.get("assignments")
-    if not isinstance(assignments, list):
-        raise QueueStorageError("session replacement projection is invalid")
-    used: set[str] = set()
-    for assignment in assignments:
-        if not isinstance(assignment, dict):
-            raise QueueStorageError("session replacement projection is invalid")
-        recovery_id = assignment.get("recovery_id")
-        if recovery_id is None:
-            continue
-        if not isinstance(recovery_id, str):
-            raise QueueStorageError("session replacement projection is invalid")
-        fact = authority_facts.get(recovery_id)
-        if (
-            fact is None
-            or fact.get("assignment_id") != assignment.get("assignment_id")
-            or fact.get("authority_revision") != assignment.get("recovery_revision")
-        ):
-            raise QueueConflictError("replacement authority close conflicts")
-        assignment["authority_revision"] = fact["authority_revision"]
-        assignment["authority_status"] = fact["status"]
-        used.add(recovery_id)
-    if used != set(authority_facts):
-        raise QueueConflictError("replacement authority inventory changed")
-    return freeze_plain_data(value, path="session replacement projection")
-
-
-def _require_monotonic_replacement_projection(
-    previous: Mapping[str, PlainData], current: Mapping[str, PlainData]
-) -> None:
-    previous_session = previous.get("session")
-    current_session = current.get("session")
-    if previous_session != current_session:
-        raise QueueConflictError("old session identity changed during replacement")
-    prior_rows = previous.get("assignments")
-    current_rows = current.get("assignments")
-    if not isinstance(prior_rows, Sequence) or not isinstance(current_rows, Sequence):
-        raise QueueStorageError("session replacement projection is invalid")
-    prior = {
-        _projection_string(cast(Mapping[str, PlainData], row), "assignment_id"): cast(
-            Mapping[str, PlainData], row
-        )
-        for row in prior_rows
-        if isinstance(row, Mapping)
-    }
-    now = {
-        _projection_string(cast(Mapping[str, PlainData], row), "assignment_id"): cast(
-            Mapping[str, PlainData], row
-        )
-        for row in current_rows
-        if isinstance(row, Mapping)
-    }
-    if (
-        len(prior) != len(prior_rows)
-        or len(now) != len(current_rows)
-        or set(prior) != set(now)
-    ):
-        raise QueueConflictError("old session assignment inventory changed")
-    immutable = {
-        "assignment_id",
-        "run_uri",
-        "stage_work_id",
-        "stage_name",
-        "attempt",
-        "attempt_id",
-        "agent_id",
-        "session_id",
-        "offer_id",
-        "claim_id",
-        "receipt_digest",
-        "atom_count",
-        "atoms_digest",
-        "event_count",
-        "events_digest",
-    }
-    for assignment_id, before in prior.items():
-        after = now[assignment_id]
-        if any(before.get(name) != after.get(name) for name in immutable):
-            raise QueueConflictError("old session assignment identity changed")
-        before_class = before.get("classification")
-        after_class = after.get("classification")
-        if before_class == "released":
-            if after_class != "released":
-                raise QueueConflictError("old session release state regressed")
-        elif before_class == "contained":
-            if after_class not in {"contained", "released"}:
-                raise QueueConflictError("old session containment state regressed")
-            if after_class == "contained" and any(
-                before.get(name) != after.get(name)
-                for name in ("recovery_id", "recovery_request_digest")
-            ):
-                raise QueueConflictError("old session containment identity changed")
-        else:
-            raise QueueStorageError("session replacement classification is invalid")
-
-
-def _replacement_result(
-    *,
-    request: SessionReplacementRequest,
-    old_session_id: str,
-    successor_session_id: str | None,
-    state: str,
-    readiness: str,
-    withholding_reason: str | None,
-    projection: Mapping[str, PlainData],
-) -> dict[str, PlainData]:
-    counts = projection.get("owner_counts")
-    if not isinstance(counts, Mapping):
-        raise QueueStorageError("session replacement projection is invalid")
-    frozen_counts = freeze_plain_data(counts, path="session replacement owner counts")
-    if not isinstance(frozen_counts, Mapping):
-        raise QueueStorageError("session replacement projection is invalid")
-    return {
-        "operation_id": request.operation_id,
-        "agent_id": request.agent_id,
-        "old_session_id": old_session_id,
-        "successor_session_id": successor_session_id,
-        "state": state,
-        "readiness": readiness,
-        "withholding_reason": withholding_reason,
-        "owner_counts": dict(frozen_counts),
-    }
-
-
-def _replacement_cleanup_result(value: object) -> dict[str, PlainData]:
-    """Advance only the current bounded counts after one exact late cleanup."""
-
-    try:
-        result = json.loads(str(value))
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise QueueStorageError("session replacement result is invalid") from exc
-    if not isinstance(result, dict) or not isinstance(result.get("owner_counts"), dict):
-        raise QueueStorageError("session replacement result is invalid")
-    counts = cast(dict[str, object], result["owner_counts"])
-    contained = counts.get("contained")
-    released = counts.get("released")
-    if (
-        isinstance(contained, bool)
-        or not isinstance(contained, int)
-        or contained < 1
-        or isinstance(released, bool)
-        or not isinstance(released, int)
-        or released < 0
-    ):
-        raise QueueStorageError("session replacement result is invalid")
-    counts["contained"] = contained - 1
-    counts["released"] = released + 1
-    frozen = freeze_plain_data(result, path="session replacement cleanup result")
-    if not isinstance(frozen, Mapping):
-        raise QueueStorageError("session replacement result is invalid")
-    return dict(frozen)
-
-
-def _projection_string(value: Mapping[str, object], name: str) -> str:
-    item = value.get(name)
-    if not isinstance(item, str) or not item:
-        raise QueueConflictError("replacement inventory identity is invalid")
-    return item
+def ensure_agent_lookup_indexes(conn: sqlite3.Connection) -> None:
+    """Install additive session lookups on a fresh or exclusively owned coordinator."""
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS agent_offers_current_session ON agent_offers "
+        "(session_id, coordinator_epoch, availability_revision) WHERE current = 1"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS agent_offers_session_revision "
+        "ON agent_offers(session_id, availability_revision)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS agent_offers_session ON agent_offers(session_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS agent_controls_session ON agent_controls(session_id)")
 
 
 def initialize_agent_session_schema(
@@ -5425,13 +5036,14 @@ def initialize_agent_session_schema(
         CREATE TABLE IF NOT EXISTS agent_session_tombstones (session_id TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS session_replacements (operation_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, request_json TEXT NOT NULL, request_digest TEXT NOT NULL, agent_id TEXT NOT NULL, old_session_id TEXT NOT NULL UNIQUE, successor_session_id TEXT UNIQUE, state TEXT NOT NULL, readiness TEXT NOT NULL, withholding_reason TEXT, decision_projection_json TEXT NOT NULL, decision_projection_digest TEXT NOT NULL, required_claim_ids_json TEXT NOT NULL, observed_claim_ids_json TEXT NOT NULL, successor_observation_digest TEXT, readiness_projection_digest TEXT, result_json TEXT NOT NULL, decided_at TEXT NOT NULL, ready_at TEXT);
         CREATE TABLE IF NOT EXISTS agent_replacement_coverage (session_id TEXT NOT NULL, assignment_id TEXT NOT NULL, reference_class TEXT NOT NULL, PRIMARY KEY(session_id, assignment_id, reference_class));
-        CREATE TABLE IF NOT EXISTS agent_deliveries (assignment_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, availability_revision TEXT NOT NULL, coordinator_epoch TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL, poll_sequence INTEGER);
+        CREATE TABLE IF NOT EXISTS agent_deliveries (assignment_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, availability_revision TEXT NOT NULL, coordinator_epoch TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL, poll_sequence INTEGER, reference_json TEXT);
         CREATE TABLE IF NOT EXISTS remote_assignments (assignment_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, availability_revision TEXT NOT NULL, issuer_epoch TEXT NOT NULL, run_uri TEXT NOT NULL, stage_work_id TEXT NOT NULL, stage_name TEXT NOT NULL, attempt INTEGER NOT NULL, attempt_id TEXT NOT NULL, profile_json TEXT NOT NULL, state TEXT NOT NULL, fence TEXT, start_permitted INTEGER NOT NULL DEFAULT 0, report_json TEXT, report_digest TEXT, next_availability_revision TEXT, provider_release_proof_json TEXT);
         CREATE TABLE IF NOT EXISTS remote_transfers (assignment_id TEXT NOT NULL, direction TEXT NOT NULL, transfer_id TEXT NOT NULL, logical_name TEXT NOT NULL, digest TEXT NOT NULL, size_bytes INTEGER NOT NULL, private_path TEXT NOT NULL, received_bytes INTEGER NOT NULL DEFAULT 0, finalized INTEGER NOT NULL DEFAULT 0, descriptor_json TEXT, PRIMARY KEY(assignment_id, direction, transfer_id));
         CREATE TABLE IF NOT EXISTS remote_transfer_authorizations (assignment_id TEXT NOT NULL, authorization_id TEXT NOT NULL, revision INTEGER NOT NULL, coordinator_epoch TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, PRIMARY KEY(assignment_id, revision));
         CREATE TABLE IF NOT EXISTS agent_controls (operation_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL, result_code TEXT, effect_json TEXT, acknowledged INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS remote_assignment_controls (operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, assignment_id TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL, state TEXT NOT NULL, result_code TEXT, evidence_json TEXT, acknowledged INTEGER NOT NULL DEFAULT 0);
         """)
+        ensure_agent_lookup_indexes(conn)
     else:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS agent_registration_intents (operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, request_json TEXT NOT NULL, retirement_secret TEXT, result_json TEXT);
@@ -5440,7 +5052,7 @@ def initialize_agent_session_schema(
         CREATE TABLE IF NOT EXISTS agent_offers_local (session_id TEXT PRIMARY KEY, availability_revision TEXT NOT NULL, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_offer_renewals_local (session_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL, availability_revision TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, result_json TEXT);
         CREATE TABLE IF NOT EXISTS agent_poll_state_local (session_id TEXT PRIMARY KEY, availability_revision TEXT NOT NULL, sequence INTEGER NOT NULL, request_digest TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT);
-        CREATE TABLE IF NOT EXISTS agent_session_references (session_id TEXT NOT NULL, reference_kind TEXT NOT NULL, reference_id TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id, reference_kind, reference_id));
+        CREATE TABLE IF NOT EXISTS agent_session_references (session_id TEXT NOT NULL, reference_kind TEXT NOT NULL, reference_id TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0, reference_json TEXT, PRIMARY KEY(session_id, reference_kind, reference_id));
         CREATE TABLE IF NOT EXISTS agent_reference_revision (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), revision INTEGER NOT NULL);
         INSERT OR IGNORE INTO agent_reference_revision(singleton, revision) VALUES (1, 0);
         CREATE TRIGGER IF NOT EXISTS agent_reference_revision_insert AFTER INSERT ON agent_session_references BEGIN UPDATE agent_reference_revision SET revision = revision + 1 WHERE singleton = 1; END;
@@ -5450,6 +5062,123 @@ def initialize_agent_session_schema(
         CREATE TABLE IF NOT EXISTS agent_controls_local (operation_id TEXT PRIMARY KEY, request_json TEXT NOT NULL, replacement_fingerprint TEXT, effect_json TEXT, acknowledged INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS remote_assignment_controls_local (operation_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL, result_code TEXT, evidence_json TEXT, acknowledged INTEGER NOT NULL DEFAULT 0);
         """)
+
+
+def _retain_output_chunk(row, transfer_id, offset, data, final):
+    """Publish replayable exact bytes before recording transfer progress."""
+    descriptor = _RemoteOutputArtifact.from_dict(json.loads(str(row["descriptor_json"])))
+    target = Path(str(row["private_path"]))
+
+    def publish_pair():
+        if descriptor.preparation_report_transfer is not None:
+            from ._preparation_report_transfer import publish
+            publish(descriptor, target)
+
+    received, size = int(row["received_bytes"]), int(row["size_bytes"])
+    if bool(row["finalized"]) or _published_file_matches(target, size_bytes=size, digest=str(row["digest"])):
+        if offset + len(data) > size:
+            raise QueueConflictError("output replay exceeds durable content")
+        if _read_regular_file_range(target, offset, len(data)) != data:
+            raise QueueConflictError("output replay conflicts with durable bytes")
+        publish_pair()
+        return size, True
+    staging = target.with_name(f".{transfer_id}.part")
+    received = _append_exact_chunk(staging, offset, received, data)
+    if received > size:
+        raise QueueConflictError("remote output exceeds declared size")
+    should_finalize = final or received == size
+    if should_finalize:
+        if received != size or _file_digest(staging) != str(row["digest"]):
+            raise QueueConflictError("remote output bytes do not match their manifest")
+        _publish_staged_file(staging, target)
+        publish_pair()
+    return received, should_finalize
+
+
+def _prepare_target_delivery_inputs(config, epoch, session_id, request, input_paths, encoded, *, replay, reference_json):
+    """Capture and retain input bytes before any control write transaction."""
+    from .shared_execution import assignment_scope
+    if assignment_scope(request.fingerprint) is not None and not replay:
+        from ._shared_assignment import publish, require_root
+        root_id, roots = config.assignment_payload_root_id, config.coordinator_shared_roots
+        require_root(root_id, roots, request.profile)
+        reference_json = _canonical_json(publish(encoded, request, root_id=root_id, roots=roots,
+                                                session_id=session_id, issuer_epoch=epoch))
+    retained = []
+    for item in request.inputs:
+        if shared_binding(item.metadata) is not None:
+            from ._shared_publication import resolve_input
+            if not config.coordinator_shared_roots:
+                raise QueueConflictError("coordinator shared mapping is unavailable")
+            target = resolve_input(item, config.coordinator_shared_roots)
+        else:
+            target = config.coordinator_root / "remote-relay" / request.assignment_id / "inputs" / item.transfer_id
+            source = target if replay else Path(input_paths[item.transfer_id])
+            if source.is_symlink():
+                raise QueueServiceError("targeted remote input must be a regular file")
+            try:
+                data = _read_regular_file_bytes(source.resolve(strict=True))
+            except (OSError, QueueConflictError) as exc:
+                if replay:
+                    raise QueueConflictError("targeted delivery input bytes are unavailable") from exc
+                raise QueueServiceError("targeted remote input must be a regular file") from exc
+            if len(data) != item.size_bytes or hashlib.sha256(data).hexdigest() != item.digest:
+                raise QueueConflictError("targeted delivery input bytes conflict with durable state" if replay
+                                         else "targeted remote input changed before durable relay")
+            if not replay:
+                _atomic_regular_file(target, data)
+        retained.append((request.assignment_id, "input", item.transfer_id, item.logical_name,
+                         item.digest, item.size_bytes, str(target), item.size_bytes, 1,
+                         _canonical_json(item.to_dict())))
+    return retained, reference_json
+
+
+def _require_target_session(daemon, conn, session_id, request):
+    session = _session_from_row(
+        conn.execute(
+            "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone(),
+        daemon._require_started(),  # type: ignore[attr-defined]
+    )
+    if (
+        session.state is not AgentSessionState.ACTIVE
+        or session.coordinator_epoch != daemon._epoch
+    ):  # type: ignore[attr-defined]
+        raise QueueConflictError("targeted delivery session is stale")
+    from .preparation import (
+        PREPARATION_INPUT_CAPABILITY,
+        PREPARATION_STAGED_INPUT_CAPABILITY,
+        StagedInputReceipt,
+    )
+
+    from .shared_execution import (
+        SHARED_EXECUTION_CAPABILITY, STAGING_CONTINUATION_CAPABILITY,
+        assignment_scope, assignment_requires_staging_continuation,
+    )
+    if assignment_scope(request.fingerprint) is not None and SHARED_EXECUTION_CAPABILITY not in session.capabilities:
+        raise QueueServiceError("agent session lacks shared-execution-v1")
+    if assignment_requires_staging_continuation(request.fingerprint) and STAGING_CONTINUATION_CAPABILITY not in session.capabilities:
+        raise QueueServiceError(f"agent session lacks {STAGING_CONTINUATION_CAPABILITY}")
+    preparation = request.preparation_input
+    if preparation is not None:
+        supported = (
+            PREPARATION_STAGED_INPUT_CAPABILITY in session.capabilities
+            if isinstance(preparation.input_receipt, StagedInputReceipt)
+            else bool(
+                {
+                    PREPARATION_INPUT_CAPABILITY,
+                    PREPARATION_STAGED_INPUT_CAPABILITY,
+                }.intersection(session.capabilities)
+            )
+        )
+        if not supported:
+            required = (
+                PREPARATION_STAGED_INPUT_CAPABILITY
+                if isinstance(preparation.input_receipt, StagedInputReceipt)
+                else PREPARATION_INPUT_CAPABILITY
+            )
+            raise QueueServiceError(f"agent session lacks {required}")
+    return session
 
 
 def _target_remote_delivery(
@@ -5474,46 +5203,27 @@ def _target_remote_delivery(
     if set(input_paths) != expected_transfers:
         raise QueueServiceError("targeted delivery input sources are incomplete")
     encoded = _canonical_json(request.to_dict())
-    if len(encoded.encode("utf-8")) > _MAX_REMOTE_WIRE_VALUE_BYTES:
+    from .shared_execution import assignment_scope
+    shared = assignment_scope(request.fingerprint) is not None
+    if not shared and len(encoded.encode("utf-8")) > _MAX_REMOTE_WIRE_VALUE_BYTES:
         raise QueueServiceError("targeted delivery request is too large")
-    with daemon._connection() as conn:  # type: ignore[attr-defined]
-        conn.execute("BEGIN IMMEDIATE")
-        session = _session_from_row(
-            conn.execute(
-                "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
-            ).fetchone(),
-            daemon._require_started(),  # type: ignore[attr-defined]
+    with daemon._state_guard(), daemon._connection() as conn:
+        config, epoch = daemon.config, daemon._epoch
+        _require_target_session(daemon, conn, session_id, request)
+    with daemon._connection() as conn:
+        existing = conn.execute("SELECT reference_json FROM agent_deliveries WHERE assignment_id = ?", (request.assignment_id,)).fetchone()
+    with phase("scheduling_preparation"):
+        retained_inputs, reference_json = _prepare_target_delivery_inputs(
+            config, epoch, session_id, request, input_paths, encoded,
+            replay=existing is not None,
+            reference_json=None if existing is None else existing["reference_json"],
         )
-        if (
-            session.state is not AgentSessionState.ACTIVE
-            or session.coordinator_epoch != daemon._epoch
-        ):  # type: ignore[attr-defined]
-            raise QueueConflictError("targeted delivery session is stale")
-        from .preparation import (
-            PREPARATION_INPUT_CAPABILITY,
-            PREPARATION_STAGED_INPUT_CAPABILITY,
-            StagedInputReceipt,
-        )
+    prepared_paths = {str(item[2]): Path(str(item[6])) for item in retained_inputs}
 
-        preparation = request.preparation_input
-        if preparation is not None:
-            supported = (
-                PREPARATION_STAGED_INPUT_CAPABILITY in session.capabilities
-                if isinstance(preparation.input_receipt, StagedInputReceipt)
-                else bool(
-                    {
-                        PREPARATION_INPUT_CAPABILITY,
-                        PREPARATION_STAGED_INPUT_CAPABILITY,
-                    }.intersection(session.capabilities)
-                )
-            )
-            if not supported:
-                required = (
-                    PREPARATION_STAGED_INPUT_CAPABILITY
-                    if isinstance(preparation.input_receipt, StagedInputReceipt)
-                    else PREPARATION_INPUT_CAPABILITY
-                )
-                raise QueueServiceError(f"agent session lacks {required}")
+    def apply(conn: sqlite3.Connection) -> None:
+        if daemon.config is not config or daemon._epoch != epoch:
+            raise QueueConflictError("targeted delivery authority changed during preparation")
+        session = _require_target_session(daemon, conn, session_id, request)
         prior = conn.execute(
             "SELECT request_json, session_id, availability_revision, coordinator_epoch "
             "FROM agent_deliveries WHERE assignment_id = ?",
@@ -5563,6 +5273,11 @@ def _target_remote_delivery(
                 )
             for item in request.inputs:
                 row = transfer_rows[item.transfer_id]
+                if shared_binding(item.metadata) is not None:
+                    source = prepared_paths[item.transfer_id]
+                    if str(row["private_path"]) != str(source) or str(row["descriptor_json"]) != _canonical_json(item.to_dict()) or not row["finalized"]:
+                        raise QueueConflictError("shared input retention replay conflicts")
+                    continue
                 target = (
                     daemon.config.coordinator_root
                     / "remote-relay"
@@ -5582,19 +5297,6 @@ def _target_remote_delivery(
                     raise QueueConflictError(
                         "targeted delivery input retention conflicts"
                     )
-                try:
-                    retained_data = _read_regular_file_bytes(target)
-                except QueueConflictError as exc:
-                    raise QueueConflictError(
-                        "targeted delivery input bytes are unavailable"
-                    ) from exc
-                if (
-                    len(retained_data) != item.size_bytes
-                    or hashlib.sha256(retained_data).hexdigest() != item.digest
-                ):
-                    raise QueueConflictError(
-                        "targeted delivery input bytes conflict with durable state"
-                    )
             coverage = {
                 str(row["reference_class"])
                 for row in conn.execute(
@@ -5607,7 +5309,6 @@ def _target_remote_delivery(
                 raise QueueConflictError(
                     "targeted delivery agent-owner coverage is incomplete"
                 )
-            conn.commit()
             return
         offer = conn.execute(
             "SELECT offer_json, expires_at FROM agent_offers WHERE session_id = ? "
@@ -5618,52 +5319,41 @@ def _target_remote_delivery(
         if offer is None or str(offer["expires_at"]) < daemon._accepted_time(conn):  # type: ignore[attr-defined]
             raise QueueConflictError("targeted delivery requires a current offer")
         offer_value = json.loads(str(offer["offer_json"]))
-        offered_profiles = offer_value.get("resident_profiles", [])
-        if request.profile.to_dict() not in offered_profiles:
+        outstanding = conn.execute(
+            "SELECT COUNT(*) FROM remote_assignments "
+            "WHERE session_id = ? AND state != 'RELEASED'",
+            (session_id,),
+        ).fetchone()[0]
+        if outstanding >= offer_value.get("max_concurrent_assignments", 1):
+            raise QueueConflictError("agent resident assignment ceiling is exhausted")
+        offered_profiles = offer_value.get(
+            "container_execution_capabilities" if isinstance(request.profile, SubmittedContainerCapability)
+            else "resident_profiles", []
+        )
+        from .submitted_execution import SELECTED_INPUT_WORKER_CONTRACT
+        selected_inputs = (isinstance(request.profile, SubmittedContainerCapability)
+                           and request.submitted_execution is not None
+                           and request.submitted_execution.worker_contract == SELECTED_INPUT_WORKER_CONTRACT)
+        offered = request.profile.to_dict() in offered_profiles
+        if selected_inputs:
+            assert isinstance(request.profile, SubmittedContainerCapability)
+            offered = any(SubmittedContainerCapability.from_dict(item).permits(request.profile)
+                          for item in offered_profiles)
+        if not offered:
             raise QueueConflictError(
                 "targeted delivery resident profile is not in the current offer"
             )
-        retained_inputs: list[tuple[object, ...]] = []
-        for item in request.inputs:
-            unresolved_source = Path(input_paths[item.transfer_id])
-            if unresolved_source.is_symlink():
-                raise QueueServiceError("targeted remote input must be a regular file")
-            try:
-                source = unresolved_source.resolve(strict=True)
-                data = _read_regular_file_bytes(source)
-            except (OSError, QueueConflictError) as exc:
-                raise QueueServiceError(
-                    "targeted remote input must be a regular file"
-                ) from exc
-            if (
-                len(data) != item.size_bytes
-                or hashlib.sha256(data).hexdigest() != item.digest
-            ):
-                raise QueueConflictError(
-                    "targeted remote input changed before durable relay"
-                )
-            target = (
-                daemon.config.coordinator_root
-                / "remote-relay"
-                / request.assignment_id
-                / "inputs"
-                / item.transfer_id
-            )
-            _atomic_regular_file(target, data)
-            retained_inputs.append(
-                (
-                    request.assignment_id,
-                    "input",
-                    item.transfer_id,
-                    item.logical_name,
-                    item.digest,
-                    item.size_bytes,
-                    str(target),
-                    item.size_bytes,
-                    1,
-                    _canonical_json(item.to_dict()),
-                )
-            )
+        if action_attempt_cancelled(conn, run_uri, request.attempt_id):
+            raise QueueConflictError("targeted delivery run is cancelling")
+        if shared:
+            from ._shared_assignment import CAPABILITY
+            if CAPABILITY not in session.capabilities:
+                raise QueueServiceError("agent session lacks shared-assignment-reference-v1")
+            root_id = config.assignment_payload_root_id
+            bound = conn.execute("SELECT value FROM root_metadata WHERE key = 'assignment_payload_root_id'").fetchone()
+            if bound is not None and bound[0] != root_id:
+                raise QueueConflictError("assignment payload root conflicts with durable deployment binding")
+            conn.execute("INSERT OR IGNORE INTO root_metadata(key, value) VALUES ('assignment_payload_root_id', ?)", (root_id,))
         conn.execute(
             "INSERT INTO remote_assignments(assignment_id, session_id, "
             "availability_revision, issuer_epoch, run_uri, stage_work_id, "
@@ -5689,13 +5379,14 @@ def _target_remote_delivery(
             retained_inputs,
         )
         conn.execute(
-            "INSERT INTO agent_deliveries(assignment_id, session_id, availability_revision, coordinator_epoch, request_json, state, poll_sequence) VALUES (?, ?, ?, ?, ?, 'TARGETED', NULL)",
+            "INSERT INTO agent_deliveries(assignment_id, session_id, availability_revision, coordinator_epoch, request_json, reference_json, state, poll_sequence) VALUES (?, ?, ?, ?, ?, ?, 'TARGETED', NULL)",
             (
                 request.assignment_id,
                 session_id,
                 availability_revision,
                 daemon._epoch,
                 encoded,
+                reference_json,
             ),  # type: ignore[attr-defined]
         )
         conn.execute(
@@ -5710,7 +5401,9 @@ def _target_remote_delivery(
                 for reference_class in _REPLACEMENT_ASSIGNMENT_REFERENCE_CLASSES
             ],
         )
-        conn.commit()
+
+    short_write(daemon, apply)
+    daemon._poll_waiters.notify(session_id)
 
 
 def validate_agent_session_schema(
@@ -5812,6 +5505,7 @@ def validate_agent_session_schema(
                 "request_json",
                 "state",
                 "poll_sequence",
+                "reference_json",
             },
             "remote_assignments": {
                 "assignment_id",
@@ -5923,6 +5617,7 @@ def validate_agent_session_schema(
                 "reference_kind",
                 "reference_id",
                 "resolved",
+                "reference_json",
             },
             "agent_reference_revision": {"singleton", "revision"},
             "agent_retirement_proofs_local": {"session_id", "proof_json"},
@@ -6156,14 +5851,13 @@ def _require_matching_provider_release_proof(
     assignment_id: str,
     fence: str,
     availability_revision: str,
+    retained: bool,
 ) -> None:
     if (
         proof.session_id != session.session_id
         or proof.coordinator_id != session.coordinator_id
-        or proof.coordinator_epoch != session.coordinator_epoch
         or proof.agent_id != session.agent_id
         or proof.agent_root_id != session.agent_root_id
-        or proof.policy_revision != session.policy_revision
         or proof.config_revision != session.config_revision
         or proof.inventory_revision != session.inventory_revision
         or proof.assignment_id != assignment_id
@@ -6171,6 +5865,11 @@ def _require_matching_provider_release_proof(
         or proof.released_availability_revision != availability_revision
     ):
         raise QueueConflictError("agent provider release proof is stale")
+    if proof.coordinator_epoch != session.coordinator_epoch:
+        if not retained:
+            raise _AgentReleaseEpochRejected("release epoch was rejected before retaining proof")
+    elif proof.policy_revision != session.policy_revision:
+        raise QueueConflictError("agent provider release policy is stale")
 
 
 def _plain_identifier(value: Mapping[str, PlainData], key: str) -> str:
@@ -6248,6 +5947,7 @@ __all__ = [
     "AgentOffer",
     "AgentOfferRenewal",
     "AgentPollActiveError",
+    "AgentPollFencedError",
     "AgentPollSequenceGapError",
     "AgentProviderDescriptor",
     "AgentPolicyConfig",

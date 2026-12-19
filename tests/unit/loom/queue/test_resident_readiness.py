@@ -51,6 +51,35 @@ def test_profile_probe_uses_selected_python_and_reports_missing_import(
     assert check.status == "FAIL"
 
 
+@pytest.mark.parametrize("with_source", [False, True])
+def test_observed_descriptor_matches_qualified_runtime_profile(
+    tmp_path: Path, with_source: bool,
+) -> None:
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "module.py").write_text("value = 1\n")
+    profile = _profile(
+        tmp_path,
+        ResidentReadinessRequirements(source_roots=("source",) if with_source else ()),
+    )
+
+    observed = qualify_resident_profile(profile)
+    runtime = qualified_resident_profile(profile)
+
+    assert observed.ok
+    assert runtime.readiness_result is not None and runtime.readiness_result.ok
+    identity = next(
+        check.to_dict() for check in observed.checks
+        if check.check_id == "execution.identity"
+    )
+    # Operators copy this public JSON evidence into coordinator remote_profiles.
+    encoded = json.loads(json.dumps(identity))
+    descriptor = ResidentProfileDescriptor.from_dict(
+        encoded["details"]["evidence"]["descriptor"]
+    )
+    assert descriptor == runtime.descriptor
+    assert descriptor.action_reuse_qualified is with_source
+
+
 def test_explicit_readiness_timeout_allows_cold_import_beyond_thirty_seconds(
     tmp_path: Path,
 ) -> None:
@@ -391,3 +420,143 @@ def test_availability_deadline_bounds_qualification_probes(tmp_path, monkeypatch
         qualify_resident_profile(_profile(tmp_path), _deadline=deadline)
     assert len(observed) == 1
     assert 0 < observed[0] <= 0.1
+
+
+def test_shared_qualification_checks_selected_installation_capability(tmp_path):
+    import hashlib
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "challenge").write_bytes(b"fixture")
+    roots = {"data": {"host_path": str(root), "container_path": "/loom/data", "access": "ro",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"fixture").hexdigest()}}}
+    supported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots))
+    assert supported.ok
+    (tmp_path / "sitecustomize.py").write_text(
+        "import loom.queue.shared_execution as shared\ndel shared.SHARED_EXECUTION_CAPABILITY\n"
+    )
+    unsupported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots,
+                                                  environment={"PYTHONPATH": str(tmp_path)}))
+    assert not unsupported.ok
+    assert next(check for check in unsupported.checks if check.check_id == "packages.shared_execution").status == "FAIL"
+
+
+def test_input_directory_readiness_checks_actual_selected_installation(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    roots = {"data": {"host_path": str(root), "container_path": "/loom/data", "access": "ro",
+                      "qualification": {"kind": "input_directory"}}}
+    assert qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots)).ok
+    (tmp_path / "sitecustomize.py").write_text(
+        "import loom.queue.shared_execution as shared\ndel shared.INPUT_DIRECTORY_CAPABILITY\n"
+    )
+    result = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots,
+                                             environment={"PYTHONPATH": str(tmp_path)}))
+    assert not result.ok
+    assert next(check for check in result.checks if check.check_id == "packages.input_directories").status == "FAIL"
+
+
+def test_shared_image_identity_tracks_bytes_not_host_prefix(tmp_path):
+    from loom.queue.resident_readiness import _container_software_identity
+    def profile(path):
+        import hashlib
+        return replace(_profile(tmp_path), shared_roots={"data": {"host_path": str(path.parent), "container_path": "/loom/data", "access": "ro", "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"root").hexdigest()}}}, container={"kind": "apptainer",
+            "container": {"image": {"reference": str(path)}}, "options": {"command": "/bin/true"},
+            "python_executable": "/usr/bin/python3", "daemon_endpoint": None})
+    first = tmp_path / "nas" / "image.sif"
+    second = tmp_path / "mnt" / "image.sif"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_bytes(b"identical installed image")
+        (path.parent / "challenge").write_bytes(b"root")
+    assert _container_software_identity(profile(first)) == _container_software_identity(profile(second))
+    second.write_bytes(b"changed installation")
+    assert _container_software_identity(profile(first)) != _container_software_identity(profile(second))
+
+
+def test_qualified_image_digest_is_the_observation_used_by_software_identity(tmp_path, monkeypatch):
+    import hashlib
+    from loom.queue import resident_readiness
+
+    image = tmp_path / "image.sif"
+    image.write_bytes(b"first image")
+    (tmp_path / "identity").write_bytes(b"root")
+    local = _profile(tmp_path)
+    candidate = replace(local, shared_roots={"data": {
+        "host_path": str(tmp_path), "container_path": "/loom/data", "access": "ro",
+        "challenge": {"path": "identity", "sha256": hashlib.sha256(b"root").hexdigest()},
+    }}, container={"kind": "apptainer", "container": {"image": {"reference": str(image)}},
+                  "options": {"command": "/bin/true"}, "python_executable": "/usr/bin/python3",
+                  "daemon_endpoint": None})
+    probe = resident_readiness.run_resident_probe
+    monkeypatch.setattr(resident_readiness, "run_resident_probe",
+                        lambda launch, *args, **kwargs: probe(local.launch_profile, *args, **kwargs))
+    first = qualify_resident_profile(candidate)
+    repeated = qualify_resident_profile(candidate)
+    assert first.ok and first.image_sha256 == hashlib.sha256(b"first image").hexdigest()
+    assert first.identity == repeated.identity and first.fingerprints == repeated.fingerprints
+    image.write_bytes(b"second image")
+    changed = qualify_resident_profile(candidate)
+    assert changed.ok and changed.image_sha256 == hashlib.sha256(b"second image").hexdigest()
+    assert changed.identity != first.identity
+
+
+def test_shared_installed_source_identity_ignores_private_workspace_prefix(tmp_path):
+    from loom.queue.resident_readiness import _INSTALLATION
+    from loom.queue._resident_probe import run_resident_probe
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    (installed / "module.py").write_text("VALUE = 1\n")
+    from loom.serialization import PlainData
+    request: dict[str, PlainData] = {"imports": [], "distributions": [], "import_roots": {}, "source_roots": [str(installed)],
+        "required_environment": [], "required_programs": [], "lockfile": str(installed / "absent.lock"), "shared_container": True}
+    results = []
+    for name in ("nas/work", "mnt/lab/work"):
+        work = tmp_path / name
+        work.mkdir(parents=True)
+        result = run_resident_probe(_profile(work).launch_profile, _INSTALLATION, request, timeout_seconds=10)
+        assert result.failure is None and result.payload is not None
+        results.append(result.payload["sources"])
+    assert results[0] == results[1]
+
+
+def test_publication_qualification_rejects_an_installation_with_only_shared_inputs(tmp_path):
+    import hashlib
+    root = tmp_path / "outputs"
+    root.mkdir()
+    (root / "challenge").write_bytes(b"fixture")
+    roots = {"outputs": {"host_path": str(root), "container_path": "/loom/outputs", "access": "rw",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"fixture").hexdigest()},
+        "publication": {"max_members": 1024, "max_payload_bytes": 268435456, "max_manifest_bytes": 1048576}}}
+    supported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots))
+    assert supported.ok
+    (tmp_path / "sitecustomize.py").write_text(
+        "import loom.queue._shared_publication as publication\ndel publication.CAPABILITY\n"
+    )
+    unsupported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots,
+                                                  environment={"PYTHONPATH": str(tmp_path)}))
+    assert not unsupported.ok
+    assert next(check for check in unsupported.checks if check.check_id == "packages.shared_publication").status == "FAIL"
+
+
+def test_trusted_publication_requires_selected_worker_capability(tmp_path):
+    import hashlib
+
+    root = tmp_path / "outputs"
+    root.mkdir()
+    (root / "challenge").write_bytes(b"fixture")
+    roots = {"outputs": {"host_path": str(root), "container_path": None, "access": "rw",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"fixture").hexdigest()},
+        "publication": {"policy": "trusted_shared_storage", "max_members": 1024,
+                        "max_payload_bytes": 268435456, "max_manifest_bytes": 1048576}}}
+    source = str(Path(__file__).resolve().parents[4] / "src")
+    supported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots,
+        environment={"PYTHONPATH": source}))
+    assert supported.ok
+    (tmp_path / "sitecustomize.py").write_text(
+        "import loom.queue._shared_publication as publication\ndel publication.TRUSTED_CAPABILITY\n"
+    )
+    unsupported = qualify_resident_profile(replace(_profile(tmp_path), shared_roots=roots,
+        environment={"PYTHONPATH": str(tmp_path) + ":" + source}))
+    assert not unsupported.ok
+    assert next(check for check in unsupported.checks
+                if check.check_id == "packages.trusted_shared_publication").status == "FAIL"

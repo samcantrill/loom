@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from loom.pipeline.transition_policy import TransitionIntent
+
 import hashlib
 import os
 import socket
@@ -12,6 +14,7 @@ from threading import Lock
 from typing import cast
 
 from loom.artifacts import ArtifactRef, ArtifactValidationError
+from loom.refs import ResourceRef, ResourceRefError
 from loom.pipeline.event_sinks import (
     EventObserverLinkRecord,
     EventSinkError,
@@ -37,10 +40,8 @@ from loom.pipeline.status import RunStatusRecord, StageStatusRecord
 from loom.serialization import (
     PlainData,
     ensure_plain_data,
-    freeze_plain_data,
     json_loads,
     stable_json_dumps,
-    thaw_plain_data,
 )
 from loom.serialization.errors import DeserializationError, PlainDataError
 from loom.timestamps import parse_timestamp, utc_timestamp
@@ -137,6 +138,8 @@ class LocalRunStore:
         metadata: Mapping[str, PlainData] | None = None,
         idempotency_key: str | None = None,
     ) -> None:
+        from loom.pipeline._project_contracts import reject_overrides
+        reject_overrides(metadata)
         if idempotency_key is not None and (
             not isinstance(idempotency_key, str) or not idempotency_key
         ):
@@ -164,6 +167,8 @@ class LocalRunStore:
         """Materialize an authority-admitted run without changing its identity."""
 
         run_uri_text = validate_run_uri(run_uri, field="run_uri")
+        from loom.pipeline._project_contracts import reject_overrides
+        reject_overrides(metadata)
         normalized_metadata = ensure_plain_data(metadata or {}, path="metadata")
         if not isinstance(normalized_metadata, dict):
             raise RunProjectionError("run metadata must be a mapping")
@@ -234,7 +239,10 @@ class LocalRunStore:
         run_uri_text = validate_run_uri(run_uri, field="run_uri")
         self.open_run(run_uri_text)
         stage_inspections = tuple(
-            self._inspect_stage_state(run_uri_text, stage_name)
+            self._inspect_stage_state(
+                run_uri_text, stage_name,
+                status=self.read_stage_status(run_uri_text, stage_name),
+            )
             for stage_name in self.list_run_stages(run_uri_text)
         )
         return RunStateInspection(
@@ -323,15 +331,36 @@ class LocalRunStore:
         )
 
     def read_run_document(self, run_uri: str) -> dict[str, PlainData]:
-        return self._read_run_wrapper(validate_run_uri(run_uri, field="run_uri"))
+        """Read logical metadata, resolving digest-bound composition evidence."""
+        document = self._read_run_wrapper(validate_run_uri(run_uri, field="run_uri"))
+        document["metadata"] = self.read_run_user_metadata(run_uri)
+        return document
 
     def read_run_user_metadata(self, run_uri: str) -> dict[str, PlainData]:
-        return cast(
-            dict[str, PlainData],
-            self._read_run_wrapper(validate_run_uri(run_uri, field="run_uri"))[
-                "metadata"
-            ],
-        )
+        """Return detached logical metadata for inline and referenced saved runs.
+
+        Referenced authorship is admitted only from this run's retained composition
+        document with the expected schema and exact byte digest. Reads never rewrite
+        legacy evidence or consult original source files.
+        """
+        metadata = cast(dict[str, PlainData], self._read_run_wrapper(run_uri)["metadata"])
+        provenance = metadata.get("config_provenance")
+        if isinstance(provenance, dict) and "metadata_ref" in provenance:
+            manifest = self.read_composition_manifest(run_uri)
+            if manifest is None or not isinstance(manifest.get("metadata"), dict):
+                raise CorruptStoreDocumentError("composition reference metadata is missing")
+            reference = cast(dict[str, PlainData], provenance.pop("metadata_ref"))
+            projection = cast(dict[str, PlainData], reference["metadata"])
+            fields = cast(list[str], projection["fields"])
+            definition = cast(dict[str, PlainData], manifest["metadata"])
+            try:
+                remainder = provenance.get("metadata", {})
+                if not isinstance(remainder, dict) or set(remainder).intersection(fields):
+                    raise CorruptStoreDocumentError("composition metadata projection overlaps inline fields")
+                provenance["metadata"] = {**remainder, **{name: definition[name] for name in fields}}
+            except KeyError as exc:
+                raise CorruptStoreDocumentError("composition projection field is missing") from exc
+        return metadata
 
     def write_run_user_metadata(
         self, run_uri: str, metadata: Mapping[str, PlainData]
@@ -340,15 +369,43 @@ class LocalRunStore:
         run_dir = self.local_run_dir(run_uri_text)
         if not run_dir.exists():
             raise RunNotFoundError(f"run not found: {run_uri_text}")
+        from loom.pipeline._project_contracts import reject_overrides
+        reject_overrides(metadata)
         normalized_metadata = ensure_plain_data(metadata, path="metadata")
         if not isinstance(normalized_metadata, dict):
             raise UnsafeStorePathError(
                 f"run metadata must be a mapping, got {type(normalized_metadata)!r}"
             )
 
+        provenance = normalized_metadata.get("config_provenance")
+        if isinstance(provenance, dict) and isinstance(provenance.get("metadata"), dict):
+            manifest = self.read_composition_manifest(run_uri_text)
+            definition = None if manifest is None else manifest.get("metadata")
+            authored = cast(dict[str, PlainData], provenance["metadata"])
+            shared = [] if not isinstance(definition, dict) else sorted(
+                name for name, value in authored.items()
+                if name in definition and definition[name] == value
+            )
+            if shared:
+                provenance["metadata_ref"] = self._composition_manifest_reference(
+                    run_uri_text, fields=shared
+                )
+                remainder = {name: value for name, value in authored.items() if name not in shared}
+                if remainder:
+                    provenance["metadata"] = remainder
+                else:
+                    del provenance["metadata"]
+
+        self._write_projected_run_metadata(run_uri_text, normalized_metadata)
+
+    def _write_projected_run_metadata(
+        self, run_uri_text: str, metadata: dict[str, PlainData]
+    ) -> None:
+        """Commit native metadata whose composition references are already bound."""
+        run_dir = self.local_run_dir(run_uri_text)
         if run_dir.exists() and (run_dir / "run.json").exists():
             existing = self._read_run_wrapper(run_uri_text)
-            created_at = existing["created_at"]
+            created_at = cast(str, existing["created_at"])
         else:
             created_at = utc_timestamp()
 
@@ -356,9 +413,13 @@ class LocalRunStore:
             "schema_version": _SCHEMA_VERSION,
             "run_uri": run_uri_text,
             "created_at": created_at,
-            "metadata": normalized_metadata,
+            "metadata": metadata,
         }
+        from ._run_discovery_index import register
+
+        register(run_dir.parent, run_uri_text, created_at, published=False)
         atomic_write_json(run_dir / "run.json", payload)
+        register(run_dir.parent, run_uri_text, created_at, published=True)
         self._touch_run_freshness(run_uri_text, reason="run_metadata")
 
     def read_run_freshness(self, run_uri: str) -> RunFreshnessRecord | None:
@@ -385,6 +446,7 @@ class LocalRunStore:
             ) from exc
 
     def read_run_status(self, run_uri: str) -> RunStatusRecord | None:
+        """Read a historical projection; current lifecycle requires authority."""
         run_dir = self.local_run_dir(run_uri)
         status_path = run_dir / "status.json"
         data = self._read_optional_json(status_path)
@@ -397,7 +459,13 @@ class LocalRunStore:
                 f"Malformed run status at {status_path}: {exc}"
             ) from exc
 
-    def write_run_status(self, run_uri: str, status: RunStatusRecord) -> None:
+    def write_run_status(
+        self, run_uri: str, status: RunStatusRecord, *,
+        intent: TransitionIntent = TransitionIntent.NORMAL,
+    ) -> None:
+        """Write an ordinary evidence projection, never an authority transition."""
+        if intent is not TransitionIntent.NORMAL:
+            raise ValueError("local status evidence cannot apply authority transition intent")
         self._validate_run_uri_for_status(run_uri, status.run_uri)
         run_uri_text = validate_run_uri(run_uri, field="run_uri")
         payload = status.to_dict()
@@ -816,11 +884,15 @@ class LocalRunStore:
 
     def read_config_snapshot(self, run_uri: str, name: str) -> str | None:
         path = self.local_config_path(run_uri, name)
-        if not path.exists():
+        try:
+            # Preserve the text reader's universal-newline behavior used by
+            # existing runtime snapshot digests, while capturing original bytes.
+            text = self._read_document_bytes(path).decode("utf-8")
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+        except FileNotFoundError:
             return None
-        if not path.is_file():
-            raise CorruptStoreDocumentError(f"Expected file at {path}")
-        return path.read_text(encoding="utf-8")
+        except IsADirectoryError as exc:
+            raise CorruptStoreDocumentError(f"Expected file at {path}") from exc
 
     def write_config_snapshot(self, run_uri: str, name: str, content: str) -> None:
         validate_run_uri(run_uri, field="run_uri")
@@ -832,11 +904,23 @@ class LocalRunStore:
         self._touch_run_freshness(run_uri, reason="config_snapshot")
 
     def read_composition_manifest(self, run_uri: str) -> dict[str, PlainData] | None:
-        run_dir = self.local_run_dir(run_uri)
-        path = run_dir / "config" / "composition_manifest.json"
-        data = self._read_optional_json(path)
-        if data is None:
+        """Read retained composition facts, checking any referring metadata digest."""
+        path = self.local_generated_artifact_path(run_uri, "config/composition_manifest.json")
+        try:
+            content = self._read_document_bytes(path)
+        except FileNotFoundError:
+            content = None
+        except OSError as exc:
+            raise CorruptStoreDocumentError(f"Expected composition file at {path}") from exc
+        if content is None:
+            reference = self._composition_reference_from_metadata(run_uri)
+            if reference is not None:
+                self._validate_composition_reference(run_uri, reference)
             return None
+        try:
+            data = json_loads(content.decode("utf-8"), path=str(path))
+        except (DeserializationError, UnicodeDecodeError) as exc:
+            raise CorruptStoreDocumentError(f"Malformed JSON at {path}: {exc}") from exc
         payload = _require_document_object(
             data, path, label="composition manifest document"
         )
@@ -853,9 +937,67 @@ class LocalRunStore:
         _require_timestamp_field(
             payload, path, "created_at", label="composition manifest document"
         )
-        return _require_mapping_field(
-            payload, path, "composition_manifest", label="composition manifest document"
-        )
+        # json_loads already validates and owns this plain tree. Recopying a
+        # large composition manifest here delays every admission reconciliation.
+        manifest = payload["composition_manifest"]
+        if not isinstance(manifest, dict):
+            raise CorruptStoreDocumentError(
+                f"composition manifest document at {path} field "
+                "'composition_manifest' must be an object"
+            )
+        reference = self._composition_reference_from_metadata(run_uri)
+        if reference is not None:
+            self._validate_composition_reference(run_uri, reference, content=content)
+            fields = cast(dict[str, PlainData], cast(dict[str, PlainData], reference)["metadata"])["fields"]
+            definition = manifest.get("metadata")
+            if not isinstance(definition, dict) or any(name not in definition for name in cast(list[str], fields)):
+                raise CorruptStoreDocumentError("composition projection field is missing")
+        return cast(dict[str, PlainData], manifest)
+
+    def _composition_reference_from_metadata(self, run_uri: str) -> PlainData:
+        if not (self.local_run_dir(run_uri) / "run.json").exists():
+            return None
+        metadata = cast(dict[str, PlainData], self._read_run_wrapper(run_uri)["metadata"])
+        provenance = metadata.get("config_provenance")
+        if isinstance(provenance, dict) and "metadata_ref" in provenance:
+            reference = provenance["metadata_ref"]
+            if reference is None:
+                raise CorruptStoreDocumentError("composition reference is null")
+            return reference
+        return None
+
+    def _composition_manifest_reference(
+        self, run_uri: str, *, fields: list[str], content: bytes | None = None
+    ) -> dict[str, PlainData]:
+        """Bind the existing retained definition, never an authored source path."""
+        path = self.local_generated_artifact_path(run_uri, "config/composition_manifest.json")
+        return ResourceRef(
+            uri="config/composition_manifest.json",
+            resource_type="loom.composition_manifest",
+            codec_key="json.v1",
+            checksum="sha256:" + hashlib.sha256(self._read_document_bytes(path) if content is None else content).hexdigest(),
+            metadata={
+                "document_schema_version": 1,
+                "pointer": "/composition_manifest/metadata",
+                "fields": list[PlainData](fields),
+            },
+        ).to_dict()
+
+    def _validate_composition_reference(
+        self, run_uri: str, value: object, *, content: bytes | None = None
+    ) -> None:
+        try:
+            reference = ResourceRef.from_dict(value)
+            payload = reference.to_dict()
+            fields = payload["metadata"].get("fields")
+            if not isinstance(fields, list) or any(not isinstance(name, str) for name in fields):
+                raise ValueError("projection fields must be strings")
+            if len(set(fields)) != len(fields):
+                raise ValueError("projection fields must be unique")
+            if payload != self._composition_manifest_reference(run_uri, fields=fields, content=content):
+                raise ValueError("reference fields or digest conflict")
+        except (ValueError, OSError, ResourceRefError) as exc:
+            raise CorruptStoreDocumentError("composition manifest reference is missing or changed") from exc
 
     def write_composition_manifest(
         self, run_uri: str, manifest: Mapping[str, PlainData]
@@ -985,26 +1127,21 @@ class LocalRunStore:
         with self._event_lock:
             existing = self.read_events(run_uri_text)
             matching = next(
-                (record for record in existing if record.event_id == event.event_id), None
+                (record for record in existing if record.event_id == event.event_id),
+                None,
             )
             if matching is not None:
-                if not _event_matches_record(event, matching):
+                if not matching.matches_event(event):
                     raise CorruptStoreDocumentError(
                         f"event_id {event.event_id!r} conflicts with an existing event"
                     )
                 return matching
             sequence = existing[-1].sequence + 1 if existing else 1
-            record = PipelineEventRecord(
+            record = PipelineEventRecord.from_event(
+                event,
                 run_uri=run_uri_text,
                 sequence=sequence,
-                timestamp=event.timestamp or utc_timestamp(),
-                scope=event.scope,
-                event_type=event.event_type,
-                payload=cast(
-                    Mapping[str, PlainData],
-                    thaw_plain_data(event.payload, path="event.payload"),
-                ),
-                event_id=event.event_id,
+                occurred_at=event.timestamp or utc_timestamp(),
             )
             try:
                 with path.open("a", encoding="utf-8") as handle:
@@ -1190,8 +1327,9 @@ class LocalRunStore:
                 f"Malformed stage status at {path}: {exc}",
             ) from exc
 
-    def _inspect_stage_state(self, run_uri: str, stage_name: str) -> RunStageInspection:
-        status = self.read_stage_status(run_uri, stage_name)
+    def _inspect_stage_state(
+        self, run_uri: str, stage_name: str, *, status: StageStatusRecord | None
+    ) -> RunStageInspection:
         failure = ensure_failure_payload(self.read_stage_failure(run_uri, stage_name))
         inputs = self.read_stage_inputs(run_uri, stage_name)
         outputs = self.read_stage_outputs(run_uri, stage_name)
@@ -1358,7 +1496,7 @@ class LocalRunStore:
         self._touch_run_freshness(run_uri, reason="stage_failure")
 
     def read_stage_worker_request(
-        self, run_uri: str, stage_name: str, *, attempt: int
+        self, run_uri: str, stage_name: str, *, attempt: int | None
     ) -> dict[str, PlainData] | None:
         path = self.local_stage_worker_request_path(run_uri, stage_name)
         data = self._read_optional_json(path)
@@ -1656,15 +1794,21 @@ class LocalRunStore:
             )
         return record
 
+    def _read_document_bytes(self, path: Path) -> bytes:
+        """Read one document; captured readers reuse these bytes for validation."""
+        return path.read_bytes()
+
     def _read_optional_json(
         self, path: Path
     ) -> dict[str, object] | list[object] | None:
-        if not path.exists():
-            return None
-        if not path.is_file():
-            raise CorruptStoreDocumentError(f"Expected file at {path}")
         try:
-            value = json_loads(path.read_text(encoding="utf-8"), path=str(path))
+            content = self._read_document_bytes(path)
+        except FileNotFoundError:
+            return None
+        except IsADirectoryError as exc:
+            raise CorruptStoreDocumentError(f"Expected file at {path}") from exc
+        try:
+            value = json_loads(content.decode("utf-8"), path=str(path))
         except DeserializationError as exc:
             raise CorruptStoreDocumentError(f"Malformed JSON at {path}: {exc}") from exc
         if not isinstance(value, (dict, list)):
@@ -2093,17 +2237,6 @@ def _reliability_id_key(value: str) -> str:
 
 def _run_uri_from_reliability_path(path: Path) -> str:
     return path_to_run_uri(path.parents[2])
-
-
-def _event_matches_record(event: PipelineEvent, record: PipelineEventRecord) -> bool:
-    if (
-        record.event_type != event.event_type
-        or record.scope != event.scope
-        or record.payload
-        != freeze_plain_data(event.payload, path="event.payload")
-    ):
-        return False
-    return event.timestamp is None or record.timestamp == event.timestamp
 
 
 __all__ = ["LocalRunStore"]

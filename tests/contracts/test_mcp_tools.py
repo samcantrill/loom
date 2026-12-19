@@ -123,6 +123,12 @@ class Spy:
             ["inspect_run"],
             [("file:///runs/one",)],
         ),
+        (
+            "loom_run_context",
+            {"run_uri": "file:///runs/one"},
+            ["get_run_context"],
+            [("file:///runs/one",)],
+        ),
         ("loom_list_agents", {}, ["agents"], [(20, None)]),
         ("loom_get_agent", {"agent_id": "worker-one"}, ["agent"], [("worker-one",)]),
         (
@@ -177,6 +183,7 @@ def test_native_mapping_and_default_arguments(tool, arguments, native, args):
         if name == "wait_admission":
             return {"admission_id": values[0], "expected_revision": values[1]}
         key = {
+            "get_run_context": "run_uri",
             "operation": "operation_id",
             "wait_operation": "operation_id",
             "cancel_preparation": "operation_id",
@@ -196,6 +203,35 @@ def test_native_mapping_and_default_arguments(tool, arguments, native, args):
         assert kwargs["expected_coordinator_id"] == "coordinator-one"
         if tool in {"loom_wait_for_change", "loom_wait_for_operation"}:
             assert kwargs["timeout_seconds"] == 25
+
+
+@pytest.mark.parametrize("tool,operation,payload", [
+    ("loom_patch_run_annotations", "patch_run_annotations", {"run_uri": "file:///run", "mutation_id": "one", "patch": {"expected_revision": 3, "description": None, "set_metadata": {"n": None}}}),
+    ("loom_append_run_note", "append_run_note", {"run_uri": "file:///run", "mutation_id": "two", "text": "observed"}),
+    ("loom_list_run_notes", "list_run_notes", {"run_uri": "file:///run", "limit": 2, "cursor": None}),
+    ("loom_search_runs", "search_runs", {"query": {"schema_version": 1}}),
+    ("loom_select_outputs", "select_outputs", {"selection": {"run_uris": ["file:///run"], "history": "all"}}),
+    ("loom_trace_lineage", "trace_lineage", {"query": {"start": {"run_uri": "file:///run"}}}),
+    ("loom_search_submissions", "search_submissions", {"query": {"schema_version": 1}}),
+    ("loom_search_jobs", "search_jobs", {"query": {"schema_version": 1}}),
+    ("loom_query_fields", "query_fields", {"entity": "runs"}),
+    ("loom_tag_keys", "tag_keys", {"scope": {"kind": "managed"}, "limit": 2, "cursor": None}),
+    ("loom_tag_values", "tag_values", {"scope": {"kind": "managed"}, "key": "literal.key", "limit": 2, "cursor": None}),
+])
+def test_annotation_tools_preserve_native_requests(tool, operation, payload):
+    from mcp import Client
+    spy = Spy()
+
+    async def scenario():
+        async with Client(create_server(client=spy)) as client:
+            result = await client.call_tool(tool, {**payload, "expected_coordinator_id": "coordinator"})
+            assert not result.is_error
+            assert result.structured_content == NativeValue().to_dict()
+    asyncio.run(scenario())
+    assert len(spy.calls) == 1
+    assert spy.calls[0][0] == operation
+    assert spy.calls[0][1] == (payload,)
+    assert spy.calls[0][2]["expected_coordinator_id"] == "coordinator"
 
 
 @pytest.mark.parametrize(

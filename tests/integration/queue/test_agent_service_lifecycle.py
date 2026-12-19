@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -16,6 +16,8 @@ from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
+
+from loom._pidfd import open_pidfd, send_pidfd_signal
 
 from loom.pipeline.status import RunStatus, StageStatus
 from loom.pipeline.stores import LocalRunStore
@@ -54,7 +56,8 @@ from loom.queue.deployment import (
     OutboundAgentRegistrationConfig,
     run_outbound_agent_service,
 )
-from tests.integration.queue.test_agent_session_transport import (
+from tests.support.agent_sessions import (
+    restart_daemon,
     _prepare_remote_sleep_run,
     _fresh_remote_agent_root,
 )
@@ -63,8 +66,8 @@ from tests.support.mutual_tls import mutual_tls_credentials, certificate_fingerp
 pytestmark = pytest.mark.integration
 
 
-def _wait_until(predicate: Callable[[], bool]) -> None:
-    deadline = monotonic() + 10
+def _wait_until(predicate: Callable[[], bool], *, timeout_seconds: float = 10) -> None:
+    deadline = monotonic() + timeout_seconds
     while not predicate():
         assert monotonic() < deadline, "agent lifecycle did not settle"
         sleep(0.02)
@@ -120,7 +123,7 @@ class _RemoteWork:
 
 
 @pytest.fixture
-def remote_owner(tmp_path: Path) -> Iterator[_RemoteWork]:
+def remote_owner(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_RemoteWork]:
     credentials = mutual_tls_credentials(tmp_path / "tls")
     descriptor = ResidentProfileDescriptor(
         "resident-1", "revision-1", "project-1", "environment-1", "executor-1"
@@ -143,7 +146,7 @@ def remote_owner(tmp_path: Path) -> Iterator[_RemoteWork]:
     )
     store = LocalRunStore(tmp_path / "runs")
     run_uri, authority = _prepare_remote_sleep_run(
-        store, run_name="lifecycle", machine_id="agent-a"
+        store, run_name="lifecycle", machine_id="agent-a", seconds=getattr(request, "param", 30)
     )
     config = LocalDaemonConfig(
         tmp_path / "coordinator",
@@ -235,15 +238,35 @@ def remote_work(remote_owner: _RemoteWork) -> _RemoteWork:
         lambda: any(
             stage.status is StageStatus.RUNNING
             for stage in work.authority.open_run(work.run_uri).stages
-        )
+        ),
+        # Service registration, shared-storage preparation and ordinary empty
+        # polls precede the worker-loss scenario; they are not its deadline.
+        timeout_seconds=30,
     )
     return work
 
 
+@pytest.mark.parametrize("negotiated", [False, True], ids=["synchronous", "pending-replay"])
 def test_stop_finishes_cancellation_that_prevents_worker_launch(
     remote_owner: _RemoteWork,
     monkeypatch: pytest.MonkeyPatch,
+    negotiated: bool,
 ) -> None:
+    from loom.queue.agent_sessions import AgentSessionService, LIFECYCLE_CAPABILITY
+
+    # An older coordinator replies to the permit synchronously. A negotiated
+    # HTTP 202 is a durable replay boundary at which an agent may stop.
+    if not negotiated:
+        handshake = AgentSessionService.handshake
+
+        def synchronous(service):
+            result = dict(handshake(service))
+            capabilities = result["capabilities"]
+            assert isinstance(capabilities, (tuple, list))
+            result["capabilities"] = [value for value in capabilities if value != LIFECYCLE_CAPABILITY]
+            return result
+        monkeypatch.setattr(AgentSessionService, "handshake", synchronous)
+
     work = remote_owner
     permit_entered, allow_permit = Event(), Event()
     original_permit = LocalDaemonAgentHttpClient.start_permit
@@ -268,6 +291,9 @@ def test_stop_finishes_cancellation_that_prevents_worker_launch(
     service.thread.join(timeout=3)
     assert not service.thread.is_alive(), service.errors
     assert service.errors == []
+    if negotiated:
+        assert work.launches() == ()
+        work.start_agent()  # Reopen the retained assignment and settle the denied permit.
     assert coordinator.wait("lifecycle", timeout_seconds=10).state is (
         LocalDaemonAdmissionState.CANCELLED
     )
@@ -300,14 +326,17 @@ def test_foreground_stop_preserves_worker_and_interrupts_restart_join(
     assert work.supervisor.query(launch).state is SupervisorLaunchState.RUNNING
 
     joining = Event()
-    resume = LocalDaemonAgentHttpClient.resume_retained_work
+    from loom.queue._agent_progress import _cooperative, _steps
 
-    def observe_join(client, **kwargs):
+    resume = LocalDaemonAgentHttpClient._resume_retained_assignments
+
+    @_cooperative
+    def observe_join(client, *args, **kwargs):
         joining.set()
-        return resume(client, **kwargs)
+        return (yield from _steps(resume, client, *args, **kwargs))
 
     monkeypatch.setattr(
-        LocalDaemonAgentHttpClient, "resume_retained_work", observe_join
+        LocalDaemonAgentHttpClient, "_resume_retained_assignments", observe_join
     )
     replacement = work.start_agent()
     assert joining.wait(5)
@@ -412,9 +441,9 @@ def test_late_cancellation_waits_for_remote_provider_release(
 def _kill_worker(work: _RemoteWork, launch: ResidentWorkerLaunch) -> None:
     pid = work.supervisor.query(launch).process_id
     assert pid is not None
-    descriptor = os.pidfd_open(pid)
+    descriptor = open_pidfd(pid)
     try:
-        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        send_pidfd_signal(descriptor, signal.SIGKILL)
         assert select.select([descriptor], [], [], 3)[0]
     finally:
         os.close(descriptor)
@@ -439,7 +468,8 @@ def test_run_owned_agent_does_not_retire_on_unavailable_or_stale_decision(remote
     monkeypatch.setattr(LocalDaemonAgentHttpClient, "_call", intercepted)
     service = work.start_agent(lifetime="run")
     assert reached.wait(10)
-    _wait_until(lambda: len(decisions) >= 2)
+    # Reconnection also replays the handshake, offer and quiet control poll.
+    _wait_until(lambda: len(decisions) >= 2, timeout_seconds=30)
     assert service.thread.is_alive()
     assert work.supervisor.status()["service_process_id"] == work.supervisor.service_process_id
     with sqlite3.connect(work.daemon.config.control_database) as conn:
@@ -473,10 +503,123 @@ def test_retirement_replay_stays_authorized_after_new_startup_hold(remote_owner:
     work.daemon._lifetime.release("racing-starter")
 
 
+@pytest.mark.parametrize("accepted", [False, True])
+def test_service_registration_recovers_uncertainty_across_coordinator_restart(
+    remote_owner: _RemoteWork, monkeypatch: pytest.MonkeyPatch, accepted: bool,
+) -> None:
+    from loom.queue.agent_sessions import AgentRegistration
+    from loom.queue.errors import QueueServiceError, QueueConflictError
+
+    work = remote_owner
+    registration = work.service_config.registration
+    client = LocalDaemonAgentHttpClient(work.service_config.client)
+    hello = client.handshake()
+    request = AgentRegistration(
+        "uncertain-service-registration", str(hello["coordinator_id"]), str(hello["coordinator_epoch"]),
+        client.agent_root_id, registration.config_revision, registration.inventory_revision,
+        registration.availability_revision, registration.pools, registration.capabilities,
+    )
+    original = client._call
+
+    def lose_registration(operation, value, **kwargs):
+        if operation == "register":
+            if accepted:
+                original(operation, value, **kwargs)
+            raise QueueServiceError("registration outcome is indeterminate")
+        return original(operation, value, **kwargs)
+
+    monkeypatch.setattr(client, "_call", lose_registration)
+    try:
+        with pytest.raises(QueueServiceError, match="indeterminate"):
+            client._register_service(request)
+        assert client._require_journal().pending_registration() == request
+        with pytest.raises(QueueConflictError, match="another configuration"):
+            client._register_service(replace(request, config_revision="changed"))
+        assert client._require_journal().pending_registration() == request
+    finally:
+        client.close()
+    restart_daemon(work.daemon)
+    service = work.start_agent()
+
+    def registered_in_current_epoch():
+        with sqlite3.connect(work.daemon.config.control_database) as conn:
+            rows = conn.execute("SELECT coordinator_epoch FROM agent_sessions WHERE state = 'ACTIVE'").fetchall()
+        return len(rows) == 1 and rows[0][0] == work.daemon._epoch
+
+    _wait_until(registered_in_current_epoch)
+    service.stop.set()
+    service.thread.join(10)
+    assert not service.thread.is_alive() and not service.errors
+    root = work.service_config.client.agent_root
+    assert root is not None
+    with sqlite3.connect(root / "control.sqlite") as conn:
+        intents = conn.execute("SELECT operation_id, result_json FROM agent_registration_intents").fetchall()
+        assert len(intents) == (1 if accepted else 2)
+        assert all(result is not None for _operation, result in intents)
+        if not accepted:
+            rejected = next(json.loads(value) for key, value in intents if key == request.idempotency_key)
+            assert rejected["registration_rejected"] == "stale_epoch"
+    with sqlite3.connect(work.daemon.config.control_database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_sessions").fetchone()[0] == 1
+
+
+def test_persistent_service_rotates_registration_only_after_clean_retirement(remote_owner: _RemoteWork, monkeypatch):
+    from loom.queue.agent_sessions import AgentRegistration
+
+    work = remote_owner
+    registration = work.service_config.registration
+    client = LocalDaemonAgentHttpClient(work.service_config.client)
+    hello = client.handshake()
+    request = AgentRegistration(
+        "retired-service-registration", str(hello["coordinator_id"]), str(hello["coordinator_epoch"]),
+        client.agent_root_id, registration.config_revision, registration.inventory_revision,
+        registration.availability_revision, registration.pools, registration.capabilities,
+    )
+    try:
+        session = client._register_service(request)
+        client.retire_clean(session.session_id, idempotency_key="retire-before-service-restart")
+    finally:
+        client.close()
+
+    def current_sessions():
+        with sqlite3.connect(work.daemon.config.control_database) as conn:
+            return conn.execute("SELECT session_id FROM agent_sessions WHERE state = 'ACTIVE'").fetchall()
+
+    active_id = None
+    resumed = Event()
+    active_session = LocalDaemonAgentHttpClient.active_session
+
+    def observe_session(self):
+        value = active_session(self)
+        if value is not None:
+            resumed.set()
+        return value
+
+    monkeypatch.setattr(LocalDaemonAgentHttpClient, "active_session", observe_session)
+    for _restart in range(2):
+        resumed.clear()
+        service = work.start_agent()
+        assert resumed.wait(10)
+        _wait_until(lambda: len(current_sessions()) == 1)
+        current = current_sessions()[0][0]
+        assert current != session.session_id
+        if active_id is not None:
+            assert current == active_id
+        active_id = current
+        service.stop.set()
+        service.thread.join(10)
+        assert not service.thread.is_alive() and not service.errors
+    with sqlite3.connect(work.daemon.config.control_database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_sessions").fetchone()[0] == 2
+
+
 @pytest.mark.parametrize("loss", ["absent", "later-absent", "fenced", "committed"])
+@pytest.mark.parametrize("remote_owner", [0.1], indirect=True)
 def test_outstanding_poll_recovery_across_coordinator_epoch(
     remote_owner: _RemoteWork, monkeypatch: pytest.MonkeyPatch, loss: str,
 ) -> None:
+    from loom.queue._agent_progress import _cooperative, _steps
+
     work = remote_owner
     lost = Event()
     original_call = LocalDaemonAgentHttpClient._call
@@ -484,23 +627,24 @@ def test_outstanding_poll_recovery_across_coordinator_epoch(
     class LostApplication(BaseException):
         pass
 
+    @_cooperative
     def lose_response(client, operation, value, **kwargs):
         if operation == "poll" and not lost.is_set():
             if loss == "later-absent" and value["sequence"] == 1:
-                result = original_call(client, operation, value, **kwargs)
+                result = yield from _steps(original_call, client, operation, value, **kwargs)
                 assert result["result"] == "wait"
                 coordinator.submit(LocalDaemonAdmissionRequest("lifecycle", work.run_uri))
                 return result
             if loss == "fenced":
                 with pytest.raises(QueueServiceError):
-                    original_call(client, operation, value, **kwargs)
+                    yield from _steps(original_call, client, operation, value, **kwargs)
             if loss == "committed":
-                result = original_call(client, operation, value, **kwargs)
+                result = yield from _steps(original_call, client, operation, value, **kwargs)
                 if result.get("result") != "assignment":
                     return result
             lost.set()
             raise LostApplication()
-        return original_call(client, operation, value, **kwargs)
+        return (yield from _steps(original_call, client, operation, value, **kwargs))
 
     from loom.queue.agent_sessions import AgentSessionService
     from loom.queue.errors import QueueServiceError
@@ -539,7 +683,10 @@ def test_outstanding_poll_recovery_across_coordinator_epoch(
         with sqlite3.connect(root / "control.sqlite") as conn:
             assert conn.execute("SELECT sequence FROM agent_poll_state_local").fetchone()[0] == 2
     elif loss == "fenced":
-        assert poll == (1, None)
+        # The initial delivery check now shares the same exact-identity fence
+        # cleanup as later checks. The lost client reply still leaves PENDING
+        # locally, and epoch recovery below must retain one assignment/launch.
+        assert poll == (0, None)
     else:
         assert poll is not None and poll[0] == 0
         assert json.loads(poll[1])["result"] == "assignment"
@@ -547,13 +694,14 @@ def test_outstanding_poll_recovery_across_coordinator_epoch(
 
     probe = LocalDaemonAgentHttpClient(work.service_config.client)
     try:
-        with pytest.raises(QueueConflictError, match="different content"):
+        with pytest.raises(
+            QueueConflictError, match="retained poll request identity conflicts"
+        ):
             probe._resume_pending_poll(wait_timeout_ms=1000)
     finally:
         probe.close()
     old_epoch = work.daemon._epoch
-    work.daemon.stop()
-    work.daemon.start()
+    restart_daemon(work.daemon)
     assert work.daemon._epoch != old_epoch
     second = work.start_agent()
     deadline = monotonic() + 45
@@ -565,3 +713,177 @@ def test_outstanding_poll_recovery_across_coordinator_epoch(
     assert len(work.launches()) == 1
     with sqlite3.connect(work.daemon.config.control_database) as conn:
         assert conn.execute("SELECT COUNT(*) FROM remote_assignments").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("already_accepted", [True, False])
+def test_late_renewal_reply_preserves_new_offer(remote_owner, monkeypatch, already_accepted):
+    from loom.queue import agent_session_transport as transport
+    from loom.queue._agent_progress import _Spawn, _delay, _run_manager, _steps
+    from loom.queue.agent_sessions import AgentRegistration
+
+    config = remote_owner.service_config
+    client = LocalDaemonAgentHttpClient(config.client)
+    hello = client.handshake()
+    registration = config.registration
+    session = client.register(AgentRegistration(
+        "late-renewal", str(hello["coordinator_id"]), str(hello["coordinator_epoch"]), client.agent_root_id,
+        registration.config_revision, registration.inventory_revision,
+        registration.availability_revision, registration.pools, registration.capabilities,
+    ))
+    first = client.refresh_resource_offer()
+    journal = client._require_journal()
+    offer = journal.current_resource_offer(session.session_id)
+    assert offer is not None and first is not None
+    dispatch = transport._dispatch
+    held, release = Event(), Event()
+
+    def delay_renewal(view, operation, value):
+        if operation == "renew" and not held.is_set():
+            result = dispatch(view, operation, value) if already_accepted else None
+            held.set()
+            assert release.wait(10)
+            if result is not None:
+                return result
+        return dispatch(view, operation, value)
+
+    monkeypatch.setattr(transport, "_dispatch", delay_renewal)
+    client._service_progress = True
+
+    def advance():
+        attempt = yield _Spawn(_steps(client.refresh_resource_offer))
+        try:
+            while not held.is_set():
+                yield from _delay(0.01)
+            replacement = yield from _steps(
+                client.publish_offer, replace(offer, ttl_seconds=45, availability_revision="replacement"),
+                idempotency_key="replacement-offer", expected_availability_revision=offer.availability_revision,
+            )
+        finally:
+            release.set()
+        while not attempt.complete:
+            yield from _delay(0.01)
+        assert attempt.error is None
+        if already_accepted:
+            assert attempt.value["offer_id"] == first["offer_id"]
+        else:
+            assert attempt.value is None
+        assert journal.pending_resource_mutation(session.session_id) is None
+        next_renewal = journal.next_offer_renewal(session.session_id)
+        assert next_renewal is not None and next_renewal.sequence == 1
+        assert next_renewal.offer_id == replacement["offer_id"] != first["offer_id"]
+        receipt = yield from _steps(client.renew_offer, next_renewal)
+        assert receipt["state"] == "renewed" and receipt["offer_id"] == replacement["offer_id"]
+
+    try:
+        _run_manager(advance(), _delay(0))
+    finally:
+        release.set()
+        client.close()
+
+
+def test_agent_restart_recovers_fenced_poll_without_coordinator_restart(
+    remote_owner: _RemoteWork, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost rejection after real offer expiry must not wedge startup replay."""
+    from loom.queue.errors import QueueConflictError
+    import loom.queue.deployment as deployment
+    from loom.queue._agent_progress import _cooperative, _delay, _steps
+
+    work = remote_owner
+    lost, recovery_finished = Event(), Event()
+    during_recovery = []
+    offset = [0]
+    monkeypatch.setattr(deployment, "monotonic", lambda: monotonic() + offset[0])
+    original_refresh = LocalDaemonAgentHttpClient.refresh_resource_offer
+    original_call = LocalDaemonAgentHttpClient._call
+
+    class LostApplication(BaseException):
+        pass
+
+    @_cooperative
+    def short_first_offer(client, *, ttl_seconds=30):
+        if not lost.is_set() and client._live_work_poll is not None:
+            return None  # Exercise startup from a real expired offer.
+        return (yield from _steps(original_refresh, client,
+                                 ttl_seconds=ttl_seconds if lost.is_set() else 1))
+
+    @_cooperative
+    def lose_expiry_reply(client, operation, value, **kwargs):
+        if operation in {"offer", "renew"} and lost.is_set() and not recovery_finished.is_set():
+            during_recovery.append(operation)
+        try:
+            result = yield from _steps(original_call, client, operation, value, **kwargs)
+            if operation == "recover_poll":
+                offset[0] += 60
+                yield from _delay(0.2)
+                recovery_finished.set()
+            return result
+        except QueueConflictError:
+            if operation == "poll" and not lost.is_set():
+                lost.set()
+                raise LostApplication() from None
+            raise
+
+    monkeypatch.setattr(LocalDaemonAgentHttpClient, "refresh_resource_offer", short_first_offer)
+    monkeypatch.setattr(LocalDaemonAgentHttpClient, "_call", lose_expiry_reply)
+    epoch = work.daemon._epoch
+    first = work.start_agent()
+    assert lost.wait(15)
+    first.thread.join(timeout=10)
+    assert not first.thread.is_alive()
+    assert len(first.errors) == 1 and isinstance(first.errors[0], LostApplication)
+    root = work.service_config.client.agent_root
+    assert root is not None
+    with sqlite3.connect(root / "control.sqlite") as conn:
+        session_id, revision, sequence, state = conn.execute(
+            "SELECT session_id, availability_revision, sequence, state "
+            "FROM agent_poll_state_local"
+        ).fetchone()
+    assert state == "PENDING"
+    with sqlite3.connect(work.daemon.config.control_database) as conn:
+        assert conn.execute(
+            "SELECT active, result_json FROM agent_poll_state"
+        ).fetchone() == (0, None)
+    assert work.launches() == ()
+
+    # A changed request is not authoritative evidence for consuming this intent.
+    probe = LocalDaemonAgentHttpClient(work.service_config.client)
+    try:
+        for override in ({"wait_timeout_ms": 1000}, {"availability_revision": "other"}):
+            with pytest.raises(QueueConflictError) as error:
+                probe._call("poll", {
+                    "session_id": session_id,
+                    "availability_revision": revision,
+                    "sequence": sequence,
+                    "wait_timeout_ms": 5000,
+                    **override,
+                })
+            assert type(error.value) is QueueConflictError
+        with sqlite3.connect(root / "control.sqlite") as conn:
+            assert conn.execute("SELECT state FROM agent_poll_state_local").fetchone()[0] == "PENDING"
+    finally:
+        probe.close()
+
+    work.daemon.client_view(
+        LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT)
+    ).submit(LocalDaemonAdmissionRequest("lifecycle", work.run_uri))
+    second = work.start_agent()
+    deadline = monotonic() + 45
+    while not work.released():
+        assert monotonic() < deadline, (
+            "same-epoch pending poll blocked agent recovery", second.errors,
+            [(launch.assignment_id, work.supervisor.query(launch).state.value)
+             for launch in work.launches()],
+            [stage.status.value for stage in work.authority.open_run(work.run_uri).stages],
+        )
+        assert not second.errors
+        sleep(0.05)
+    assert recovery_finished.is_set() and during_recovery == []
+    assert work.daemon._epoch == epoch
+    assert all(stage.status is StageStatus.SUCCEEDED for stage in work.authority.open_run(work.run_uri).stages)
+    assert not second.errors
+    assert len(work.launches()) == 1
+    with sqlite3.connect(work.daemon.config.control_database) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM remote_assignments").fetchone()[0] == 1
+    with sqlite3.connect(root / "control.sqlite") as conn:
+        assert conn.execute("SELECT sequence FROM agent_poll_state_local").fetchone()[0] > sequence

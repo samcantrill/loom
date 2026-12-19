@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -19,6 +20,7 @@ from loom.cli.formatting import (
 )
 from loom.cli.options import OutputFormat, output_format_from_namespace
 from loom.cli.results import CliWarning
+from loom.serialization import PlainData
 
 if TYPE_CHECKING:
     from loom.runs import (
@@ -35,8 +37,8 @@ if TYPE_CHECKING:
 
 
 RUNS_INDEX_SCHEMA_VERSION = "loom.cli.runs.index.v1"
-RUNS_LIST_SCHEMA_VERSION = "loom.cli.runs.list.v1"
-RUNS_DIFF_SCHEMA_VERSION = "loom.cli.runs.diff.v1"
+RUNS_LIST_SCHEMA_VERSION = "loom.cli.runs.list.v2"
+RUNS_DIFF_SCHEMA_VERSION = "loom.cli.runs.diff.v2"
 RUNS_EXPORT_SCHEMA_VERSION = "loom.cli.runs.export.v1"
 RUNS_INSPECT_SCHEMA_VERSION = "loom.cli.runs.inspect.v1"
 RUNS_IMPORT_SCHEMA_VERSION = "loom.cli.runs.import.v1"
@@ -47,12 +49,96 @@ def register_subparser(
 ) -> None:
     """Register the runs command group."""
 
-    parser = subparsers.add_parser("runs", help="inspect local run collections")
+    parser = subparsers.add_parser("runs", help="observe native operations and inspect run collections")
     actions = parser.add_subparsers(dest="runs_action", metavar="ACTION")
     actions.required = True
 
+    from .run_operations import handle_follow, handle_cancel, handle_explain
+
+    for name, handler in (("follow", handle_follow), ("cancel", handle_cancel), ("explain", handle_explain)):
+        operation = actions.add_parser(name, help=f"{name} an existing native run operation")
+        operation.add_argument("--operation-id", required=True)
+        selected = os.environ.get("LOOM_DEPLOYMENT") if name != "cancel" else None
+        operation.add_argument("--deployment", default=selected, required=not selected, metavar="PATH")
+        operation.add_argument("--timeout-seconds", type=float)
+        _add_output_options(operation)
+        operation.set_defaults(handler=handler)
+
+    from .run_operations import handle_logs
+
+    logs = actions.add_parser("logs", help="read bounded authorized native stage logs")
+    logs.add_argument("--operation-id", required=True)
+    selected = os.environ.get("LOOM_DEPLOYMENT")
+    logs.add_argument("--deployment", default=selected, required=not selected, metavar="PATH")
+    logs.add_argument("--stage", required=True)
+    logs.add_argument("--stream", choices=("stdout", "stderr", "both"), default="both")
+    logs.add_argument("--tail", type=_positive_int, default=100)
+    _add_output_options(logs)
+    logs.set_defaults(handler=handle_logs)
+
+    from .queue import _add_client_connection_arguments
+
+    lineage = actions.add_parser("lineage", help="trace retained native dependency evidence")
+    _add_client_connection_arguments(lineage, observation=True)
+    _add_output_options(lineage)
+    lineage.add_argument("--query", required=True, help="native lineage query JSON object")
+    lineage.set_defaults(handler=handle_lineage)
+
+    outputs = actions.add_parser("outputs", help="select exact committed output metadata")
+    _add_client_connection_arguments(outputs, observation=True)
+    _add_output_options(outputs)
+    outputs.add_argument("--selection", default="{}", help="native output selection JSON object")
+    outputs.add_argument("--run-uri", action="append")
+    outputs.add_argument("--stage", action="append")
+    outputs.add_argument("--history", choices=("current", "all"))
+    outputs.add_argument("--limit", type=int)
+    outputs.add_argument("--cursor")
+    outputs.add_argument("--wide", action="store_true", help="show unabridged output metadata")
+    outputs.set_defaults(handler=handle_outputs)
+
+    for action in ("search", "submissions", "jobs", "fields", "tags"):
+        query_parser = actions.add_parser(action, help="query native run discovery")
+        _add_client_connection_arguments(query_parser, observation=True)
+        _add_output_options(query_parser)
+        query_parser.add_argument("--query", default='{"schema_version":1}', help="structured query JSON object")
+        query_parser.add_argument("--scope", choices=("managed", "collection"))
+        query_parser.add_argument("--limit", type=int)
+        query_parser.add_argument("--cursor")
+        if action in {"search", "submissions", "jobs"}:
+            query_parser.add_argument("--wide", action="store_true", help="show full identifiers and values")
+        query_parser.add_argument("--tag", action="append", type=_required_key_value, default=[])
+        query_parser.add_argument("--entity", choices=("runs", "submissions", "jobs"), default="runs")
+        query_parser.add_argument("--key", help="literal tag key whose values to discover")
+        query_parser.set_defaults(handler=handle_query)
+
+    context_parser = actions.add_parser("context", help="read native submission context and annotations")
+    context_parser.add_argument("run_uri")
+    _add_client_connection_arguments(context_parser, observation=True)
+    _add_output_options(context_parser)
+    context_parser.set_defaults(handler=handle_context)
+
+    annotate = actions.add_parser("annotate", help="patch current annotations with an explicit revision and mutation ID")
+    annotate.add_argument("run_uri")
+    annotate.add_argument("--mutation-id", required=True)
+    annotate.add_argument("--patch", required=True, help="JSON object including expected_revision and requested changes")
+    _add_client_connection_arguments(annotate)
+    _add_output_options(annotate)
+    annotate.set_defaults(handler=handle_annotations)
+
+    notes = actions.add_parser("notes", help="list notes or append an observation")
+    notes.add_argument("run_uri")
+    notes.add_argument("--text", help="append this text; requires --mutation-id")
+    notes.add_argument("--mutation-id")
+    notes.add_argument("--limit", type=int, default=50)
+    notes.add_argument("--cursor")
+    _add_client_connection_arguments(notes, observation=True)
+    _add_output_options(notes)
+    notes.set_defaults(handler=handle_annotations)
+
     index_parser = actions.add_parser("index", help="rebuild a run catalog index")
     index_parser.add_argument("collection", metavar="COLLECTION", help="run collection path")
+    index_parser.add_argument("--discovery-only", action="store_true",
+                              help="refresh membership and creation times without reading live run summaries")
     _add_output_options(index_parser)
     index_parser.set_defaults(handler=handle_index)
 
@@ -69,12 +155,6 @@ def register_subparser(
     )
     list_parser.add_argument(
         "--config-fingerprint",
-        action="append",
-        default=None,
-        metavar="VALUE",
-    )
-    list_parser.add_argument(
-        "--pipeline-fingerprint",
         action="append",
         default=None,
         metavar="VALUE",
@@ -169,11 +249,129 @@ def register_subparser(
     import_parser.set_defaults(handler=handle_import)
 
 
+def handle_lineage(namespace: argparse.Namespace) -> int:
+    """Render the native bounded graph without opening any artifact payload."""
+    import json
+    from .queue import _daemon_client, _emit_daemon_payload, _queue_cli_error
+    from loom.queue.errors import QueueError
+    from loom.queue._coordinator_control import control_error
+    try:
+        query = json.loads(namespace.query)
+        with _daemon_client(namespace) as client:
+            result = client._native_call("trace_lineage", {"query": query}, None)
+    except (ValueError, TypeError) as exc:
+        raise _queue_cli_error(control_error("invalid_request", "trace_lineage", {})) from exc
+    except QueueError as exc:
+        raise _queue_cli_error(exc, namespace) from exc
+    return _emit_daemon_payload(namespace, result.to_dict())
+
+
+def handle_outputs(namespace: argparse.Namespace) -> int:
+    """Project the native output selector without reading artifact content."""
+    import json
+    from .queue import _daemon_client, _emit_daemon_payload, _queue_cli_error
+    from loom.queue.errors import QueueError
+    from loom.queue._coordinator_control import control_error
+
+    try:
+        selection = json.loads(namespace.selection)
+        if not isinstance(selection, dict):
+            raise ValueError("selection must be an object")
+        for option, key in (("run_uri", "run_uris"), ("stage", "stage_names"), ("history", "history"), ("limit", "limit"), ("cursor", "cursor")):
+            if getattr(namespace, option) is not None:
+                selection[key] = getattr(namespace, option)
+        with _daemon_client(namespace) as client:
+            result = client._native_call("select_outputs", {"selection": selection}, None)
+    except (ValueError, TypeError) as exc:
+        raise _queue_cli_error(control_error("invalid_request", "select_outputs", {})) from exc
+    except QueueError as exc:
+        raise _queue_cli_error(exc, namespace) from exc
+    return _emit_daemon_payload(namespace, result.to_dict())
+
+
+def handle_query(namespace: argparse.Namespace) -> int:
+    """Translate JSON and simple literal tag conveniences to one native query."""
+    import json
+    from .queue import _daemon_client, _emit_daemon_payload, _queue_cli_error
+    from loom.queue.errors import QueueError
+    from loom.queue._coordinator_control import control_error
+
+    operation = {"search": "search_runs", "submissions": "search_submissions", "jobs": "search_jobs", "fields": "query_fields", "tags": "tag_keys"}[namespace.runs_action]
+    try:
+        query = json.loads(namespace.query)
+        if not isinstance(query, dict):
+            raise ValueError("query must be an object")
+        if namespace.scope:
+            query["scope"] = {"kind": "managed"} if namespace.scope == "managed" else {"kind": "collection", "name": "run_store"}
+        for key in ("limit", "cursor"):
+            if getattr(namespace, key) is not None:
+                query[key] = getattr(namespace, key)
+        if namespace.tag:
+            terms = [query.get("where", {"kind": "all", "terms": []})]
+            terms.extend({"kind": "compare", "field": {"source": "tags", "path": [key]}, "op": "eq", "value": value} for key, value in namespace.tag)
+            query["where"] = {"kind": "all", "terms": terms}
+        payload = {"query": query}
+        if namespace.runs_action == "fields":
+            payload = {"entity": namespace.entity}
+        elif namespace.runs_action == "tags":
+            payload = {"scope": query.get("scope", {"kind": "managed"}), "limit": query.get("limit", 50), "cursor": query.get("cursor")}
+            if namespace.key is not None:
+                operation = "tag_values"
+                payload["key"] = namespace.key
+        with _daemon_client(namespace) as client:
+            result = client._native_call(operation, payload, None)
+    except (ValueError, TypeError) as exc:
+        raise _queue_cli_error(control_error("invalid_request", operation, {})) from exc
+    except QueueError as exc:
+        raise _queue_cli_error(exc, namespace) from exc
+    return _emit_daemon_payload(namespace, result.to_dict() if hasattr(result, "to_dict") else result)
+
+
+def handle_context(namespace: argparse.Namespace) -> int:
+    """Read context through the existing native coordinator connection."""
+    from .queue import _daemon_client, _emit_daemon_payload, _queue_cli_error
+    from loom.queue.errors import QueueError
+
+    try:
+        with _daemon_client(namespace) as client:
+            result = client.get_run_context(namespace.run_uri)
+    except QueueError as exc:
+        raise _queue_cli_error(exc, namespace) from exc
+    return _emit_daemon_payload(namespace, result.to_dict())
+
+
+def handle_annotations(namespace: argparse.Namespace) -> int:
+    """Keep CAS and receipt semantics at the native coordinator boundary."""
+    import json
+    from .queue import _daemon_client, _emit_daemon_payload, _queue_cli_error
+    from loom.queue.errors import QueueError
+    from loom.queue._coordinator_control import control_error
+
+    operation = "patch_run_annotations" if namespace.runs_action == "annotate" else "append_run_note" if namespace.text is not None else "list_run_notes"
+    payload: dict[str, PlainData] = {"run_uri": namespace.run_uri}
+    try:
+        if operation == "patch_run_annotations":
+            payload.update(mutation_id=namespace.mutation_id, patch=json.loads(namespace.patch))
+        elif operation == "append_run_note":
+            payload.update(mutation_id=namespace.mutation_id, text=namespace.text)
+        else:
+            if namespace.mutation_id is not None:
+                raise ValueError("--mutation-id requires --text")
+            payload.update(limit=namespace.limit, cursor=namespace.cursor)
+        with _daemon_client(namespace) as client:
+            result = client._native_call(operation, payload, None)
+    except (ValueError, TypeError) as exc:
+        raise _queue_cli_error(control_error("invalid_request", operation, payload)) from exc
+    except QueueError as exc:
+        raise _queue_cli_error(exc, namespace) from exc
+    return _emit_daemon_payload(namespace, result.to_dict())
+
+
 def handle_index(namespace: argparse.Namespace) -> int:
     """Handle ``loom runs index``."""
 
     collection = Path(namespace.collection)
-    result = build_runs_index_result(collection)
+    result = build_runs_index_result(collection, discovery_only=True) if getattr(namespace, "discovery_only", False) else build_runs_index_result(collection)
     warnings = catalog_warnings_for_cli(result.warnings)
     output_format = output_format_from_namespace(namespace)
     if output_format is OutputFormat.JSON:
@@ -335,13 +533,13 @@ def handle_import(namespace: argparse.Namespace) -> int:
     return int(ExitCode.SUCCESS if ok else ExitCode.RUN_STATE)
 
 
-def build_runs_index_result(collection: Path) -> "CatalogIndexResult":
+def build_runs_index_result(collection: Path, *, discovery_only: bool = False) -> "CatalogIndexResult":
     """Rebuild the catalog sidecar for a collection."""
 
     from loom.runs import CatalogError, RunCatalog
 
     try:
-        return RunCatalog.open(collection).rebuild()
+        return RunCatalog.open(collection).rebuild(discovery_only=discovery_only)
     except CatalogError as exc:
         raise _catalog_cli_error(exc) from exc
 
@@ -470,10 +668,6 @@ def filters_from_namespace(namespace: argparse.Namespace) -> tuple["RunFilter", 
     filters.extend(
         RunFilter(RunFilterKind.CONFIG_FINGERPRINT, value)
         for value in _string_values(namespace, "config_fingerprint")
-    )
-    filters.extend(
-        RunFilter(RunFilterKind.PIPELINE_FINGERPRINT, value)
-        for value in _string_values(namespace, "pipeline_fingerprint")
     )
     filters.extend(
         RunFilter(RunFilterKind.GIT_COMMIT, value)

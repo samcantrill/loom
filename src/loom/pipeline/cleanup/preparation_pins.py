@@ -1,7 +1,8 @@
 """Filesystem retention for evidence owned by a durable preparation operation.
 
 Pins live beside the retained directory, so adding a pin never rewrites a
-complete prepared run. There is deliberately no unpin or expiration operation.
+complete prepared run. Only the offline submitted-image retirement owner
+can release its exact pin. There is no expiry or general cleanup exemption.
 """
 
 from __future__ import annotations
@@ -57,6 +58,39 @@ def retain_preparation_path(
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+
+def _release_image_pin(path: Path, *, coordinator_id: str, operation_id: str) -> None:
+    """Reconcile one durable retirement under the stopped coordinator locks."""
+    namespace = path.parent / _PIN_DIRECTORY
+    directory = namespace / hashlib.sha256(path.name.encode()).hexdigest()
+    identity = hashlib.sha256((coordinator_id + "\0" + operation_id).encode()).hexdigest()
+    pin = directory / f"{identity}.json"
+    if namespace.is_symlink() or directory.is_symlink() or pin.is_symlink():
+        raise CleanupSafetyError("invalid image retention path")
+    if pin.exists():
+        expected = stable_json_bytes({
+            "schema_version": 1, "coordinator_id": coordinator_id,
+            "operation_id": operation_id, "name": path.name,
+        })
+        if not pin.is_file() or pin.read_bytes() != expected:
+            raise CleanupSafetyError("image pin identity changed")
+        pin.unlink()
+    if directory.exists():
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        else:
+            _sync_pin_directory(directory)
+    if namespace.exists():
+        _sync_pin_directory(namespace)
+
+
+def _sync_pin_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def preparation_path_is_retained(path: Path) -> bool:

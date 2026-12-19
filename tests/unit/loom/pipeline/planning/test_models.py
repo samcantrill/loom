@@ -1,5 +1,6 @@
 """Unit tests for planning model serialization."""
 
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -13,6 +14,7 @@ from loom.pipeline.planning import (
     PlanReason,
     PlanReasonCode,
     PlanSerializationError,
+    PlanningValidationError,
     PlanSelectors,
     ResumeCheck,
     ResumeOptions,
@@ -122,6 +124,12 @@ def test_execution_plan_round_trips_through_plain_data() -> None:
 
     assert ExecutionPlan.from_dict(plan.to_dict()).to_dict() == plan.to_dict()
 
+    for version in (2, 0, -1, True, 1.0, "1"):
+        with pytest.raises(PlanningValidationError, match="schema_version"):
+            replace(plan, schema_version=version)
+        with pytest.raises(PlanningValidationError, match="schema_version"):
+            ExecutionPlan.from_dict({**plan.to_dict(), "schema_version": version})
+
 
 def test_model_parsers_reject_unknown_fields_and_invalid_enums() -> None:
     with pytest.raises(PlanSerializationError, match="unknown"):
@@ -213,3 +221,31 @@ def test_fingerprint_record_is_derived_verified_and_serialized_independently() -
         match="policy_name does not match its payload",
     ):
         StageFingerprintRecord.from_dict(mismatched_policy)
+
+
+@pytest.mark.parametrize("version", [1, 4, True, "2"])
+def test_fingerprint_requires_supported_schema_at_construction_and_decode(version: Any) -> None:
+    record = _fingerprint()
+    with pytest.raises(PlanSerializationError, match="schema_version"):
+        replace(record, schema_version=version)
+    with pytest.raises(PlanSerializationError, match="schema_version"):
+        replace(record.payload, schema_version=version)
+    with pytest.raises(PlanningValidationError, match="schema_version"):
+        StageFingerprintRecord.from_dict({**record.to_dict(), "schema_version": version})
+    with pytest.raises(PlanningValidationError, match="schema_version"):
+        StageFingerprintPayload.from_dict({**record.payload.to_dict(), "schema_version": version})
+
+
+@pytest.mark.parametrize("field", ["factory_target", "factory_init", "fingerprint_fields"])
+def test_fingerprint_requires_all_current_factory_fields(field: str) -> None:
+    payload = _fingerprint().payload.to_dict()
+    del payload[field]
+    with pytest.raises(PlanSerializationError, match=field):
+        StageFingerprintPayload.from_dict(payload)
+
+
+def test_fingerprint_rejects_retired_target_alias() -> None:
+    payload = _fingerprint().payload.to_dict()
+    payload["target_path"] = payload.pop("factory_target")
+    with pytest.raises(PlanSerializationError, match="unknown.*target_path"):
+        StageFingerprintPayload.from_dict(payload)

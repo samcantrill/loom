@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from loom.pipeline.event_sinks import EventSinkContext, EventSinkRegistry
-from loom.pipeline.events import EventScope, PipelineEventRecord
+from loom.pipeline.events import EventResourceRef, PipelineEventRecord
 from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
 from loom.queue import (
     LocalDaemonAdmission,
@@ -198,6 +198,8 @@ def test_transport_failure_is_sanitized_and_does_not_change_run_status(
         )
         admission = daemon._wait("target-admission", timeout_seconds=60)
         assert admission.state.value == "SUCCEEDED"
+        from tests.support.lifecycle_observers import wait_for_callbacks
+        wait_for_callbacks(daemon)
         failures = SQLitePerRunAuthorityStore(
             admission.run_uri
         ).read_event_sink_failures(admission.run_uri)
@@ -745,6 +747,7 @@ def _event(
         sequence=1,
         event_type=event_type,
         occurred_at="2026-08-28T00:00:00Z",
-        scope=EventScope.stage("publish"),
+        primary_resource=EventResourceRef.stage(run_uri, "publish"),
+        related_resources=(EventResourceRef.run(run_uri),),
         payload={} if payload is None else payload,
     )

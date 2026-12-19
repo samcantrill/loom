@@ -142,6 +142,13 @@ def _payload(value: object) -> PlainData:
 
 def _result(value: object, text: str) -> CallToolResult:
     payload = _payload(value)
+    from loom.diagnostics.run_explanation import RunExplanation
+    if isinstance(value, RunExplanation):
+        assert value.inspection is not None
+        return CallToolResult(
+            content=[TextContent(text=value.format_text())],
+            structured_content=value.inspection.to_dict(),
+        )
     return CallToolResult(
         content=[TextContent(text=_summary(payload, text))], structured_content=payload
     )
@@ -278,24 +285,30 @@ class _Adapter:
     def _inspect_run(
         self, run_uri: str, expected_coordinator_id: str | None, deadline: float
     ) -> Any:
-        try:
-            return decode_run_inspection_response(
-                self._native(
-                    "inspect_run",
-                    {"run_uri": run_uri},
-                    expected_coordinator_id,
-                    deadline,
-                )
-            )
-        except CoordinatorClientError:
-            raise
-        except (QueueError, TypeError, ValueError, KeyError, RecursionError) as exc:
-            raise control_error(
-                "invalid_response",
-                "inspect_run",
-                {"run_uri": run_uri},
-                dispatched=True,
-            ) from exc
+        from loom.diagnostics.run_explanation import explain_run
+        from loom.diagnostics.run_inspection import RunInspectionResult
+
+        with self._connect() as client:
+            try:
+                inspection = decode_run_inspection_response(client._native_call(
+                    "inspect_run", {"run_uri": run_uri}, expected_coordinator_id, deadline=deadline,
+                ))
+            except CoordinatorClientError:
+                raise
+            except (QueueError, TypeError, ValueError, KeyError, RecursionError) as exc:
+                raise control_error("invalid_response", "inspect_run", {"run_uri": run_uri}, dispatched=True) from exc
+            detail = None
+            error_code = None
+            if isinstance(inspection, RunInspectionResult) and inspection.admission_id is not None:
+                connection = client._last_connection
+                owner = expected_coordinator_id if connection is None else connection.coordinator_id
+                try:
+                    detail = client._native_call("admission", {"admission_id": inspection.admission_id}, owner, deadline=deadline)
+                except CoordinatorClientError as exc:
+                    if exc.code not in {"unavailable", "deadline_exceeded", "not_found", "unauthorized", "unsupported"}:
+                        raise
+                    error_code = exc.code
+            return explain_run(inspection, detail=detail, error_code=error_code)
 
     def server(self) -> MCPServer:
         @asynccontextmanager
@@ -338,6 +351,7 @@ class _Adapter:
             overlays: list[str] | None = None,
             overrides: list[str] | None = None,
             run_options: dict[str, object] | None = None,
+            context: dict[str, object] | None = None,
             expected_coordinator_id: str | None = None,
         ) -> CallToolResult:
             """Durably request native preparation from an authored source and profile."""
@@ -350,6 +364,7 @@ class _Adapter:
                 "overlays": [] if overlays is None else overlays,
                 "overrides": [] if overrides is None else overrides,
                 "run_options": {} if run_options is None else run_options,
+                **({"context": context} if context is not None else {}),
             }
             return await self._call(
                 "prepare_run",
@@ -553,6 +568,113 @@ class _Adapter:
                     "expected_coordinator_id": expected_coordinator_id,
                 },
             )
+
+        @server.tool(annotations=read)
+        async def loom_select_outputs(selection: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Select exact output metadata and history; retain outcomes and continuation. Never fetch bytes."""
+            return await self._call("select_outputs", lambda deadline: self._native("select_outputs", {"selection": selection}, expected_coordinator_id, deadline), text="Observed output selection page.", payload={"selection": selection})
+
+        @server.tool(annotations=read)
+        async def loom_describe_artifact(request: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Describe complete declared files for an exact locator; follow inventory pages."""
+            return await self._call("describe_artifact", lambda deadline: self._native("describe_artifact", request, expected_coordinator_id, deadline), text="Observed artifact declaration.", payload=request)
+
+        @server.tool(annotations=read)
+        async def loom_read_artifact(request: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Preview bounded text, JSON or bytes for an exact locator without executing codecs."""
+            return await self._call("read_artifact", lambda deadline: self._native("read_artifact", request, expected_coordinator_id, deadline), text="Read bounded artifact content.", payload=request)
+
+        @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+        async def loom_fetch_artifacts(selections: list[dict[str, Any]], destination: str, scope: dict[str, Any] | None = None, expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Write complete files on the MCP process host, not the assistant user's laptop. Preserve every outcome; never overwrite."""
+            def fetch(deadline: float) -> Any:
+                with self._connect() as client:
+                    result = client.fetch_artifacts(selections, destination, scope=scope, expected_coordinator_id=expected_coordinator_id, deadline=deadline)
+                    result["location_context"] = "mcp_process_filesystem"
+                    return result
+            return await self._call("fetch_artifacts", fetch, text="Processed artifact fetch on the MCP process filesystem.", payload={"destination": destination})
+
+        @server.tool(annotations=read)
+        async def loom_trace_lineage(query: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Trace retained native dependencies; preserve identities, coverage and continuation."""
+            return await self._call("trace_lineage", lambda deadline: self._native("trace_lineage", {"query": query}, expected_coordinator_id, deadline), text="Observed lineage page.", payload={"query": query})
+
+        @server.tool(annotations=read)
+        async def loom_search_runs(query: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Search explicit run scope; retain coverage warnings and live continuation."""
+            return await self._call("search_runs", lambda deadline: self._native("search_runs", {"query": query}, expected_coordinator_id, deadline), text="Observed run search page.", payload={"query": query})
+
+        @server.tool(annotations=read)
+        async def loom_search_submissions(query: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Search all original submissions, including failed/unbound requests."""
+            return await self._call("search_submissions", lambda deadline: self._native("search_submissions", {"query": query}, expected_coordinator_id, deadline), text="Observed submission search page.", payload={"query": query})
+
+        @server.tool(annotations=read)
+        async def loom_search_jobs(query: dict[str, Any], expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Search native admission views with their existing associations."""
+            return await self._call("search_jobs", lambda deadline: self._native("search_jobs", {"query": query}, expected_coordinator_id, deadline), text="Observed job search page.", payload={"query": query})
+
+        @server.tool(annotations=read)
+        async def loom_query_fields(entity: str = "runs", expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Discover native query fields, operators and bounds."""
+            return await self._call("query_fields", lambda deadline: self._native("query_fields", {"entity": entity}, expected_coordinator_id, deadline), text="Read query capabilities.", payload={"entity": entity})
+
+        @server.tool(annotations=read)
+        async def loom_tag_keys(scope: dict[str, Any], limit: int = 50, cursor: str | None = None, expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Discover bounded distinct current tag keys without registration."""
+            payload: dict[str, PlainData] = {"scope": scope, "limit": limit, "cursor": cursor}
+            return await self._call("tag_keys", lambda deadline: self._native("tag_keys", payload, expected_coordinator_id, deadline), text="Observed tag keys.", payload=dict(payload))
+
+        @server.tool(annotations=read)
+        async def loom_tag_values(scope: dict[str, Any], key: str, limit: int = 50, cursor: str | None = None, expected_coordinator_id: str | None = None) -> CallToolResult:
+            """Discover bounded distinct values of one literal tag key."""
+            payload: dict[str, PlainData] = {"scope": scope, "key": key, "limit": limit, "cursor": cursor}
+            return await self._call("tag_values", lambda deadline: self._native("tag_values", payload, expected_coordinator_id, deadline), text="Observed tag values.", payload=dict(payload))
+
+        @server.tool(annotations=read)
+        async def loom_run_context(
+            run_uri: str, expected_coordinator_id: str | None = None
+        ) -> CallToolResult:
+            """Read original submission intent, current annotations and native evidence."""
+            return await self._call(
+                "get_run_context",
+                lambda deadline: self._native("get_run_context", {"run_uri": run_uri}, expected_coordinator_id, deadline),
+                text=f"Observed run context for {run_uri}.",
+                payload={"run_uri": run_uri, "expected_coordinator_id": expected_coordinator_id},
+            )
+
+        @server.tool(annotations=mutate)
+        async def loom_patch_run_annotations(
+            run_uri: str, mutation_id: str, patch: dict[str, Any],
+            expected_coordinator_id: str | None = None,
+        ) -> CallToolResult:
+            """Patch annotations with expected_revision; replay uncertain writes with the same ID and patch."""
+            payload: dict[str, PlainData] = {"run_uri": run_uri, "mutation_id": mutation_id, "patch": patch}
+            return await self._call("patch_run_annotations",
+                lambda deadline: self._native("patch_run_annotations", payload, expected_coordinator_id, deadline),
+                text=f"Patched annotations for {run_uri}.", payload=dict(payload))
+
+        @server.tool(annotations=mutate)
+        async def loom_append_run_note(
+            run_uri: str, mutation_id: str, text: str,
+            expected_coordinator_id: str | None = None,
+        ) -> CallToolResult:
+            """Append a native attributed note. Corrections are new notes; IDs are run-scoped."""
+            payload: dict[str, PlainData] = {"run_uri": run_uri, "mutation_id": mutation_id, "text": text}
+            return await self._call("append_run_note",
+                lambda deadline: self._native("append_run_note", payload, expected_coordinator_id, deadline),
+                text=f"Appended note for {run_uri}.", payload=dict(payload))
+
+        @server.tool(annotations=read)
+        async def loom_list_run_notes(
+            run_uri: str, limit: int = 50, cursor: str | None = None,
+            expected_coordinator_id: str | None = None,
+        ) -> CallToolResult:
+            """Read bounded notes in native time/ID order, retaining unknown legacy attribution."""
+            payload: dict[str, PlainData] = {"run_uri": run_uri, "limit": limit, "cursor": cursor}
+            return await self._call("list_run_notes",
+                lambda deadline: self._native("list_run_notes", payload, expected_coordinator_id, deadline),
+                text=f"Read notes for {run_uri}.", payload=dict(payload))
 
         @server.tool(annotations=read)
         async def loom_inspect_run(

@@ -84,6 +84,42 @@ SLURM scheduler-wrapper logs.
 | SLURM | The scheduler manifest can name wrapper stdout/stderr separately from Loom stage streams. | The SLURM manifest/status for wrapper paths; do not assume `loom logs` reads them. |
 | Managed queue | Queue management owns per-attempt logs separately from a run's ordinary stage log path. | Queue attempt inspection for attempt logs; `loom logs` only for ordinary stage streams when available. |
 
+Remote readers can use a connection-only deployment selection:
+
+```sh
+loom runs logs --operation-id fit-42 --deployment clients/vision.yaml \
+  --stage train --stream stderr --tail 100
+```
+
+`CoordinatorClient.read_run_logs` and this command resolve the retained run
+operation, managed admission, current authority stage/attempt and that attempt's
+worker-result log references. A result reference must also match the native
+request or the local agent journal and retained assignment workspace for that
+exact authority attempt. Executor-selected unrelated paths and sources whose
+ownership cannot be established are `unavailable`, even if the file is readable.
+They never accept a filesystem path. The native
+`bounded-run-logs-v1` capability is required; older peers explicitly return
+`unsupported_capability`. Existing local `loom logs` behavior is unchanged.
+
+The default stream is `both` (`stdout` and `stderr` are also accepted), and the
+positive line tail defaults to 100. Each stream is read as a suffix of at most
+64 KiB before decoding; returned UTF-8 text also stays within that limit.
+Truncation and replacement decoding are explicit, including a huge single line.
+The response identifies the operation, admission, stage, attempt, retained source,
+opaque log identity, observation owner/time, retained freshness, selected authority
+revision and each stream's availability.
+Private source paths are not returned. Log identity identifies the retained
+reference, not a content checksum or an atomic snapshot of a growing file.
+
+An unpublished active attempt is `pending`, absent terminal references/files
+are `missing`, and an unreachable authority or unreadable retained source is
+`unavailable`; none means successful empty output. A genuinely empty readable
+file is `available` with empty text. An absent operation/stage is `not_found`.
+Only references readable by the coordinator are served; this does not open a
+new agent file service or fetch unpublished remote files. Logs can lag execution
+and do not alter scientific status. Authorized workload output is not
+conditionally redacted: a job may itself print sensitive content.
+
 A project `logging.FileHandler` writes to the path selected by project code. It
 does not become an artifact and is not automatically a `loom logs` stream.
 Handlers configured before an in-process local capture can retain their original
@@ -211,6 +247,97 @@ free resources or proof of every platform constraint. JSON output from
 `agent-check` and `daemon-check` includes `effective_capacity` for the selected
 agent resources. A `null` CPU or memory value means no supported bound was
 available; a `null` whole object means no agent-level resources were selected.
+
+Native agent promotion also supports the negotiated capability
+`quiescent-configuration-retirement-v1`. A retirement control uses
+`retire_configuration: true` in place of `profile_id` and `target_profile`,
+while retaining the exact maintenance gate and predecessor/target fingerprints.
+It may remove unused resident profiles, policies, shared roots and preparation
+aliases, and replace retained container policies. Retained resident profiles,
+logical root identity, resource inventory, transport and authority remain fixed;
+read-only host relocation retains the existing qualification contract. A target
+must retain submitted-container execution. Ordinary reload and profile promotion
+remain restricted. Retirement uses the existing settled promotion journal and
+supervisor guards, and recovery replays its accepted effect without creating a
+new agent identity. Fleet orchestration must negotiate this capability before
+requesting retirement; this primitive alone does not coordinate fleet activation
+or publication of external clients.
+
+For an unavailable predecessor, the host retirement candidate probe compares
+IO-free agent declarations and fully qualifies only the proposed target. The
+service replacement guard can hold an `AgentSpec` only when its declaration
+digest matches the accepted native binding, rechecked under the agent lock.
+It still rejects unresolved work and holds the retained supervisor owner. This
+ownership inspection neither authorizes configuration changes nor qualifies a
+replacement. The staged-runtime conversion and coordinated Fleet activation
+must supply those separate boundaries; candidate probing alone is not a
+completed migration.
+
+`agent-serve` checks retained promotion recovery before qualifying the authored
+configuration. When an accepted promotion has not finished publishing its source,
+startup can decode the old declaration without accessing its execution inputs,
+qualify the recorded candidate, and complete that same promotion under native
+locks. The selected source/environment and candidate native root must match the
+retained operation. Independent source edits or unavailable target inputs leave
+the operation pending. Without a pending promotion, ordinary full startup
+qualification remains mandatory. This recovers an accepted conversion; it does
+not create authorization for a new conversion on an older runtime.
+
+Coordinator scheduling retirement requires `quiescent-coordinator-retirement-v1`.
+Pass a `retirement` mapping on `CoordinatorSchedulingReload` containing
+`maintenance_id`, `maintenance_intent_digest`, and `expected_gate_revision`.
+The exact gate must be closed and settled with no authorized checks. This permits
+removing unused shared roots, execution identities and preparation aliases;
+retained preparation aliases may narrow their allowed source roots. Retained
+root identity and preparation execution meaning stay fixed, and unrelated role
+changes are refused. Ordinary scheduling reload still rejects root removal.
+The existing scheduling-reload journal owns interruption and exact replay, and
+retirement does not reopen admission. Clients refuse an unsupported peer before
+sending the mutation. This running-coordinator operation does not itself solve
+staged-runtime bootstrap when the predecessor cannot start.
+
+Closed-gate checks for submitted containers require the negotiated capability
+`maintenance-submitted-check-v1`. The exact retained run request selects the
+image, contained interpreter and worker interface; the check's `profile` field
+contains the native submitted-container capability instead of a resident
+profile descriptor. Authorization compares it with the selected preparation
+policy. Both the preparation child and the composed workload must retain that
+exact execution and capability, as well as the authorized agent, pool, resources
+and stage limit. A policy's scheduling eligibility alone does not authorize a
+different image. Check continuation and revocation use the existing maintenance
+journal; older coordinators refuse the new capability before mutation.
+
+A container resident profile may declare `temporary_mounts: ["/loom/cache"]`.
+Each target must already select a writable installed container mount. Its source
+is the host-specific storage base; Loom substitutes an owned directory beneath
+`<base>/attempts/` for each assignment. All processes in that assignment see the
+same container target. Separate assignments have separate directories, and replay
+of the same launch retains the same directory. Omitting the declaration keeps the
+installed mount's existing lifetime. Empty declarations preserve the previous
+profile identity; a nonempty declaration changes the active launch identity and
+must be adopted through the normal profile update route.
+
+For disposable worker scratch, bind a private host base under `/tmp` to the
+container target `/tmp` and declare `temporary_mounts: ["/tmp"]`. Loom recreates
+a missing base with mode 0700 before launch, provided its parent exists. Existing
+bases and attempt directories must belong to the service user and have no group
+or other permissions. Symlink, foreign-owned and shared directories are rejected
+without changing their permissions or ownership. This allows a host's temporary
+file cleanup to remove an idle base without making the next launch depend on it.
+
+The supervisor records ownership before allocating storage. It removes only the
+owned directory after proving containment of the entire assignment, including
+failed launches and cancelled work. Unknown containment preserves the directory.
+Deletion failure is reported as `temporary_storage_cleanup_error` in execution
+metadata; an existing execution failure remains primary. It prevents an otherwise
+successful assignment from being qualified as successful, but does not retain
+compute claims after containment. Pending cleanup is retried on supervisor restart
+or agent reconnection using the journaled profile and host ownership. Checkpoints,
+results and other retained evidence must live outside temporary mounts. The base,
+other attempts and execution workspaces are never deletion targets. Mounts may not
+overlap other declared mounts or execution/project roots. There are no free-space
+estimates, reservations, eviction or storage-failure fallback.
+
 Before `daemon-check`, `agent-check`, initialization, serving, or explicit
 reload offers a resident profile, Loom runs the selected worker Python with the
 same cwd and allowlisted environment used for workers. A profile may add a
@@ -252,21 +379,73 @@ initializer constructs and validates a private sibling staging directory and
 performs one final directory rename; an existing target is never overwritten.
 Startup reopens only the complete bound role and rejects a different config.
 Unsupported role schemas, incompatible profile bindings and incomplete roots
-are rejected. Initialization never overwrites a populated root. The narrow
-[coordinator upgrade](#upgrade-a-retained-coordinator-root) preserves a valid
-schema-12 or schema-15 root when moving to schema 16; it does not reinterpret profiles or
-provide a migration for other historical root versions.
+are rejected. Initialization never overwrites a populated root. Only complete
+coordinator schema 20 and agent schema 12 roots start directly. Schema 19
+coordinators have a stopped admission-journal upgrade. See [current control roots](#current-control-roots).
+
+Current outbound agents require the `agent-control-wait-v1` capability during
+handshake, before registration or capacity offers. A coordinator lacking it is
+refused. Service progress uses bounded notification-driven control waits; when a
+current durable-receipt suppression inventory exceeds the request count or byte
+limit, bounded polling preserves the complete population without truncating or
+acknowledging receipts. Synchronous control polling remains an explicit current
+operation.
 
 For an embedded or outbound agent, the worker supervisor is a separate local
 service and remains the process owner
 when the daemon application stops. Restart the daemon with the same protected
-config and exact profile. Startup stays unavailable while it joins any retained
+config and exact profile. If recovery occurs after resource activation but
+before process launch, Loom reconciles the restored claims and reactivates only
+positively prepared reservations under the existing grant. An unavailable claim
+blocks launch; the saved ACTIVE record alone cannot supply a GPU binding.
+This also applies when an outbound service reconstructs its client after a
+protocol error without restarting the service process. Startup stays unavailable while it joins any retained
 worker, imports its result, releases its claims, and publishes a fresh capacity
 observation. Loom will not launch a replacement process or reuse uncertain
 capacity. If the supervisor continuity or retained bundle cannot be proved,
 startup fails closed. An empty supervisor may restart after a host restart; a
 supervisor that has accepted a launch cannot be reconstructed from an absent
 process and requires explicit recovery.
+
+A detached worker supervisor appends service diagnostics to
+`<agent-root>/supervisor/supervisor.log` on the agent host. Input validation
+records carry the assignment ID, elapsed time and entries examined. A
+foreground supervisor writes the same diagnostics to the service manager's
+stderr stream. For submitted-container v3 assignments, the agent's service log
+records `assignment_input_locations`. The supervisor records
+`new_launch_input_qualification`. The worker's native result records
+`worker_input_qualification`. Join these observations by assignment ID.
+Delivery checks the selected root and location declarations. For a protected
+trusted immutable input, the supervisor and worker verify its version manifest
+in their respective filesystem views.
+
+Each private supervisor IPC exchange has a ten-second whole-exchange deadline
+covering connect, mutual authentication, request send and response read. This
+bounds the actual calling operation and closes its connection; it does not set
+a worker lifetime or overall containment deadline. The supervisor admits at
+most two slow launch, backend-observation or containment operations, separately
+from four bounded authenticated request handlers. It does not queue additional
+slow submissions. Exact healthy process queries and nonblocking stop signals
+remain available when both slow slots are occupied. Backend-dependent stops
+retain one coalesced intent per owned launch and wait for available capacity;
+a pending receipt does not prove containment. Exact launch replay coalesces
+with an accepted in-progress launch, including before its child handle exists.
+The supervisor continues an accepted effect after its caller disconnects.
+A timeout after possible dispatch is an unknown outcome. Keep the exact launch
+operation, digest, fence, workspace and capacity claims for query or exact
+replay. Even a failure before
+this attempt could send cannot resolve an earlier uncertain attempt. Neither
+timeout nor missing response proves no-start, process death or safe release.
+
+Synchronous launch, stop dispatch, containment and recovery observation callers
+join pending receipts outside service dispatch through individually bounded exchanges.
+Single `query` and `request_stop` exchanges remain finite; backend waits may
+return STARTING while a live owner progresses. A retained row alone never
+establishes ownership: observation without fresh ownership reports pending
+through the existing error response until reconciliation returns actual evidence.
+Shutdown refuses in-flight requests/effects or unsettled owned groups. Clean
+shutdown still joins containment of descendants whose root has already exited.
+These bounds do not guarantee physical containment while a backend is blocked.
 
 Clean daemon shutdown stops the supervisor only when the coordinator, agent
 journal and supervisor prove no retained work. A refused or unavailable proof
@@ -312,41 +491,26 @@ Inputs, reports and linked evidence remain pinned for operation replay, includin
 failed or cancelled operations. Monitor retained storage through the existing
 store tools; no automatic expiry or preparation-delete command is provided.
 
-## Upgrade A Retained Coordinator Root
+## Current Control Roots
 
-Coordinator control roots use schema 16; worker roots and journals remain at
-schema 12. Schema-13 preparation roots are incompatible with the current child
-input/report contracts and are rejected without mutation; settle their work with
-the original installation before service replacement. For a valid existing schema-12 or schema-15 coordinator, stop its foreground service
-and retain the same protected role configuration and deployment binding. Run the
-local administrative command on the coordinator host:
+Coordinator control roots require schema 20. Agent roots require schema 12.
+Fresh initialization creates their complete current schemas, including delivery
+references. Startup and inspection never add columns or reconstruct older
+preparation layouts. Unsupported or incomplete roots are refused before owner
+locks, service startup or database mutation. Current SQLite transaction recovery
+and current-session restart/replay remain supported.
 
-```sh
-loom queue daemon-upgrade coordinator-service.yaml --env-file coordinator-service.env --format json
-loom queue daemon-serve coordinator-service.yaml --env-file coordinator-service.env
-```
-
-The upgrade takes the existing exclusive coordinator lock, checks ownership,
-private permissions, deployment binding and stable identity, and creates a
-protected pre-upgrade backup through SQLite's backup API. It will not overwrite
-an existing backup. One transaction adds preparation storage for schema 12, or migrates the exact
-preparation rows from schema 15, and changes the coordinator marker to 16. Stable coordinator IDs, admissions and other
-existing durable identities remain intact; worker databases are not changed.
-A running coordinator is rejected without mutation. Workers do not need a
-fresh root or an inferred shutdown for this coordinator-only migration.
-
-A crash before commit leaves the original schema; after commit the root reopens
-at 16.
-Repeating the command on a structurally valid current root reports its current
-identity/version without rewriting retained state. Unsupported versions and
-malformed partial schemas are rejected, rather than automatically repaired.
-
-Keep the backup as operational evidence. Old binaries cannot open schema 16,
-and no automatic downgrade is provided. Restoring an older backup after further
-work has been accepted can lose that work; recovery then needs a separately
-assessed procedure. Never replace a retained coordinator or worker root merely
-to get preparation to start.
-
+For a complete schema 19 coordinator, follow the [stopped admission upgrade](features/queue.md#stopped-storage-upgrades).
+For any other unsupported installation, settle its work with its original owner, verify
+containment and release, stop its services and preserve roots and receipts. Create
+fresh roots with the current runtime and regenerate client bindings. The current
+runtime has no general old-control-schema upgrade or adoption command. Current
+pure-coordinator and outbound-agent roots can select the bounded
+[`storage-upgrade` operation](features/queue.md#stopped-storage-upgrades) for
+stopped SQLite policy and coordinator Slurm schema conversion. It preserves owner
+identity and requires verified snapshots, settled effects and explicit source/
+target declarations; it does not adopt arbitrary older or incomplete roots.
+Healthy current roots retain their identity across compatible runtime replacement.
 
 ### Durable run intent on existing services
 
@@ -399,11 +563,10 @@ projections retain all mandatory references within 64 KiB; only optional full
 preflight detail may be omitted in favor of its pinned report. Prospective
 mandatory overflow is refused before target publication/admission.
 
-Coordinator schema 16 retains these facts in the preparation owner and a native
-cancellation control table. Existing schema-14 roots are incompatible: settle
-work under its original version before replacement. Do not reset old roots or
-delete outputs. The explicit older schema-12 upgrade remains available only for
-its already-supported predecessor contract.
+Coordinator schema 20 retains these facts in the preparation owner and a native
+cancellation control table. Unsupported roots require fresh initialization under
+the [current control-root procedure](#current-control-roots), after work settles
+under its original owner. Preserve the old roots and outputs.
 
 The raw native CLI controls are `loom queue daemon-start-run --request PATH`
 (the JSON `RunRequest` includes both caller-chosen IDs) and
@@ -497,7 +660,10 @@ The returned `RunOutcome.observation` contains native operation/admission and
 inspection facts. `RunOutcome.cleanup` reports each role as `stopped`,
 `persistent/borrowed`, `retained-for-other-work`, or `cleanup-blocked`, with
 native/process evidence where available. Embedded roles identify their shared
-process. Another run's work transfers remaining cleanup responsibility back to
+process. A terminal scientific result can precede release of its assignments.
+Cleanup observes the target and preparation admissions within the caller's
+cleanup deadline before classifying retained work as belonging to another run.
+Another run's work transfers remaining cleanup responsibility back to
 the service, allowing this caller to return. Cleanup failure never changes a
 committed scientific result or triggers an unrequested kill. Independent
 run-owned agents require a coordinator decision bound to the current session
@@ -506,6 +672,40 @@ cannot authorize it.
 
 These contracts are tested with local native workers and local authenticated
 transport fixtures. Physical fleet/site qualification remains separate.
+
+When retiring a stopped, drained outbound agent, keep its credentials authorized
+and its coordinator available. `agent-retire` inspects the authenticated outcome
+of an unanswered service poll before proving the local owners empty. It does not
+offer capacity, replay a work poll, or launch a recovered delivery. A delivered
+assignment is durably retained and blocks retirement until ordinary retained-work
+recovery settles it. Unavailable, active, conflicting or unsupported poll recovery
+also blocks retirement without discarding the request; preserve the agent root
+and retry after the coordinator can confirm the outcome. Older coordinators that
+support only abandoned-epoch recovery need a deliberate coordinator restart or
+a compatible runtime; retirement never performs that restart itself.
+
+
+For an inspected same-sequence capacity-revision conflict, a stopped agent can
+reconcile only a coordinator-confirmed terminal **wait** (no assignment):
+
+```sh
+loom queue agent-recover-poll /protected/agent.json --env-file /protected/machine.env \
+  --operation-id repair-poll-001 --sequence 123 \
+  --committed-availability-revision availability-from-coordinator \
+  --wait-timeout-ms 5000 --format json
+```
+
+Use the actual retained sequence, timeout and coordinator revision; these values
+are not defaults. The command holds the native agent ownership lock, checks the
+coordinator identity, and requests the exact original receipt over authenticated
+transport. It refuses active, unavailable, assignment-bearing or conflicting
+receipts. It does not poll for work, start a supervisor, release claims, or
+rewrite the coordinator's receipt. The local sequence becomes reconciled rather
+than treating the rejected request as accepted; its completed repair receipt is
+committed in the same transaction. Repeat the same operation ID and arguments
+after a lost reply. Ordinary replay identity checks remain unchanged. Restart
+through the existing service manager and qualify fresh capacity before admitting
+work. This repairs the inspected state; it does not establish why it diverged.
 
 
 ### Agent-owned Slurm submission
@@ -567,6 +767,32 @@ are incompatible with reconciliation. Replay retains the operation ID and every
 other request field, including retry policy. Exact requests keep their existing
 wire shape and never retry through replay.
 
+A cancelled target stays cancelled until a new reconciled operation requests
+`--resume-cancelled` (API policy `one_observed_cancellation`). This operation
+binds the cancelled admission revision and cancellation receipt. Loom reopens
+unfinished stages after their assignments have settled, preserves successful
+commits, and delivers retained recovery trees to the next attempt. Replaying
+the same submission or an earlier cancellation preserves its original outcome.
+
+The selected preparation worker advertises its supported candidate encoding in
+the committed preparation report. Workers that support compact verification
+receive the ordered candidate as one canonical JSON document. The coordinator
+retains that encoding with the verifier generation so restarting the service
+replays the same child. Older workers continue to receive the expanded mapping.
+
+A Slurm timeout can terminate the worker before it reports. Failed-run retry
+uses the installed profile's accounting and containment evidence for that exact
+allocation, then waits for provider release and shared recovery retention.
+An unresolved allocation leaves the continuation pending with its waiting
+reason. A retention budget failure is reported as a conflict.
+
+Stages that support continuing output assembly can be selected in the protected
+deployment with `preparation.staging_continuation_stages`, for example
+`["predict"]`. Set this on the initial submission and retain it on retry. The
+CLI forwards the selection into native preparation. Once the previous provider
+is released, eligible unpublished output staging can transfer to the next
+attempt. The stage still validates its own saved progress before reusing it.
+
 Protected project processor schema 2 adds `target_prefix` to the schema 1 policy
 fields. For example, `"target_prefix": "science-"` derives
 `science-<complete 64-character digest>`. The processor receives schema 2 with
@@ -602,7 +828,7 @@ this verdict to the invocation, installation and captured descriptor. A changed
 candidate requires re-observation and a fresh verification child. Nonterminal
 admission counter changes alone do not invalidate unchanged decision facts; failed
 revision fencing and authority/commit identity checks remain exact. Rejection,
-missing/corrupt evidence, unavailable authority, cancelled targets and foreign
+missing/corrupt evidence, unavailable authority, cancellations without explicit resume, and foreign
 scope retain failure without creating another canonical target. Schema 1 project
 processors and version 2–4 exact preparation reports retain their existing contracts.
 
@@ -621,7 +847,151 @@ all authorized observers, including publication followers. Cancellation completi
 is a separate control receipt and waits for owned child settlement. Detach and
 observation timeout never request cancellation.
 
-Existing schema 15 coordinator roots require the offline
-`loom queue daemon-upgrade` migration to schema 16. It preserves exact operation,
-cancellation and admission rows while allowing many submission references to one
-target. It retains a protected schema 15 backup; worker roots remain unchanged.
+Current coordinator roots retain exact operation, cancellation and admission rows
+across restart. Historical layouts require fresh initialization; they are never
+converted during replay or service replacement.
+
+### Offline evidence capture
+
+Offline exports capture lifecycle status and timing from one current authority
+snapshot, with its revision and observation time. Output references and the
+artifact index come from that same snapshot's committed artifact facts, preserving
+execution-plan stage order. An explicit authority store or
+the retained native authority supplies these facts. Missing or unreadable
+authority yields an incomplete manifest with an
+`offline_evidence.authority_unavailable` diagnostic; local run and stage status
+files cannot replace it. Capture does not initialize or repair authority.
+Configuration, provenance and artifacts remain available as local evidence.
+
+Incomplete captures are refused before offline import admits a run. Complete
+current-format historical evidence remains importable for inspection only;
+its import does not authorize live execution or resume.
+
+### Retained configuration references
+
+New managed preparations keep the Weave composition/authorship definition in
+`config/composition_manifest.json`. The matching `config_provenance.metadata`
+copy in `run.json` is replaced by `metadata_ref`, a schema-1 `ResourceRef` with
+resource type `loom.composition_manifest`, JSON codec, SHA-256 checksum of the
+complete retained wrapper bytes, pointer `/composition_manifest/metadata`, and the exact projected field names.
+Other provenance fields, authored sources, overlays, recipe facts, and scientific
+fingerprints retain their meaning. Unique metadata such as the Native invocation
+stays inline; only equal fields are projected from the composition owner.
+
+`LocalRunStore.read_run_document`, `read_run_user_metadata`, and
+`read_composition_manifest` return logical facts for both formats. Every
+referenced read checks the fixed run-local resource, wrapper schema, pointer and
+digest; missing or altered evidence fails without consulting project files.
+Offline evidence exports resolve this resource into their existing inline
+composition closure, so detached inspection and import need no original run or
+working directory. Corrupt referenced evidence makes the export incomplete.
+
+Protected `config/managed_local_runtime.json` schemas 5/6 additionally bind this
+composition reference into admitted execution intent (6 also binds project
+contracts). Schema 3/4 records remain readable and exact replay preserves all
+legacy bytes and modification times. New-format replay is equally read-only.
+Changing a retained definition, even alongside its display metadata reference,
+does not change the protected admitted intent and fails admission. Protected
+runtime records remain mode 0600 and separate from safe `runtime.json` display
+metadata; neither display metadata nor offline evidence can authorize execution.
+
+### Canonical preparation report closure
+
+Composition-bearing native preparation reports require
+`report_format: loom.preparation_report.v1`, independently of the child-binding
+`schema_version`. The existing report ArtifactRef still identifies the primary
+JSON. Its `composition` and optional `requested_composition` keep full
+`resolved`, `redacted`, and `recipe_manifest` values inline; `evidence_ref` is a
+Loom ResourceRef naming one contained sibling `report.composition.json`, with
+resource type `loom.preparation_composition`, codec `json.v1`, schema version 1,
+SHA-256 checksum, and metadata `{document_schema_version: 1, pointer:
+/compositions/<id>}`.
+
+The companion has `{schema: loom.preparation_composition.v1, schema_version: 1,
+compositions}`. Each addressed entry contains the complete manifest and
+provenance. Only completely equal requested/effective logical views share an
+entry. Manifest metadata owns equal common fields once; provenance's optional
+`metadata_ref: {pointer, fields}` projects exact present fields from that entry's
+`/compositions/<id>/manifest/metadata`. Inline and projected fields cannot overlap.
+Provenance-only invocation and differing metadata remain inline. No source facts,
+authorship, bindings, scientific contracts, or fingerprint inputs are removed.
+
+Use `loom.preparation.load_preparation_report(reference, report_path)` for
+complete logical inspection. Normal readers supply the original committed
+ArtifactRef and its validated published path after native child/worker authority
+joins; `LocalArtifactStore.local_path` also validates any shared publication
+closure. The SDK verifies primary bytes, format, regular contained companion,
+checksum, entry, and metadata projection, returning detached full manifest and
+provenance without imports or recomposition. Existing publication retains the
+whole stage artifact directory, including the companion, across cleanup, restart,
+replay and reuse. Missing or altered closure refuses publication or complete
+retained contract inspection even when inline checked payloads still parse.
+
+An offline archive can pass a verified contained copied primary path with the
+original ArtifactRef, preserving its sibling companion and publication receipt
+closure. This is inspection only and grants no live execution authority. Reports
+without this canonical format require new native preparation from available
+original inputs into a compatible destination; no inline fallback or conversion
+is supported. Action-verification-only reports retain their existing contract.
+
+Nonshared native preparation output transport uses private remote result version
+5 and the existing single declared `report` output. Its optional descriptor
+`preparation_report_transfer` header version 1 names exactly `primary` and
+`companion` members with contained distinct filenames, sizes, and SHA-256 digests.
+The transferred bytes concatenate the exact primary then companion; the generic
+descriptor digest/size bind that entire framing. Both lengths count toward the
+unchanged aggregate 64MiB limit and existing 32KiB chunk and control-manifest
+bounds. Versions 1–4 remain for ordinary, action-verification and shared-publication
+results; a marked descriptor cannot downgrade to primary-only success.
+
+The receiver validates complete framing and member identities, then the SDK-owned
+canonical binding, before publishing both files through the existing atomic tree
+publisher. Only the original primary ArtifactRef is restored: its primary
+checksum, JSON codec, metadata and semantic identity retain their meaning at the
+relocated publication URI. No JSON ArtifactRef points to framing bytes, and the
+transient header never enters artifact metadata or scientific archives. Existing
+assignment/fence/profile/invocation joins and acknowledgement/replay gates remain
+required. Same-host and ready-stage Slurm result helpers use this finite pair;
+shared publication keeps its complete member inventory and receipt without
+repacking. This transport contract adds no Slurm preparation-input capability or
+physical cluster qualification.
+
+Shared publication ceilings are admission policy, not a reason to rewrite a
+previous publication. A consumer root may admit recorded member, inventory-byte,
+and payload-byte budgets that are each no greater than its current ceilings.
+The original reference and receipt stay unchanged, and integrity verification
+continues under the original recorded limits. The same rule covers historical
+recovery predecessors and their supported cleanup. Frozen assignment requests
+retain their own publication limits and execution qualifications; raising policy
+does not migrate their identity or silently enlarge their bounds. Errors name
+the exceeded budget, its limit, and the observed lower bound.
+
+Recovery retention runs only after positive provider containment. If the exactly
+owned, unsealed recovery tree exceeds its immutable publication budget, the
+coordinator records a durable `seal_unavailable` outcome before finishing native
+assignment release. This releases its GPU reservation without claiming a sealed
+checkpoint, successful output or successful stage. Exact acknowledgement replay
+reuses that outcome; it does not repeatedly scan the oversized payload. Files
+remain untouched in their original recovery tree. Ownership, integrity and IO
+failures still block retention/release rather than becoming budget outcomes.
+
+A successor cannot use that unavailable attempt as recovery or silently restart
+from empty progress. Recovery cleanup preview reports
+`recovery_unavailable_budget_exceeded`, the original root/tree and budget reason,
+an unknown (`null`) retained byte count, and zero reclaimable bytes. The ordinary
+cleanup operation refuses it. Investigate and preserve these files separately;
+changing a current policy ceiling does not repair the frozen attempt's contract.
+
+After native worker containment, unusable primary or companion evidence fails
+preparation publication through the existing failed-result and assignment-release
+path. The operation settles as `preparation_child_failed`; the immutable worker
+result and checksum-bound source bytes remain diagnostic evidence. This differs
+from `invalid_preparation_report` when committed evidence is subsequently refused
+at coordinator inspection. Neither failure publishes the target run.
+
+
+Agent startup recovers an interrupted SQLite rollback journal under the native
+agent and supervisor ownership locks before inspecting pending profile promotion.
+This permits startup after a host reboot without deleting journals or changing
+retained identities. Recovery refuses an existing owner; unrelated SQLite errors
+remain failures. Read-only observation alone does not authorize recovery writes.

@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from urllib import error, request
 from urllib.parse import urlsplit
 
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,6 +32,7 @@ from loom.pipeline.stores.authority import (
     CancellationEpochRequest,
     CoordinatorAdmissionRequest,
     PreparedAttemptRequest,
+    PreparedBindingState,
 )
 from loom.pipeline.stores.coordinator_authority import (
     AuthenticatedCoordinatorAuthorityError,
@@ -50,6 +51,7 @@ from loom.authority.services import (
     AUTHORITY_PEER_CERTIFICATE_FINGERPRINT_STATE_KEY,
 )
 from loom.pipeline.stores.read_models import (
+    LifecycleReason,
     ReliabilityPolicyFact,
     ReliabilityPolicyScope,
 )
@@ -97,6 +99,11 @@ def _authority(tmp_path, *, workspace_id: str = "workspace-a"):
     return repository, factory(RUN_URI)
 
 
+class _AttemptBinding(TypedDict):
+    assignment_id: str
+    attempt_id: str
+
+
 def _prepared_request(revision) -> PreparedAttemptRequest:
     return PreparedAttemptRequest(
         operation_id="prepare-1",
@@ -110,6 +117,7 @@ def _prepared_request(revision) -> PreparedAttemptRequest:
         next_attempt=1,
         owner_id="coordinator-1",
         plan_fingerprint="plan-1",
+        input_bindings=(),
         bound_inputs={},
         upstream_commits={},
     )
@@ -180,6 +188,47 @@ def test_scoped_adapter_preserves_receipts_fences_outputs_and_reliability(
     assert authority.list_reliability_policy_facts(RUN_URI) == (fact,)
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "service"])
+def test_new_bind_requires_the_run_revision_that_allowed_sibling_work(tmp_path, backend):
+    from loom.pipeline.stores import path_to_run_uri
+    from loom.pipeline.stores.authority import PreparedAttemptBindRejected
+    from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
+
+    if backend == "sqlite":
+        uri = path_to_run_uri(tmp_path / "local")
+        authority = SQLitePerRunAuthorityStore()
+        revision = authority.create_run(uri)
+    else:
+        uri = RUN_URI
+        repository, authority = _authority(tmp_path)
+        revision = repository.admit_run(uri)
+    authority.bind_coordinator_admission(uri, CoordinatorAdmissionRequest(
+        operation_id="admit", coordinator_id="coordinator-1", run_uri=uri, intent_digest="intent",
+    ))
+    build = authority.ensure_prepared_attempt(uri, _prepared_request(revision)).attempt
+    peer = authority.ensure_prepared_attempt(uri, replace(
+        _prepared_request(build.revision), operation_id="prepare-peer", stage_name="peer",
+    )).attempt
+    selected = authority.open_run(uri)
+    binding = {"assignment_id": "peer-worker", "attempt_id": peer.attempt_id}
+    authority.bind_prepared_attempt(uri, **binding, expected_revision=selected.revision)
+    fence = authority.grant_prepared_attempt(uri, **binding)
+    failed = authority.record_managed_attempt_terminal(
+        uri, fence=fence, status=StageStatus.FAILED, reason=LifecycleReason("peer_failed"),
+    )
+    attempt = {"assignment_id": "build-worker", "attempt_id": build.attempt_id}
+    with pytest.raises(PreparedAttemptBindRejected, match="stale"):
+        authority.bind_prepared_attempt(uri, **attempt, expected_revision=selected.revision)
+    assert authority.read_prepared_binding(uri, **attempt).state is PreparedBindingState.ABSENT
+
+    # The peer's previously accepted operation replays after the same revision change.
+    authority.bind_prepared_attempt(uri, **binding, expected_revision=selected.revision)
+    assert authority.read_prepared_binding(uri, **binding).fence == fence
+    # A fresh continue-independent decision can authorize this still-pending attempt.
+    authority.bind_prepared_attempt(uri, **attempt, expected_revision=failed.revision)
+    assert authority.read_prepared_binding(uri, **attempt).state is PreparedBindingState.BOUND
+
+
 def test_scoped_adapter_rejects_workspace_and_changed_retry_payload(tmp_path) -> None:
     repository, authority = _authority(tmp_path, workspace_id="workspace-b")
     repository.admit_run(RUN_URI)
@@ -189,6 +238,8 @@ def test_scoped_adapter_rejects_workspace_and_changed_retry_payload(tmp_path) ->
         match="workspace conflicts",
     ):
         authority.open_run(RUN_URI)
+    with pytest.raises(AuthenticatedCoordinatorAuthorityError, match="workspace conflicts"):
+        authority.list_output_commits(RUN_URI)
 
     _repository, valid = _authority(tmp_path / "valid")
     valid_revision = _repository.admit_run(RUN_URI)
@@ -359,6 +410,11 @@ def test_live_mutual_tls_authority_rejects_a_different_same_ca_peer(
             ),
         )
         assert allowed.open_run(RUN_URI).run_uri == RUN_URI
+        prepared = allowed.ensure_prepared_attempt(RUN_URI, _prepared_request(allowed.open_run(RUN_URI).revision))
+        binding = _AttemptBinding(assignment_id="same-assignment", attempt_id=prepared.attempt.attempt_id)
+        allowed.bind_prepared_attempt(RUN_URI, **binding)
+        granted = allowed.grant_prepared_attempt(RUN_URI, **binding)
+        assert allowed.read_prepared_binding(RUN_URI, **binding).fence == granted
 
         other_factory = https_coordinator_authority_factory(
             endpoint,
@@ -382,6 +438,7 @@ def test_live_mutual_tls_authority_rejects_a_different_same_ca_peer(
             ),
         )
         assert other.open_run(other_run_uri).run_uri == other_run_uri
+        assert other.read_prepared_binding(other_run_uri, **binding).state is PreparedBindingState.ABSENT
         for authority, foreign_run in (
             (allowed_factory(other_run_uri), other_run_uri),
             (other_factory(RUN_URI), RUN_URI),
@@ -391,6 +448,8 @@ def test_live_mutual_tls_authority_rejects_a_different_same_ca_peer(
                 match="principal conflicts",
             ):
                 authority.open_run(foreign_run)
+            with pytest.raises(AuthenticatedCoordinatorAuthorityError, match="principal conflicts"):
+                authority.read_prepared_binding(foreign_run, **binding)
         with pytest.raises(
             AuthenticatedCoordinatorAuthorityError,
             match="principal conflicts",
@@ -420,7 +479,7 @@ def test_live_mutual_tls_authority_rejects_a_different_same_ca_peer(
             AuthenticatedCoordinatorAuthorityError,
             match="authority service is unavailable",
         ) as denied:
-            denied_factory(RUN_URI).open_run(RUN_URI)
+            denied_factory(RUN_URI).read_prepared_binding(RUN_URI, **binding)
         assert denied.value.code == "authority_client_unavailable"
 
         context = ssl.create_default_context(
@@ -497,6 +556,15 @@ def test_prepared_publication_replays_lost_reply_and_preserves_principal(
     authority.publish_prepared_run(RUN_URI, "checked-publication")
     prepared = authority.open_run(RUN_URI)
     assert prepared.status is RunStatus.PLANNED
+    assert authority.list_output_commits(RUN_URI) == ()
+    from loom.runs import SubmissionContext
+
+    context = SubmissionContext("launch reason", {"project": "invoice"}, {"revision": 3})
+    annotations = authority.initialize_run_annotations(RUN_URI, context, "submission", "coordinator")
+    assert authority.read_run_annotations(RUN_URI) == annotations
+    assert authority.initialize_run_annotations(RUN_URI, context, "submission", "coordinator") == annotations
+    assert authority.initialize_run_annotations(RUN_URI, SubmissionContext("later reason"), "later", "coordinator") == annotations
+    assert authority.open_run(RUN_URI).revision == prepared.revision
     authority.publish_prepared_run(RUN_URI, "checked-publication")
     assert authority.open_run(RUN_URI).revision == prepared.revision
     with pytest.raises(AuthenticatedCoordinatorAuthorityError):
@@ -679,11 +747,11 @@ def test_coordinator_observer_routes_preserve_identity_and_output_commit(tmp_pat
     assert authority.read_event_observer_links(RUN_URI) == ()
     failure = EventSinkFailureRecord.from_exception(
         sink_name="test.capture", event_reference=record.to_event_reference(),
-        exc=RuntimeError("synthetic callback failure"), failed_at=record.timestamp,
+        exc=RuntimeError("synthetic callback failure"), failed_at=record.occurred_at,
     )
     link = EventObserverLinkRecord(
         sink_name="test.capture", run_uri=RUN_URI,
-        event_reference=record.to_event_reference(), recorded_at=record.timestamp,
+        event_reference=record.to_event_reference(), recorded_at=record.occurred_at,
         external_ref=EventObserverExternalRef("test.message", {"message_id": "retained-1"}),
     )
     before_facts = authority.open_run(RUN_URI)
@@ -705,3 +773,261 @@ def test_coordinator_observer_routes_preserve_identity_and_output_commit(tmp_pat
     assert authority.open_run(RUN_URI).revision == revision_before_refusal
     assert authority.read_event_sink_failures(RUN_URI) == (failure,)
     assert authority.read_event_observer_links(RUN_URI) == (link,)
+
+
+@pytest.mark.parametrize("operation", ["mutate", "notes"])
+def test_annotation_routes_refuse_retired_import_fields_without_effects(tmp_path, operation):
+    repository, authority = _authority(tmp_path)
+    repository.admit_run(RUN_URI)
+    authority.bind_coordinator_admission(
+        RUN_URI,
+        CoordinatorAdmissionRequest(
+            operation_id="admit-annotations", coordinator_id="coordinator-1",
+            run_uri=RUN_URI, intent_digest="annotation-intent",
+        ),
+    )
+    before = authority.open_run(RUN_URI).to_dict()
+    body = (
+        {"principal": "caller", "mutation_id": "old-first-write", "operation": "patch_run_annotations",
+         "change": {"expected_revision": 0, "set_tags": {"new": "label"}}, "legacy_context": {"tags": {"old": "label"}},
+         "legacy_notes": ["old observation"]}
+        if operation == "mutate" else
+        {"limit": 50, "cursor": None, "legacy_notes": ["old observation"]}
+    )
+    from loom.pipeline.stores.coordinator_authority import COORDINATOR_AUTHORITY_ROUTE_PREFIX
+    from loom.pipeline.stores.authority_protocol import AuthorityProtocolErrorCategory
+
+    with pytest.raises(AuthenticatedCoordinatorAuthorityError) as error:
+        authority._call(f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/annotations/{operation}", RUN_URI, body=body)
+    assert error.value.category is AuthorityProtocolErrorCategory.VALIDATION
+    assert authority.read_run_annotations(RUN_URI) is None
+    assert authority.list_run_notes(RUN_URI).notes == ()
+    assert authority.open_run(RUN_URI).to_dict() == before
+
+
+@pytest.mark.parametrize("backend", ["embedded", "authenticated"])
+@pytest.mark.parametrize("grant_first", [False, True])
+def test_unstarted_failure_receipt_arbitrates_against_grant(
+    tmp_path, backend, grant_first
+):
+    from tests.integration.authority.test_action_result_binding import _consumer
+
+    uri, authority, _, _ = _consumer(tmp_path, backend)
+    prepared = authority.ensure_prepared_attempt(
+        uri, _prepared_request(authority.open_run(uri).revision)
+    )
+    binding = _AttemptBinding(assignment_id="assignment-1", attempt_id=prepared.attempt.attempt_id)
+    before = authority.open_run(uri)
+    assert (
+        authority.read_prepared_binding(uri, **binding).state
+        is PreparedBindingState.ABSENT
+    )
+    # The same prepared attempt can be offered again after a declined assignment.
+    declined: _AttemptBinding = {**binding, "assignment_id": "declined"}
+    authority.bind_prepared_attempt(uri, **declined)
+    authority.unbind_prepared_attempt(uri, **declined)
+    authority.bind_prepared_attempt(uri, **binding)
+    assert (
+        authority.read_prepared_binding(uri, **binding).state
+        is PreparedBindingState.BOUND
+    )
+    assert authority.open_run(uri) == before
+    reason = LifecycleReason(
+        code="worker.slurm_bootstrap_failed", detail={"job_id": "1200"}
+    )
+    with pytest.raises(ValueError, match="conflicts") as err:
+        authority.read_prepared_binding(
+            uri, assignment_id="assignment-1", attempt_id="another"
+        )
+    if backend == "authenticated":
+        from loom.pipeline.stores.authority_protocol import (
+            AuthorityProtocolErrorCategory,
+        )
+
+        assert isinstance(err.value, AuthenticatedCoordinatorAuthorityError)
+        assert err.value.category is AuthorityProtocolErrorCategory.CONFLICT
+    if grant_first:
+        fence = authority.grant_prepared_attempt(uri, **binding)
+        granted = authority.open_run(uri)
+        assert authority.read_prepared_binding(uri, **binding).fence == fence
+        assert not authority.fail_prepared_attempt(uri, **binding, reason=reason)
+        assert authority.grant_prepared_attempt(uri, **binding) == fence
+        assert authority.open_run(uri) == granted
+        authority.confirm_execution_started(uri, fence=fence)
+        assert authority.read_prepared_binding(uri, **binding).fence == fence
+        authority.record_managed_attempt_terminal(
+            uri, fence=fence, status=StageStatus.FAILED, reason=reason
+        )
+        assert authority.read_prepared_binding(uri, **binding).fence == fence
+    else:
+        assert authority.fail_prepared_attempt(uri, **binding, reason=reason)
+        failed = authority.open_run(uri)
+        observation = authority.read_prepared_binding(uri, **binding)
+        assert (
+            observation.state is PreparedBindingState.FAILED
+            and observation.reason == reason
+        )
+        assert authority.fail_prepared_attempt(uri, **binding, reason=reason)
+        assert not authority.fail_prepared_attempt(
+            uri, **binding, reason=replace(reason, detail={"job_id": "2"})
+        )
+        with pytest.raises(ValueError, match="conflicts"):
+            authority.fail_prepared_attempt(
+                uri, assignment_id="assignment-1", attempt_id="another", reason=reason
+            )
+        authority.unbind_prepared_attempt(uri, **binding)
+        with pytest.raises(ValueError, match="not bound"):
+            authority.grant_prepared_attempt(uri, **binding)
+        assert authority.open_run(uri) == failed
+    assert (
+        authority.read_prepared_binding(uri, **declined).state
+        is PreparedBindingState.UNBOUND
+    )
+    assert not authority.fail_prepared_attempt(uri, **declined, reason=reason)
+
+
+def test_https_qualification_requires_binding_reads_only_for_slurm(
+    tmp_path, monkeypatch
+):
+    from loom.pipeline.stores import coordinator_authority
+    from loom.queue.deployment import load_coordinator_service_config
+    from loom.queue.errors import QueueConfigError
+    from tests.unit.loom.queue.test_deployment import (
+        _coordinator_config,
+        _write_protected,
+    )
+    from loom.pipeline.stores.authority_protocol import AuthorityProtocolReadiness
+    from loom.pipeline.stores.capabilities import (
+        BackendCapability,
+        BackendCapabilityRecord,
+        BackendCapabilitySet,
+        CapabilityScope,
+    )
+
+    # The prior version already advertised fencing support, without the receipt operation.
+    previous = AuthorityProtocolReadiness(
+        workspace_id="workspace-a",
+        service_generation="service-1",
+        capabilities=BackendCapabilitySet(
+            "service",
+            (
+                BackendCapabilityRecord(
+                    BackendCapability.FENCING_TOKENS, CapabilityScope.PER_RUN
+                ),
+            ),
+        ),
+    )
+
+    class PreviousService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, url, timeout):
+            assert url == "https://authority.test/ready"
+            return previous.to_dict()
+
+    monkeypatch.setattr(
+        coordinator_authority, "_MutualTlsJsonTransport", PreviousService
+    )
+    pem = tmp_path / "credential"
+    pem.touch()
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["authority"] = {
+        "kind": "https",
+        "url": "https://authority.test",
+        "service_id": "svc",
+        "workspace_id": "workspace-a",
+        "tls": {"ca": str(pem), "certificate": str(pem), "private_key": str(pem)},
+    }
+    resident = load_coordinator_service_config(_write_protected(source, payload))
+    assert resident.daemon.coordinator_authority_factory is not None
+
+    payload["slurm_profiles"] = [
+        {
+            "_target_": "tests.integration.queue.test_slurm_ready_stage._profile",
+            "runner": {
+                "_target_": "loom.pipeline.executors.slurm.FakeSlurmCommandRunner"
+            },
+        }
+    ]
+    with pytest.raises(QueueConfigError, match="upgrade the authority service"):
+        load_coordinator_service_config(_write_protected(source, payload))
+
+
+@pytest.mark.parametrize("backend", ["embedded", "authenticated"])
+def test_accounting_failure_recovers_from_existing_unbind_and_attempt_rows(
+    tmp_path, backend
+):
+    import sqlite3
+    from tests.integration.authority.test_action_result_binding import _consumer
+
+    uri, authority, database, _ = _consumer(tmp_path, backend)
+    prepared = authority.ensure_prepared_attempt(
+        uri, _prepared_request(authority.open_run(uri).revision)
+    )
+    attempt = prepared.attempt.attempt_id
+    declined = _AttemptBinding(assignment_id="declined", attempt_id=attempt)
+    ended = _AttemptBinding(assignment_id="job-owner", attempt_id=attempt)
+    authority.bind_prepared_attempt(uri, **declined)
+    authority.unbind_prepared_attempt(uri, **declined)
+    authority.bind_prepared_attempt(uri, **ended)
+    reason = LifecycleReason(
+        code="worker.slurm_bootstrap_failed",
+        detail={"assignment_id": "job-owner", "scheduler_state": "FAILED"},
+    )
+    assert authority.fail_prepared_attempt(uri, **ended, reason=reason)
+    # Keep the durable representation read by already-installed authority backends.
+    with sqlite3.connect(database) as conn:
+        assert (
+            conn.execute(
+                "SELECT assignment_id FROM managed_attempt_bindings"
+            ).fetchall()
+            == []
+        )
+        assert set(
+            conn.execute(
+                "SELECT assignment_id, attempt_id FROM managed_attempt_unbind_receipts"
+            )
+        ) == {
+            ("declined", attempt),
+            ("job-owner", attempt),
+        }
+    assert authority.read_prepared_binding(uri, **ended).reason == reason
+    assert (
+        authority.read_prepared_binding(uri, **declined).state
+        is PreparedBindingState.UNBOUND
+    )
+    assert authority.fail_prepared_attempt(uri, **ended, reason=reason)
+    assert not authority.fail_prepared_attempt(uri, **declined, reason=reason)
+
+
+@pytest.mark.parametrize("backend", ["embedded", "authenticated"])
+def test_ambiguous_legacy_failure_preserves_plain_unbind_replay(tmp_path, backend):
+    import sqlite3
+    from tests.integration.authority.test_action_result_binding import _consumer
+
+    uri, authority, database, _ = _consumer(tmp_path, backend)
+    prepared = authority.ensure_prepared_attempt(
+        uri, _prepared_request(authority.open_run(uri).revision)
+    )
+    attempt = prepared.attempt.attempt_id
+    declined = _AttemptBinding(assignment_id="declined", attempt_id=attempt)
+    ended = _AttemptBinding(assignment_id="ended", attempt_id=attempt)
+    authority.bind_prepared_attempt(uri, **declined)
+    authority.unbind_prepared_attempt(uri, **declined)
+    authority.bind_prepared_attempt(uri, **ended)
+    reason = LifecycleReason(code="custom.pre_start_failure")
+    assert authority.fail_prepared_attempt(uri, **ended, reason=reason)
+    # Earlier authority releases deleted the binding for every failure, including
+    # opaque custom reasons. Both remaining tombstones then look identical.
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "DELETE FROM managed_attempt_bindings WHERE assignment_id = 'ended'"
+        )
+    for binding in (declined, ended):
+        authority.unbind_prepared_attempt(uri, **binding)
+        with pytest.raises(ValueError, match="ambiguous assignment receipts"):
+            authority.read_prepared_binding(uri, **binding)
+        with pytest.raises(ValueError, match="ambiguous assignment receipts"):
+            authority.fail_prepared_attempt(uri, **binding, reason=reason)

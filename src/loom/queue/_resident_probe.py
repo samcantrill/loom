@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import subprocess
 import tempfile
 from time import monotonic, sleep
@@ -19,6 +20,7 @@ from ._process_group import OwnedProcessGroup, require_group_wait_support
 
 if TYPE_CHECKING:
     from ._agent_process_supervisor import ResidentWorkerLaunchProfile
+    from .preparation import PreparationChildInput
 
 
 _MAX_OUTPUT_BYTES = 64 * 1024
@@ -41,11 +43,17 @@ def run_resident_probe(
     *,
     timeout_seconds: float,
     device_environment: Mapping[str, str] | None = None,
+    runtime: Mapping[str, PlainData] | None = None,
+    preparation: PreparationChildInput | None = None,
+    _verified_image=None,
 ) -> ResidentProbeResult:
     """Run a fixed Python probe in the worker environment and contain its tree.
 
     The caller owns the meaning of its fixed script and mapping payload.  This
-    helper owns only bounded process IO and descendant containment.
+    helper owns only bounded process IO and descendant containment. An owned
+    resource probe supplies its acquired resource intent through ``runtime``;
+    software-readiness callers leave it absent. Preparation probes select the
+    same captured input and read-only shared namespace as preparation workers.
     """
     if not isinstance(script, str) or not script:
         raise ValueError("resident probe script is invalid")
@@ -68,21 +76,27 @@ def run_resident_probe(
     ):
         raise ValueError("resident probe device environment is invalid")
 
+    try:
+        temporary_root = _probe_temporary_root(profile)
+    except (OSError, ValueError):
+        return ResidentProbeResult(None, "resident probe scratch creation failed", True)
     if profile.container is not None:
         return _container_probe(
-            profile, script, request, float(timeout_seconds), device_environment
+            profile, script, request, float(timeout_seconds), device_environment, runtime, preparation,
+            temporary_root, _verified_image,
         )
 
     try:
-        temporary = tempfile.TemporaryDirectory(prefix="loom-resident-probe-")
+        scratch = tempfile.mkdtemp(prefix="loom-resident-probe-", dir=temporary_root)
     except OSError:
         return ResidentProbeResult(None, "resident probe scratch creation failed", True)
     result: ResidentProbeResult | None = None
     try:
-        with temporary as scratch:
-            result = _run_probe_process(
-                profile, script, request, timeout_seconds, device_environment, scratch
-            )
+        result = _run_probe_process(
+            profile, script, request, timeout_seconds, device_environment, scratch
+        )
+        if result.contained:
+            shutil.rmtree(scratch)
     except OSError:
         return ResidentProbeResult(
             None,
@@ -90,6 +104,27 @@ def run_resident_probe(
             False if result is None else result.contained,
         )
     return result
+
+
+def _probe_temporary_root(profile: ResidentWorkerLaunchProfile) -> Path | None:
+    """Select host scratch without interpreting container TMPDIR as a host path."""
+    selected = os.environ.get("TMPDIR")
+    if profile.container is None:
+        selected = profile.environment.get("TMPDIR", selected)
+    elif profile.temporary_mounts:
+        from loom.pipeline.executors.containers import ContainerMount, parse_container_options
+
+        mounts = cast(tuple[ContainerMount, ...], parse_container_options(profile.container["container"]).mounts)
+        selected = next(mount.source for mount in mounts if mount.target == profile.temporary_mounts[0])
+    if selected is None:
+        return None  # Unselected deployments retain platform temporary defaults.
+    path = Path(selected)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("probe temporary root must be absolute without '..'")
+    path = path.resolve(strict=True)
+    if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+        raise ValueError("probe temporary root must be an existing writable directory")
+    return path
 
 
 def _run_probe_process(
@@ -109,6 +144,8 @@ def _run_probe_process(
         {
             "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": scratch,
+            "TMP": scratch,
+            "TEMP": scratch,
             "XDG_CACHE_HOME": scratch,
             "XDG_CONFIG_HOME": scratch,
             "CUDA_VISIBLE_DEVICES": "",
@@ -251,51 +288,97 @@ def _drain_and_contain(
     )
 
 
-def _container_probe(profile, script, request, timeout_seconds, device_environment):
+def _container_probe(profile, script, request, timeout_seconds, device_environment, runtime, preparation, temporary_root, image_paths=None):
     """Use the same daemon evidence owner for installed-environment probes.
 
     Unknown Docker effects retain scratch and evidence for operator recovery; they
     never qualify an installation or cause an unsafe automatic cleanup.
     """
     import hashlib
-    import shutil
     import sqlite3
+    from loom.pipeline.errors import RuntimeResourceError
     from ._container_worker import build_container_worker
     from ._docker_worker import DockerWorker
     from ._managed_local import _worker_environment
 
-    scratch = Path(tempfile.mkdtemp(prefix="loom-resident-probe-"))
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="loom-resident-probe-", dir=temporary_root))
+    except OSError:
+        return ResidentProbeResult(None, "resident probe scratch creation failed", True)
     workspace = scratch / "assignments" / "probe"
     workspace.mkdir(parents=True)
     output = workspace / "probe.json"
     binding = profile.container
     assert binding is not None
-    wrapper = (
-        "import sys, json; from pathlib import Path; "
-        "sys.stdout = Path(sys.argv.pop(1)).open('w'); "
-        "exec(json.loads(sys.argv.pop(1)))"
-    )
+    # The timestamp is diagnostic only. Record it inside the real guest before
+    # evaluating the selected workload so probe runtime is a separate quantity.
+    wrapper = """import json, sys, time
+from pathlib import Path
+output = Path(sys.argv.pop(1))
+sys.stdout = output.open("w")
+try:
+    output.with_suffix(".started").write_text(str(time.monotonic()))
+except OSError:
+    pass
+exec(json.loads(sys.argv.pop(1)))
+"""
+    from contextlib import ExitStack
+    from ._phase_timing import log_phases, observe_phases, phase
+    from ._submitted_image_launch import image_for_launch, physical_command
+    inputs = ExitStack()
     environment = _worker_environment(profile, workspace, (), {})
     environment.update(device_environment or {})
     try:
+        if profile.temporary_mounts:
+            from loom.pipeline.executors.containers import ContainerMount, parse_container_options
+
+            container = parse_container_options(binding["container"])
+            mounts = []
+            for index, mount in enumerate(cast(tuple[ContainerMount, ...], container.mounts)):
+                if mount.target in profile.temporary_mounts:
+                    temporary = scratch / ("mount-" + str(index))
+                    temporary.mkdir(mode=0o700)
+                    mount = ContainerMount(source=str(temporary), target=mount.target, mode=mount.mode)
+                mounts.append(mount)
+            # Probes have no assignment journal. Their existing containment
+            # owner retains/removes this entire scratch tree, including mounts.
+            binding = {**binding, "container": replace(container, mounts=tuple(mounts)).to_dict()}
+            profile = replace(profile, container=binding, temporary_mounts=())
+        if profile.submitted_execution is not None and image_paths is None:
+            with observe_phases(log_phases):
+                image_paths = inputs.enter_context(image_for_launch(
+                    profile.submitted_execution.image, profile.shared_roots, scratch.name,
+                ))
         command = build_container_worker(
             profile,
             workspace=workspace,
             environment=environment,
+            runtime=runtime,
+            shared_scope=None if preparation is None else preparation.shared_scope,
+            shared_snapshot=None if preparation is None else preparation.input_receipt,
+            preparation_only=preparation is not None,
             worker=(
                 str(binding["python_executable"]),
                 "-c",
-                wrapper,
+                f"exec({wrapper!r})",
                 str(output),
                 json.dumps(script),
                 json.dumps(request, sort_keys=True, separators=(",", ":")),
             ),
         )
-    except (ValueError, OSError):
+        if image_paths is not None:
+            from loom.pipeline.executors.apptainer.commands import ApptainerExecCommand
+            command = physical_command(cast(ApptainerExecCommand, command), image_paths)
+    except (ValueError, OSError, RuntimeResourceError):
+        inputs.close()
         shutil.rmtree(scratch)
         return ResidentProbeResult(
             None, "installed container probe command is invalid", True
         )
+    except BaseException:
+        inputs.close()
+        shutil.rmtree(scratch)
+        raise
     contained = False
     succeeded = False
     try:
@@ -328,9 +411,23 @@ def _container_probe(profile, script, request, timeout_seconds, device_environme
                 SubprocessApptainerExecRunner,
             )
 
-            result = SubprocessApptainerExecRunner().run(
-                cast(ApptainerExecCommand, command), timeout_seconds=timeout_seconds
-            )
+            start = monotonic()
+            with observe_phases(log_phases), phase("container_probe_exec", operation_id=scratch.name) as timing:
+                result = SubprocessApptainerExecRunner().run(
+                    cast(ApptainerExecCommand, command), timeout_seconds=timeout_seconds,
+                    host_environment={
+                        **os.environ,
+                        **dict.fromkeys(("TMPDIR", "TMP", "TEMP", "APPTAINER_TMPDIR", "SINGULARITY_TMPDIR"), str(scratch)),
+                    },
+                )
+                try:
+                    stamp = output.with_suffix(".started")
+                    if stamp.is_file() and stamp.stat().st_size <= 64:
+                        elapsed = float(stamp.read_text()) - start
+                        if 0 <= elapsed <= monotonic() - start:
+                            timing["seconds_to_first_guest_work"] = elapsed
+                except (ValueError, OSError):
+                    pass
             # The built-in timeout runner owns the qualified namespace barrier.
             contained = result.error is None
             succeeded = contained and result.returncode == 0 and not result.timed_out
@@ -355,5 +452,6 @@ def _container_probe(profile, script, request, timeout_seconds, device_environme
             True,
         )
     finally:
+        inputs.close()
         if contained:
             shutil.rmtree(scratch)

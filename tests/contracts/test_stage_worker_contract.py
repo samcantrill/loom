@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import pytest
 
 from loom.pipeline import PipelineSpec, ProcessContainmentOwner
 from loom.pipeline.execution import (
@@ -12,12 +13,13 @@ from loom.pipeline.execution.stage_worker import execute_resident_stage_worker_r
 from loom.pipeline.execution.models import StageWorkerRequest
 from loom.pipeline.planning import plan_pipeline
 from loom.pipeline.runtime import ResolvedStageRuntimeOptions
-from loom.pipeline.status import StageStatus
+from loom.pipeline.status import RunStatus, StageStatus
 from loom.pipeline.stores import LocalArtifactStore, LocalRunStore, path_to_run_uri
 
 
+@pytest.mark.parametrize("target", ["JsonProducerStage", "ConfigurationOrderStage"])
 def test_resident_worker_returns_outputs_without_finalizing_canonical_state(
-    tmp_path: Path,
+    tmp_path: Path, target: str,
 ) -> None:
     store = LocalRunStore(tmp_path / "runs")
     run_uri = path_to_run_uri(tmp_path / "runs" / "run1")
@@ -29,7 +31,13 @@ def test_resident_worker_returns_outputs_without_finalizing_canonical_state(
                 {
                     "name": "build",
                     "factory": {
-                        "_target_": "tests.support.pipeline_execution_stages.JsonProducerStage"
+                        "_target_": "tests.support.pipeline_execution_stages." + target,
+                        "init": {"parts": {"reconstruction": {}, "detrending": {}}}
+                        if target == "ConfigurationOrderStage" else {},
+                    },
+                    "config": {
+                        "parts": {"reconstruction": {}, "detrending": {}},
+                        "sequence": ["z", "a", "z"],
                     },
                     "outputs": {
                         "data": {"artifact_type": "json", "codec_key": "json.v1"}
@@ -41,12 +49,20 @@ def test_resident_worker_returns_outputs_without_finalizing_canonical_state(
     plan = plan_pipeline(
         spec,
         run_uri=run_uri,
-        run_store=store,
+        stage_state=store,
+        artifact_index=store,
+        plans=store,
         artifact_store=LocalArtifactStore(store.local_artifact_root(run_uri)),
         persist=True,
     )
     prepare_stage_attempt(
-        run_store=store,
+        stage_state=store,
+        stage_workspaces=store,
+        local_paths=store,
+        reliability=store,
+        prepared_runs=store,
+        config=store,
+        run_status=RunStatus.RUNNING,
         run_uri=run_uri,
         stage=spec.get_stage("build"),
         stage_plan=plan.ordered_stage_plans[0],

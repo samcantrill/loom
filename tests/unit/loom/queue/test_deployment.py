@@ -38,7 +38,9 @@ from loom.queue.gpu.occupancy import (
 )
 from loom.queue.preflight import run_role_preflight
 from loom.pipeline.executors.slurm import FakeSlurmCommandRunner
-from loom.pipeline.executors.slurm.ready_stage import SlurmJobPrivateFileProvider
+from loom.pipeline.executors.slurm.ready_stage import SlurmJobPrivateFileProvider, SlurmReadyStageProfile
+from loom.pipeline.executors.slurm.trusted_user import SlurmUserPrivateFileProvider
+from loom.queue._preparation_policy import PreparationProfile
 from tests.support.stage29_composition import (
     ConfiguredCpuProvider,
     ResidentProviderFactory,
@@ -46,6 +48,248 @@ from tests.support.stage29_composition import (
 
 
 pytestmark = pytest.mark.unit
+
+
+def test_role_preflight_reports_slurm_result_reservation_capacity(tmp_path):
+    from dataclasses import replace
+    from loom.queue.preflight import check_loaded_agent
+    from tests.unit.loom.queue.test_agent_slurm import _profile
+
+    service = load_outbound_agent_service_config(_agent_config(tmp_path))
+    profile = _profile(FakeSlurmCommandRunner(), tmp_path, retention_bytes=2 * 1024**3)
+    selected = replace(service, client=replace(service.client, slurm_profiles=(profile,)))
+    report = check_loaded_agent(selected)
+    check = next(item for item in report.checks if item.check_id == "resources.slurm_result_transport.0")
+    assert check.status == "PASS"
+    assert check.details["evidence"] == {
+        "profile_id": profile.profile_id,
+        "capacity_bytes": 2 * 1024**3,
+        "reservation_bytes_per_attempt": 65 * 1024**2,
+        "maximum_outstanding_reservations": 31,
+    }
+
+
+def _rollback_storage():
+    import socket
+    return {"owner_host": socket.gethostname(), "sqlite": {
+        "journal_mode": "delete", "synchronous": "extra", "busy_timeout_ms": 1234,
+    }, "durable_files": "strict"}
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_explicit_storage_binds_role_and_reaches_coordinator_databases(tmp_path, colocated):
+    from loom.queue.deployment import inspect_role_declaration
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    if not colocated:
+        payload["local_agent"] = None
+    authority = tmp_path / "authority"
+    authority.mkdir(mode=0o700)
+    payload["authority"] = {"kind": "embedded", "state_root": str(authority)}
+    _write_protected(source, payload)
+    legacy = load_coordinator_service_config(source)
+    payload["storage"] = _rollback_storage()
+    _write_protected(source, payload)
+    service = load_coordinator_service_config(source)
+    assert service.immutable_fingerprint != legacy.immutable_fingerprint
+    assert service.active_fingerprint == legacy.active_fingerprint
+    assert inspect_role_declaration(source, role="coordinator") is not None
+    LocalDaemon.initialize_deployment(service.daemon)
+    paths = [service.daemon.control_database, service.daemon.execution_database]
+    if colocated:
+        assert service.daemon.agent_root is not None
+        paths.extend([
+            service.daemon.agent_root / "control.sqlite", service.daemon.agent_journal,
+            service.daemon.agent_root / "supervisor/supervisor.sqlite",
+        ])
+    for path in paths:
+        with service.daemon.connect_database(path) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+        assert not Path(str(path) + "-wal").exists()
+    if colocated:
+        # Physical resident launch remains separate; initialization is process-free.
+        return
+    daemon = LocalDaemon(service.daemon)
+    daemon.start()
+    try:
+        assert daemon.status().coordinator_id
+    finally:
+        daemon.stop()
+
+
+def test_outbound_storage_reaches_control_execution_and_supervisor(tmp_path):
+    from loom.queue._agent_process_supervisor import _service_configuration
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    legacy = load_outbound_agent_service_config(source)
+    payload["storage"] = _rollback_storage()
+    _write_protected(source, payload)
+    service = load_outbound_agent_service_config(source)
+    assert service.immutable_fingerprint != legacy.immutable_fingerprint
+    assert service.active_fingerprint == legacy.active_fingerprint
+    LocalDaemonAgentHttpClient.initialize_agent_root(service.client)
+    root = service.client.agent_root
+    assert root is not None
+    for name in ("control.sqlite", "journal.sqlite", "supervisor/supervisor.sqlite"):
+        with service.client.connect_database(root / name) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+    assert _service_configuration(root / "supervisor").storage == service.client.storage
+    client = _open_outbound_agent(service.client)
+    try:
+        client.shutdown_clean()
+    finally:
+        client.close()
+
+
+def test_storage_owner_mismatch_refuses_before_creating_state(tmp_path):
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    authority = tmp_path / "authority"
+    authority.mkdir(mode=0o700)
+    payload["authority"] = {"kind": "embedded", "state_root": str(authority)}
+    payload["storage"] = {**_rollback_storage(), "owner_host": "a-different-host"}
+    _write_protected(source, payload)
+    service = load_coordinator_service_config(source)
+    with pytest.raises(QueueServiceError, match="different physical owner"):
+        LocalDaemon.initialize_deployment(service.daemon)
+    assert service.daemon.deployment_root is not None
+    assert not service.daemon.deployment_root.exists()
+
+
+def test_foreground_service_lifetime_uses_storage_policy(tmp_path_factory, monkeypatch):
+    from threading import Event
+    from loom.queue import _service_lifetime
+    from loom.service_runtime import serve_coordinator
+
+    tmp_path = tmp_path_factory.mktemp("ss")
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    authority = tmp_path / "authority"
+    authority.mkdir(mode=0o700)
+    payload["authority"] = {"kind": "embedded", "state_root": str(authority)}
+    payload["storage"] = _rollback_storage()
+    _write_protected(source, payload)
+    service = load_coordinator_service_config(source)
+    LocalDaemon.initialize_deployment(service.daemon)
+    original = _service_lifetime.connect_existing
+    opened = []
+
+    def observed(path, **options):
+        conn = original(path, **options)
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+        opened.append(path)
+        return conn
+
+    monkeypatch.setattr(_service_lifetime, "connect_existing", observed)
+    # Idle run lifetime covers startup, retained lifetime and clean exit writes.
+    serve_coordinator(service, stop=Event(), lifetime="run")
+    assert opened == [service.daemon.control_database] * 3
+    with service.daemon.connect_database(service.daemon.control_database) as conn:
+        metadata = dict(conn.execute("SELECT key,value FROM root_metadata"))
+    assert metadata["service_lifetime"] == "run"
+    assert json.loads(metadata["service_process"])["stopped"] is True
+
+
+@pytest.mark.parametrize("operation", ("process", "lifetime"))
+def test_storage_lifetime_write_never_recreates_missing_database(tmp_path, operation):
+    import sqlite3
+    from loom._sqlite_policy import SQLitePolicy
+    from loom.queue._service_lifetime import record_process, retained_lifetime
+
+    policy = SQLitePolicy("delete", "extra")
+    with pytest.raises(sqlite3.OperationalError):
+        if operation == "process":
+            record_process(tmp_path, stopped=False, sqlite_policy=policy)
+        else:
+            retained_lifetime(tmp_path, "run", sqlite_policy=policy)
+    assert not (tmp_path / "control.sqlite").exists()
+
+
+@pytest.mark.parametrize("field,value", [("busy_timeout_ms", True), ("journal_mode", "off")])
+def test_storage_declaration_rejects_unsupported_values(tmp_path, field, value):
+    from loom.queue.deployment import inspect_role_declaration
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["storage"] = _rollback_storage()
+    payload["storage"]["sqlite"][field] = value
+    _write_protected(source, payload)
+    for read in (load_coordinator_service_config, lambda path: inspect_role_declaration(path, role="coordinator")):
+        with pytest.raises(QueueConfigError):
+            read(source)
+
+
+def test_recovery_retry_is_redacted_rate_limited_and_resets_on_progress(monkeypatch, caplog):
+    from loom.queue._recovery_retry import _RecoveryRetry
+    from loom.queue._agent_process_supervisor import _SupervisorCommunicationError
+
+    clock = [0.0]
+    monkeypatch.setattr("loom.queue._recovery_retry.monotonic", lambda: clock[0])
+    monkeypatch.setattr("loom.queue._recovery_retry.uniform", lambda low, high: high)
+    retry = _RecoveryRetry()
+    error = _SupervisorCommunicationError(possibly_dispatched=True)
+    error.__cause__ = TimeoutError("do not disclose /private/input or a credential")
+    error.__dict__["_agent_external_step"] = "query_wait"
+    context = dict(assignment_id="assignment-A", operation_id="launch-A", state="process_started")
+    assert [retry.failed(error, **context) for _ in range(4)] == [0.1, 0.2, 0.4, 0.8]
+    assert len(caplog.records) == 1
+    payload = json.loads(caplog.records[0].message.split(": ", 1)[1])
+    assert payload == {"assignment_id": "assignment-A", "operation_id": "launch-A",
+                       "step": "query_wait", "cause_type": "TimeoutError",
+                       "possibly_dispatched": True, "retry_count": 1,
+                       "retry_delay_seconds": 0.1, "next_retry_monotonic": 0.1}
+    assert "/private" not in caplog.text and "credential" not in caplog.text
+    clock[0] = 30
+    assert retry.failed(error, **context) == 1.6
+    assert len(caplog.records) == 2
+    context["state"] = "result_durable"
+    assert retry.failed(error, **context) == 0.1
+    assert error.possibly_dispatched is True
+
+
+def test_recovery_retry_is_bounded_independent_and_reset_only_by_owner_progress(monkeypatch):
+    from loom.queue._recovery_retry import _RecoveryRetry
+
+    clock = [0.0]
+    monkeypatch.setattr("loom.queue._recovery_retry.monotonic", lambda: clock[0])
+    retry, peer = _RecoveryRetry(), _RecoveryRetry()
+    progress = ("process_started", "original-fence")
+    for attempt in range(12):
+        delay = retry.failed(TimeoutError(), assignment_id="A", operation_id="launch-A", state=progress)
+        ceiling = min(5.0, 0.1 * 2 ** attempt)
+        assert 0.8 * ceiling <= delay <= ceiling
+        assert not retry.ready(progress)
+        assert peer.ready(progress)
+        clock[0] = retry.retry_at
+        assert retry.ready(progress)
+    assert retry.attempts == 12
+    assert retry.ready(("result_durable", "original-fence"))
+    assert retry.attempts == 0
+
+
+def test_external_failure_keeps_its_step_without_changing_the_exception():
+    from loom.queue._agent_progress import _cooperative, _external
+
+    failure = TimeoutError("private transport context")
+
+    def query_wait():
+        raise failure
+
+    @_cooperative
+    def progress():
+        return (yield from _external("bulk", query_wait))
+
+    with pytest.raises(TimeoutError) as caught:
+        progress()
+    assert caught.value is failure
+    assert failure.__dict__["_agent_external_step"] == "query_wait"
 
 
 def test_coordinator_config_is_protected_exact_and_path_bound(tmp_path: Path) -> None:
@@ -258,6 +502,11 @@ def test_local_readiness_reload_withholds_ready_work_until_compatible_restart(
         assert daemon.status().service_diagnostic == "resident_profile_unready"
         execution = daemon._execution
         assert execution is not None and execution.journal is not None
+        from time import monotonic, sleep
+        deadline = monotonic() + 5
+        while not execution.stage_work_store.ready_window() and monotonic() < deadline:
+            daemon.reconcile_once()
+            sleep(0.01)
         assert execution.stage_work_store.ready_window()
         assert (
             execution.coordinator.retained_assignments(
@@ -278,6 +527,12 @@ def test_local_readiness_reload_withholds_ready_work_until_compatible_restart(
         daemon.reconcile_once()
         execution = daemon._execution
         assert execution is not None
+        deadline = monotonic() + 5
+        while not execution.coordinator.retained_assignments(
+            agent_id=service.daemon.machine_id
+        ) and monotonic() < deadline:
+            daemon.reconcile_once()
+            sleep(0.01)
         assert execution.coordinator.retained_assignments(
             agent_id=service.daemon.machine_id
         )
@@ -583,7 +838,9 @@ def test_coordinator_publication_removes_failed_staging_root(
 ) -> None:
     service = load_coordinator_service_config(_coordinator_config(tmp_path))
 
-    def reject_agent_root(cls: type[LocalDaemon], _root: Path) -> None:
+    def reject_agent_root(
+        cls: type[LocalDaemon], _root: Path, *, storage: object = None,
+    ) -> None:
         raise QueueServiceError("injected agent-root failure")
 
     monkeypatch.setattr(
@@ -592,6 +849,7 @@ def test_coordinator_publication_removes_failed_staging_root(
     with pytest.raises(QueueServiceError, match="injected"):
         LocalDaemon.initialize_deployment(service.daemon)
 
+    assert service.daemon.deployment_root is not None
     assert service.daemon.deployment_root is not None
     assert not service.daemon.deployment_root.exists()
     assert not tuple(tmp_path.glob(".deployment.staging-*"))
@@ -620,6 +878,123 @@ def test_coordinator_publication_binds_startup_to_same_config(tmp_path: Path) ->
     binding.chmod(0o600)
     with pytest.raises(QueueServiceError, match="binding is invalid"):
         LocalDaemon(service.daemon).start()
+
+
+def test_pure_coordinator_shared_roots_reload_and_restart(tmp_path: Path) -> None:
+    from copy import deepcopy
+    from loom.queue import CoordinatorSchedulingReload, LocalDaemonPrincipal, LocalDaemonRole
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    payload["agent_policy"]["local_owner"] = {
+        "actions": ["scheduling_reload"], "agent_ids": [], "pools": []
+    }
+    _write_protected(source, payload)
+    original = load_coordinator_service_config(source)
+    LocalDaemon.initialize_deployment(original.daemon)
+    daemon = LocalDaemon(original.daemon, trusted_scheduling_loader=lambda:
+        load_coordinator_service_config(source, current=original).daemon)
+    started = daemon.start()
+    operator = daemon.operator_view(LocalDaemonPrincipal(
+        f"uid:{tmp_path.stat().st_uid}", LocalDaemonRole.OPERATOR))
+    root = tmp_path / "shared"
+    root.mkdir()
+    (root / "challenge").write_bytes(b"same shared bytes")
+    binding = {"host_path": str(root), "container_path": "/loom/runs", "access": "rw",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"same shared bytes").hexdigest()},
+        "publication": {"max_members": 10, "max_payload_bytes": 100000, "max_manifest_bytes": 10000}}
+    payload["shared_roots"] = {"runs": binding}
+    _write_protected(source, payload)
+    try:
+        qualified = load_coordinator_service_config(source)
+        assert qualified.immutable_fingerprint == original.immutable_fingerprint
+        assert qualified.active_fingerprint != original.active_fingerprint
+        applied = operator.reload_scheduling(CoordinatorSchedulingReload(
+            "add-shared-roots", started.scheduling_epoch, "enable shared fleet publication"))
+        assert applied["state"] == "applied", applied
+        assert daemon.config.coordinator_shared_roots["runs"] == binding
+        assert daemon.config.resident_worker_launch_profile is None
+        assert daemon.config.agent_root is None
+        retained_epoch = daemon.status().scheduling_epoch
+        for index, replacement in enumerate(({}, {"runs": {**binding, "host_path": "/proc/self/root" + str(root)}})):
+            payload["shared_roots"] = replacement
+            _write_protected(source, payload)
+            rejected = operator.reload_scheduling(CoordinatorSchedulingReload(
+                f"replace-shared-roots-{index}", retained_epoch, "changed mount"))
+            assert rejected["code"] == "reload_rejected", rejected
+            assert daemon.status().scheduling_epoch == retained_epoch
+            assert daemon.config.coordinator_shared_roots == qualified.daemon.coordinator_shared_roots
+        payload["shared_roots"] = {"runs": deepcopy(binding)}
+        payload["shared_roots"]["runs"]["challenge"]["sha256"] = "0" * 64
+        _write_protected(source, payload)
+        with pytest.raises(QueueServiceError, match="challenge bytes mismatch"):
+            load_coordinator_service_config(source)
+        payload["shared_roots"] = {"runs": binding}
+        _write_protected(source, payload)
+    finally:
+        daemon.stop()
+    restarted = LocalDaemon(load_coordinator_service_config(source).daemon)
+    try:
+        assert restarted.start().coordinator_id == started.coordinator_id
+        assert restarted.config.coordinator_shared_roots["runs"] == binding
+        assert not (tmp_path / "deployment/agent").exists()
+    finally:
+        restarted.stop()
+
+
+def test_coordinator_relocates_qualified_read_only_roots_only_during_settled_maintenance(tmp_path):
+    from loom.queue import CoordinatorSchedulingReload, LocalDaemonPrincipal, LocalDaemonRole
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    payload["agent_policy"]["local_owner"] = {
+        "actions": ["scheduling_reload", "maintenance"], "agent_ids": [], "pools": [],
+    }
+    original_path, stable_path = tmp_path / "development", tmp_path / "installed"
+    for path in (original_path, stable_path):
+        path.mkdir()
+        (path / "identity").write_bytes(b"same logical root")
+    binding = {
+        "host_path": str(original_path), "container_path": "/loom/project", "access": "ro",
+        "challenge": {"path": "identity", "sha256": hashlib.sha256(b"same logical root").hexdigest()},
+    }
+    payload["shared_roots"] = {"project": binding}
+    _write_protected(source, payload)
+    original = load_coordinator_service_config(source)
+    LocalDaemon.initialize_deployment(original.daemon)
+    daemon = LocalDaemon(original.daemon, trusted_scheduling_loader=lambda:
+        load_coordinator_service_config(source, current=original).daemon)
+    started = daemon.start()
+    operator = daemon.operator_view(LocalDaemonPrincipal(
+        f"uid:{tmp_path.stat().st_uid}", LocalDaemonRole.OPERATOR))
+    payload["shared_roots"] = {"project": {**binding, "host_path": str(stable_path)}}
+    _write_protected(source, payload)
+    try:
+        refused = operator.reload_scheduling(CoordinatorSchedulingReload(
+            "move-with-admission-open", started.scheduling_epoch, "relocate source"))
+        assert refused["code"] == "reload_rejected"
+        assert daemon.config.coordinator_shared_roots["project"] == binding
+        operator.maintenance({
+            "operation_id": "close-for-source", "maintenance_id": "source-upgrade",
+            "maintenance_intent_digest": "selected-source", "action": "close",
+            "expected_revision": 0, "check": None,
+        }, expected_coordinator_id=started.coordinator_id)
+        request = CoordinatorSchedulingReload(
+            "move-settled-source", started.scheduling_epoch, "relocate qualified source")
+        applied = operator.reload_scheduling(request)
+        assert applied["state"] == "applied"
+        assert daemon.config.coordinator_shared_roots["project"] == payload["shared_roots"]["project"]
+        assert operator.reload_scheduling(request) == applied
+    finally:
+        daemon.stop()
+    restarted = LocalDaemon(load_coordinator_service_config(source).daemon)
+    try:
+        assert restarted.start().coordinator_id == started.coordinator_id
+        assert restarted.config.coordinator_shared_roots["project"] == payload["shared_roots"]["project"]
+    finally:
+        restarted.stop()
 
 
 def test_pure_coordinator_initializes_and_waits_without_local_agent(
@@ -768,8 +1143,9 @@ def test_outbound_agent_publication_is_atomic_and_config_bound(
         _root: Path,
         *,
         configuration: object,
+        final_agent_root: Path | None = None,
     ) -> object:
-        del cls, configuration
+        del cls, configuration, final_agent_root
         raise AgentProcessSupervisorError("injected supervisor failure")
 
     with monkeypatch.context() as context:
@@ -819,7 +1195,11 @@ def test_cpu_only_agent_resources_skip_nvidia_discovery(tmp_path: Path) -> None:
     }
     source = _write_protected(source, payload)
 
-    service = load_outbound_agent_service_config(source)
+    class NoDiscovery:
+        def get_inventory(self) -> LocalGpuInventory:
+            pytest.fail("a CPU-only declaration must skip GPU discovery")
+
+    service = load_outbound_agent_service_config(source, _gpu_inventory_provider=NoDiscovery())
 
     assert service.client.resource_inventory is not None
     assert service.client.capacity_profile.cpu_capacity == 4
@@ -858,7 +1238,6 @@ def test_outbound_resource_identity_uses_effective_capacity_values(
 @pytest.mark.parametrize("selection,requires_reload", (("0", True), ("GPU-a", False)))
 def test_selected_gpu_restart_distinguishes_index_from_uuid(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     selection: str,
     requires_reload: bool,
 ) -> None:
@@ -868,9 +1247,11 @@ def test_selected_gpu_restart_distinguishes_index_from_uuid(
             LocalGpuDevice("GPU-b", "GPU-b", host_index=1, model="b", vram_bytes=1024),
         )
     )
-    monkeypatch.setattr(
-        NvidiaSmiGpuInventoryProvider, "discover", lambda _self: observed
-    )
+    class Inventory:
+        def get_inventory(self) -> LocalGpuInventory:
+            return observed
+
+    inventory = Inventory()
     source = _agent_config(tmp_path)
     payload = json.loads(source.read_text())
     payload["resources"] = {
@@ -879,7 +1260,7 @@ def test_selected_gpu_restart_distinguishes_index_from_uuid(
         "gpu": {"provider": "nvidia", "devices": selection},
     }
     _write_protected(source, payload)
-    first = load_outbound_agent_service_config(source)
+    first = load_outbound_agent_service_config(source, _gpu_inventory_provider=inventory)
     LocalDaemonAgentHttpClient.initialize_agent_root(first.client)
     client = _open_outbound_agent(first.client)
     try:
@@ -894,7 +1275,7 @@ def test_selected_gpu_restart_distinguishes_index_from_uuid(
             LocalGpuDevice("GPU-a", "GPU-a", host_index=1, model="a", vram_bytes=1024),
         )
     )
-    changed = load_outbound_agent_service_config(source)
+    changed = load_outbound_agent_service_config(source, _gpu_inventory_provider=inventory)
     assert changed.immutable_fingerprint == first.immutable_fingerprint
     if requires_reload:
         assert changed.active_fingerprint != first.active_fingerprint
@@ -995,6 +1376,48 @@ def test_outbound_qualification_spelling_does_not_change_observed_binding(
     )
 
 
+@pytest.mark.parametrize("ceiling", [1, 2, 1024])
+def test_outbound_assignment_ceiling_is_active_configuration(
+    tmp_path: Path, ceiling: int
+) -> None:
+    source = _agent_config(tmp_path)
+    original = load_outbound_agent_service_config(source)
+    assert original.client.max_concurrent_assignments == 1
+    payload = json.loads(source.read_text())
+    payload["max_concurrent_assignments"] = ceiling
+    _write_protected(source, payload)
+    changed = load_outbound_agent_service_config(source)
+    assert changed.client.max_concurrent_assignments == ceiling
+    assert changed.immutable_fingerprint == original.immutable_fingerprint
+    assert (changed.active_fingerprint == original.active_fingerprint) == (ceiling == 1)
+
+
+@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "2", 1025])
+def test_outbound_assignment_ceiling_rejects_before_effects(
+    tmp_path: Path, value: object
+) -> None:
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["max_concurrent_assignments"] = value
+    # A target with effects must never be constructed for an invalid scalar.
+    payload["provider_factory"] = {"_target_": "builtins.object"}
+    _write_protected(source, payload)
+    with pytest.raises(QueueConfigError, match="max_concurrent_assignments"):
+        load_outbound_agent_service_config(source)
+    assert not (tmp_path / "remote-agent").exists()
+
+
+def test_outbound_assignment_ceiling_rejects_slurm_before_profile_loading(
+    tmp_path: Path,
+) -> None:
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload.update(max_concurrent_assignments=2, slurm_profiles=[{}])
+    _write_protected(source, payload)
+    with pytest.raises(QueueConfigError, match="unsupported with slurm_profiles"):
+        load_outbound_agent_service_config(source)
+
+
 def test_outbound_fingerprints_exclude_paths_and_include_provider_composition(
     tmp_path: Path,
 ) -> None:
@@ -1073,8 +1496,13 @@ def test_agent_listener_endpoint_is_immutable_but_credentials_are_reloadable(
     assert moved.immutable_fingerprint != overlap.immutable_fingerprint
 
 
+@pytest.mark.parametrize(("trusted_user", "bounded_commands", "accounting_history", "client_environment"), [
+    (False, False, False, False), (True, False, False, False),
+    (True, True, False, False), (True, True, True, False), (True, True, True, True),
+])
 def test_coordinator_config_constructs_complete_protected_composition(
-    tmp_path: Path,
+    tmp_path: Path, trusted_user: bool, bounded_commands: bool, accounting_history: bool,
+    client_environment: bool,
 ) -> None:
     source = _coordinator_config(tmp_path)
     payload = json.loads(source.read_text(encoding="utf-8"))
@@ -1150,6 +1578,36 @@ def test_coordinator_config_constructs_complete_protected_composition(
         }
     ]
 
+    if bounded_commands:
+        payload["slurm_profiles"][0]["runner"]["command_policy"] = {
+            "observation_timeout_seconds": 10,
+            "submission_timeout_seconds": 60,
+            "cancellation_timeout_seconds": 10,
+        }
+        payload["slurm_profiles"][0]["containment_helper"] = {
+            "_target_": "loom.pipeline.executors.slurm.ready_stage.SlurmContainmentHelper",
+            "descriptor": "site-bounded-helper", "argv": ["/site/helper"],
+            "timeout_seconds": 30, "process_policy": "bounded-v1",
+        }
+    if accounting_history:
+        payload["slurm_profiles"][0]["cluster"] = "test-cluster"
+        payload["slurm_profiles"][0]["accounting_history"] = {"user_id": 1000}
+    selected_environment = {"PATH": "/site/slurm/bin:/usr/bin", "TMPDIR": "/site/scratch/tmp", "LC_ALL": "C"}
+    if client_environment:
+        payload["slurm_profiles"][0]["runner"]["client_environment"] = selected_environment
+        payload["slurm_profiles"][0].update(
+            batch_shell="/bin/bash",
+            batch_working_directory="/shared/owner/logs",
+            batch_output_path="/shared/owner/logs/slurm-%j.out",
+        )
+    if trusted_user:
+
+        declaration = payload["slurm_profiles"][0]
+        declaration.pop("container_options")
+        declaration["job_private_file_provider"] = {
+            "_target_": "loom.pipeline.executors.slurm.trusted_user.SlurmUserPrivateFileProvider",
+            "root": str(tmp_path / "credentials"), "descriptor": "trusted-test-v1",
+        }
     _write_local_agent(source, agent_payload)
     service = load_coordinator_service_config(
         _write_protected(tmp_path / "coordinator-complete.yaml", payload)
@@ -1164,10 +1622,108 @@ def test_coordinator_config_constructs_complete_protected_composition(
     assert len(service.daemon.slurm_profiles) == 1
     profile = service.daemon.slurm_profiles[0]
     assert isinstance(profile.runner, FakeSlurmCommandRunner)
-    assert isinstance(profile.job_private_file_provider, SlurmJobPrivateFileProvider)
+    assert (profile.runner.command_policy is not None) is bounded_commands
+    assert (profile.accounting_history is not None) is accounting_history
+    if accounting_history:
+        assert profile.accounting_history is not None
+        assert profile.accounting_history.user_id == 1000
+    if bounded_commands:
+        assert profile.runner.command_policy is not None
+        assert profile.containment_helper is not None
+        assert profile.runner.command_policy.submission_timeout_seconds == 60
+        assert profile.containment_helper.process_policy == "bounded-v1"
+        assert profile.containment_helper.timeout_seconds == 30
+    assert profile.runner.client_environment == (selected_environment if client_environment else None)
+    assert profile.batch_shell == ("/bin/bash" if client_environment else None)
+    assert profile.batch_working_directory == ("/shared/owner/logs" if client_environment else None)
+    assert profile.batch_output_path == ("/shared/owner/logs/slurm-%j.out" if client_environment else None)
+    assert isinstance(profile.job_private_file_provider, SlurmUserPrivateFileProvider if trusted_user else SlurmJobPrivateFileProvider)
+    assert service.daemon.slurm_schema_version == (4 if trusted_user else 3)
     assert profile.bootstrap_argv == ("loom", "slurm-bootstrap")
-    assert profile.container_options is not None
-    assert profile.apptainer_options is not None
+    assert (profile.container_options is None) is trusted_user
+    assert (profile.apptainer_options is None) is trusted_user
+    from loom.queue.deployment import inspect_role_declaration
+    assert inspect_role_declaration(service.source_path, role="coordinator").availability == "available"
+
+    if accounting_history:
+        from loom.queue._slurm_observation import SlurmObservationPolicy
+
+        outbound_root = tmp_path / "outbound"
+        outbound_root.mkdir()
+        agent_source = _agent_config(outbound_root)
+        outbound = json.loads(agent_source.read_text())
+        outbound["slurm_profiles"] = payload["slurm_profiles"]
+        _write_protected(agent_source, outbound)
+        unbatched = load_outbound_agent_service_config(agent_source)
+        outbound["slurm_observation_policy"] = {
+            "failure_backoff_cap_seconds": 300, "max_jobs_per_query": 8,
+            "max_queries_per_cycle": 4, "cycle_budget_seconds": 10,
+        }
+        _write_protected(agent_source, outbound)
+        batched = load_outbound_agent_service_config(agent_source)
+        assert inspect_role_declaration(agent_source, role="agent").availability == "available"
+        assert batched.client.slurm_observation_policy == SlurmObservationPolicy(300, 8, 4, 10)
+        assert batched.immutable_fingerprint == unbatched.immutable_fingerprint
+        assert batched.active_fingerprint != unbatched.active_fingerprint
+        assert batched.client.slurm_profiles[0].configuration_fingerprint == profile.configuration_fingerprint
+
+    # A budget-only reload must preserve the exact profile, including its
+    # command runner; a changed protected runner declaration must be rebuilt.
+    payload["slurm_admission"] = {"max_reserved_gpus": 8}
+    _write_protected(service.source_path, payload)
+    budget = load_coordinator_service_config(service.source_path, current=service)
+    assert budget.daemon.slurm_profiles[0] is profile
+    payload["slurm_profiles"][0]["runner"]["unavailable_commands"] = ["sbatch"]
+    _write_protected(service.source_path, payload)
+    changed = load_coordinator_service_config(service.source_path, current=budget)
+    assert changed.daemon.slurm_profiles[0] is not profile
+    assert changed.daemon.slurm_profiles[0].configuration_fingerprint == profile.configuration_fingerprint
+    from loom.pipeline.executors.slurm.errors import SlurmCommandUnavailableError
+    with pytest.raises(SlurmCommandUnavailableError):
+        changed.daemon.slurm_profiles[0].runner.require("sbatch")
+    if client_environment:
+        payload["slurm_profiles"][0]["runner"]["client_environment"] = {
+            **selected_environment, "TMPDIR": "/site/scratch/other",
+        }
+        _write_protected(service.source_path, payload)
+        relocated = load_coordinator_service_config(service.source_path, current=changed)
+        assert relocated.daemon.slurm_profiles[0].configuration_fingerprint != profile.configuration_fingerprint
+
+    from loom.queue.deployment import _slurm_profile_composition
+    declaration = payload["slurm_profiles"][0]
+    declaration["bootstrap_executable"] = "/site/loom/bin/loom"
+    declaration["bootstrap_config_path"] = "/site/private/bootstrap-training.json"
+    configured = _slurm_profile_composition([declaration])[0]
+    assert isinstance(configured, SlurmReadyStageProfile)
+    assert configured.bootstrap_argv == (
+        "/site/loom/bin/loom", "slurm-bootstrap", "--config", "/site/private/bootstrap-training.json",
+    )
+    assert configured.configuration_fingerprint != profile.configuration_fingerprint
+    declaration["bootstrap_config_path"] = "relative-bootstrap.json"
+    with pytest.raises(QueueConfigError, match="bootstrap paths must be absolute"):
+        _slurm_profile_composition([declaration])
+    if bounded_commands:
+        from loom.pipeline.executors.slurm import SubprocessSlurmCommandRunner
+
+        declaration["bootstrap_config_path"] = "/site/private/bootstrap-training.json"
+        declaration["runner"]["_target_"] = "loom.pipeline.executors.slurm.SubprocessSlurmCommandRunner"
+        declaration["runner"].pop("unavailable_commands")
+        declaration["runner"]["command_policy"]["submission_timeout_seconds"] = 30
+        with_changed_timeout = _slurm_profile_composition([declaration])[0]
+        assert isinstance(with_changed_timeout, SlurmReadyStageProfile)
+        assert isinstance(with_changed_timeout.runner, SubprocessSlurmCommandRunner)
+        assert with_changed_timeout.configuration_fingerprint != configured.configuration_fingerprint
+        if client_environment:
+            assert with_changed_timeout.runner.client_environment is not None
+            assert with_changed_timeout.runner.client_environment["TMPDIR"] == "/site/scratch/other"
+            declaration["runner"]["client_environment"]["SBATCH_PARTITION"] = "unapproved"
+            with pytest.raises(QueueConfigError, match=r"runner target is invalid"):
+                _slurm_profile_composition([declaration])
+            declaration["runner"]["client_environment"].pop("SBATCH_PARTITION")
+        declaration["runner"]["command_policy"]["submission_timeout_seconds"] = 0
+        with pytest.raises(QueueConfigError, match=r"runner target is invalid"):
+            _slurm_profile_composition([declaration])
+
 
 
 def test_https_authority_schema_resolves_tls_and_service_scope(
@@ -1329,6 +1885,7 @@ def _gpu_probe_configuration(
     declared_torch=True,
     occupancy_observer=None,
     external_process_policy=None,
+    storage=None,
 ):
     """Real role setup with a controlled CUDA interface; no physical GPU claim."""
     observed = LocalGpuInventory(
@@ -1389,6 +1946,14 @@ def _gpu_probe_configuration(
             external_process_policy
         )
     _write_protected(agent_path, payload)
+    if storage is not None:
+        owner_payload = json.loads(source.read_text())
+        owner_payload["storage"] = storage
+        if role == "coordinator":
+            authority = tmp_path / "authority"
+            authority.mkdir(mode=0o700)
+            owner_payload["authority"] = {"kind": "embedded", "state_root": str(authority)}
+        _write_protected(source, owner_payload)
     if role == "coordinator":
         config = load_coordinator_service_config(source)
         if initialize:
@@ -1401,6 +1966,34 @@ def _gpu_probe_configuration(
         root = config.client.agent_root
     assert root is not None
     return source, root, config
+
+
+@pytest.mark.parametrize("role", ("coordinator", "agent"))
+def test_gpu_probe_reopens_explicit_storage_policy(tmp_path, monkeypatch, role):
+    from loom.queue._gpu_probe import _probe_owner
+    from loom.queue._agent_process_supervisor import _service_configuration
+
+    source, root, service = _gpu_probe_configuration(
+        tmp_path, monkeypatch, role, storage=_rollback_storage(),
+    )
+    if isinstance(service, CoordinatorServiceConfig):
+        assert service.local_agent is not None
+        profiles = (service.local_agent.profile,)
+    else:
+        profiles = service.client.resident_profiles
+    with _probe_owner(service, profiles) as (_, journal, _):
+        assert journal.retained_claim_commands() == ()
+        # A normal owner connection must verify the policy, not convert the DB.
+        with journal._transaction() as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+    assert _service_configuration(root / "supervisor").storage is not None
+    report = run_role_preflight(source, role=role)
+    retained = next(
+        check for check in report.checks if check.check_id == "execution.retained_binding"
+    )
+    assert retained.status == "PASS"
 
 
 @pytest.mark.parametrize("role", ("coordinator", "agent"))
@@ -2033,6 +2626,22 @@ def _resident_profile(tmp_path: Path, profile_id: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("role", ("coordinator", "agent"))
+@pytest.mark.optional_dependency
+def test_empty_temporary_mounts_preserve_role_identity(tmp_path: Path, role: str) -> None:
+    pytest.importorskip("weave")
+    source = _coordinator_config(tmp_path) if role == "coordinator" else _agent_config(tmp_path)
+    load = load_coordinator_service_config if role == "coordinator" else load_outbound_agent_service_config
+    original = load(source)
+    agent_source = source.parent / "agent.yaml"
+    agent = json.loads(agent_source.read_text())
+    agent["resident_profiles"][0]["temporary_mounts"] = []
+    _write_protected(agent_source, agent)
+    current = load(source)
+    assert current.immutable_fingerprint == original.immutable_fingerprint
+    assert current.active_fingerprint == original.active_fingerprint
+
+
 def _local_agent_payload(source: Path) -> dict[str, object]:
     payload = json.loads((source.parent / "agent.yaml").read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
@@ -2209,8 +2818,10 @@ def test_preparation_policy_selects_existing_descriptor_and_changes_only_active_
     assert policy.effective_profiles == ("example-cpu",)
     assert policy.effective_roots == ("projects",)
     assert configured.local_agent is not None
+    selected_profile = policy.profiles["example-cpu"]
+    assert isinstance(selected_profile, PreparationProfile)
     assert (
-        policy.profiles["example-cpu"].descriptor
+        selected_profile.descriptor
         == configured.local_agent.profile.descriptor
     )
     request = PrepareRunRequest(
@@ -2382,8 +2993,8 @@ def test_installed_processor_is_protected_local_policy_and_identity(tmp_path: Pa
     payload["preparation"] = _preparation_policy_payload()
     profile = payload["preparation"]["profiles"]["example-cpu"]
     profile["project_processor"] = {
-        "schema_version": 1, "callable": "uninstalled_project:inspect",
-        "evidence_namespace": "example", "recovery_stage": "fit",
+        "schema_version": 3, "callable": "uninstalled_project:inspect",
+        "evidence_namespace": "example", "target_prefix": "science-",
     }
     _write_protected(source, payload)
     with pytest.raises(QueueConfigError, match="protected local"):
@@ -2392,10 +3003,466 @@ def test_installed_processor_is_protected_local_policy_and_identity(tmp_path: Pa
     _write_protected(source, payload)
     first = load_coordinator_service_config(source)
     assert "uninstalled_project" not in sys.modules
-    profile["project_processor"]["recovery_stage"] = "other-fit"
+    profile["project_processor"]["target_prefix"] = "other-"
     _write_protected(source, payload)
     assert load_coordinator_service_config(source).active_fingerprint != first.active_fingerprint
     profile["project_processor"]["schema_version"] = 99
     _write_protected(source, payload)
     with pytest.raises(QueueConfigError, match="unsupported.*capability"):
         load_coordinator_service_config(source)
+
+
+def test_embedded_state_root_is_private_resolved_and_retained(tmp_path: Path) -> None:
+    from loom.pipeline.stores.coordinator_authority import coordinator_authority_identity
+    from loom.queue.local_daemon import _validate_deployment_binding
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["authority"]["state_root"] = "local-authority"
+    _write_protected(source, payload)
+    with pytest.raises(QueueConfigError, match="state root is unavailable"):
+        load_coordinator_service_config(source)
+    root = tmp_path / "local-authority"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    with pytest.raises(QueueConfigError, match="owner-protected"):
+        load_coordinator_service_config(source)
+    root.chmod(0o700)
+    service = load_coordinator_service_config(source)
+    LocalDaemon.initialize_deployment(service.daemon)
+    _validate_deployment_binding(service.daemon)
+    identity = coordinator_authority_identity(service.daemon.coordinator_authority_factory)
+    assert identity["family"] == "embedded"
+    assert str(root) not in json.dumps(identity)
+    payload["authority"]["state_root"] = str(root)
+    _write_protected(source, payload)
+    reopened = load_coordinator_service_config(source)
+    _validate_deployment_binding(reopened.daemon)
+    assert reopened.immutable_fingerprint == service.immutable_fingerprint
+    other = tmp_path / "other-authority"
+    other.mkdir(mode=0o700)
+    payload["authority"]["state_root"] = str(other)
+    _write_protected(source, payload)
+    changed = load_coordinator_service_config(source)
+    with pytest.raises(QueueServiceError, match="binding"):
+        _validate_deployment_binding(changed.daemon)
+    payload["authority"].pop("state_root")
+    _write_protected(source, payload)
+    with pytest.raises(QueueServiceError, match="binding"):
+        _validate_deployment_binding(load_coordinator_service_config(source).daemon)
+    root.rmdir()
+    from loom.pipeline.stores import AuthorityStoreError
+
+    factory = service.daemon.coordinator_authority_factory
+    assert factory is not None
+    with pytest.raises(AuthorityStoreError, match="state root is unavailable"):
+        factory("file:///unused")
+
+
+def test_protected_shared_mount_changes_retain_software_but_change_binding(tmp_path):
+    source = _coordinator_config(tmp_path)
+    payload = _local_agent_payload(source)
+    root = tmp_path / "nas" / "data"
+    other = tmp_path / "mnt" / "lab" / "data"
+    for path in (root, other):
+        path.mkdir(parents=True)
+        (path / "challenge").write_bytes(b"same")
+    from typing import Any, cast
+    profile = cast(list[dict[str, Any]], payload["resident_profiles"])[0]
+    profile["shared_roots"] = {"data": {"host_path": str(root), "container_path": "/loom/data", "access": "ro",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"same").hexdigest()}}}
+    _write_local_agent(source, payload)
+    first = load_coordinator_service_config(source)
+    profile["shared_roots"]["data"]["host_path"] = str(other)
+    _write_local_agent(source, payload)
+    second = load_coordinator_service_config(source)
+    assert first.daemon.resident_worker_launch_profile is not None
+    assert second.daemon.resident_worker_launch_profile is not None
+    assert first.daemon.resident_worker_launch_profile.descriptor == second.daemon.resident_worker_launch_profile.descriptor
+    assert first.daemon.resident_worker_launch_profile.fingerprint != second.daemon.resident_worker_launch_profile.fingerprint
+    assert first.daemon.active_configuration_fingerprint != second.daemon.active_configuration_fingerprint
+    (other / "challenge").write_bytes(b"wrong filesystem")
+    with pytest.raises(QueueServiceError, match="bytes mismatch"):
+        load_coordinator_service_config(source)
+
+
+@pytest.mark.parametrize("condition", ["owned", "interrupted", "ordinary", "open", "wrong_owner", "unrelated"])
+def test_coordinator_retirement_removes_deleted_root_only_at_owned_gate(tmp_path, monkeypatch, condition):
+    from loom.queue import CoordinatorSchedulingReload, LocalDaemonPrincipal, LocalDaemonRole
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    payload["agent_policy"]["local_owner"] = {
+        "actions": ["scheduling_reload", "maintenance"], "agent_ids": [], "pools": [],
+    }
+    old_data = tmp_path / "obsolete"
+    old_data.mkdir()
+    (old_data / "identity").write_bytes(b"obsolete")
+    payload["shared_roots"] = {"obsolete": {
+        "host_path": str(old_data), "container_path": "/loom/obsolete", "access": "ro",
+        "challenge": {"path": "identity", "sha256": hashlib.sha256(b"obsolete").hexdigest()},
+    }}
+    _write_protected(source, payload)
+    original = load_coordinator_service_config(source)
+    LocalDaemon.initialize_deployment(original.daemon)
+    daemon = LocalDaemon(original.daemon, trusted_scheduling_loader=lambda:
+        load_coordinator_service_config(source, current=original).daemon)
+    started = daemon.start()
+    operator = daemon.operator_view(LocalDaemonPrincipal(
+        f"uid:{tmp_path.stat().st_uid}", LocalDaemonRole.OPERATOR))
+    payload["shared_roots"] = {}
+    _write_protected(source, payload)
+    (old_data / "identity").unlink()
+    old_data.rmdir()
+    if condition == "unrelated":
+        # Native loader's independently authored scheduler change is outside retirement.
+        from dataclasses import replace
+        daemon._trusted_scheduling_loader = lambda: replace(
+            original.daemon, shared_roots={}, poll_interval_seconds=2)
+    binding = {"maintenance_id": "retire-roots", "maintenance_intent_digest": "selected",
+               "expected_gate_revision": 1}
+    try:
+        if condition != "open":
+            operator.maintenance({"operation_id": "close", **{
+                "maintenance_id": "retire-roots", "maintenance_intent_digest": "selected"},
+                "action": "close", "expected_revision": 0, "check": None},
+                expected_coordinator_id=started.coordinator_id)
+        if condition == "wrong_owner":
+            binding["maintenance_id"] = "other-operation"
+        request = CoordinatorSchedulingReload("retire", started.scheduling_epoch, "retire unused roots",
+                                             retirement=None if condition == "ordinary" else binding)
+        assert CoordinatorSchedulingReload.from_dict(request.to_dict()) == request
+        if condition == "interrupted":
+            record = daemon._record_scheduling_reload_intent
+            def interrupted(**kwargs):
+                record(**kwargs)
+                raise RuntimeError("accepted-retirement")
+            with monkeypatch.context() as patch:
+                patch.setattr(daemon, "_record_scheduling_reload_intent", interrupted)
+                with pytest.raises(RuntimeError, match="accepted-retirement"):
+                    operator.reload_scheduling(request)
+        result = operator.reload_scheduling(request)
+        if condition not in {"owned", "interrupted"}:
+            assert result["code"] == "reload_rejected"
+            assert "obsolete" in daemon.config.coordinator_shared_roots
+        else:
+            assert result["state"] == "applied"
+            assert not daemon.config.coordinator_shared_roots
+            assert operator.reload_scheduling(request) == result
+        assert not old_data.exists()
+    finally:
+        daemon.stop()
+    if condition in {"owned", "interrupted"}:
+        restarted = LocalDaemon(load_coordinator_service_config(source).daemon)
+        try:
+            assert restarted.start().coordinator_id == started.coordinator_id
+            assert not restarted.config.coordinator_shared_roots
+        finally:
+            restarted.stop()
+
+
+def test_coordinator_retirement_preserves_retained_preparation_alias_meaning(tmp_path):
+    from dataclasses import replace
+    from loom.queue import CoordinatorSchedulingReload, LocalDaemonPrincipal, LocalDaemonRole
+    from loom.queue._preparation_policy import PreparationPolicy, PreparationProfile, PreparationSourceRoot
+    from loom.queue._remote_stage_execution import ResidentProfileDescriptor
+    from loom.pipeline.runtime.options import RunOptions
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    payload["agent_policy"]["local_owner"] = {
+        "actions": ["scheduling_reload", "maintenance"], "agent_ids": [], "pools": [],
+    }
+    _write_protected(source, payload)
+    base = load_coordinator_service_config(source).daemon
+    root = PreparationSourceRoot(tmp_path / "project", tmp_path / "snapshots")
+    profile = PreparationProfile(ResidentProfileDescriptor("worker", "1", "p", "e", "x"),
+                                 ("current", "obsolete"), ("shared",), RunOptions())
+    before = replace(base, preparation_policy=PreparationPolicy(
+        {"current": root, "obsolete": root}, {"current": profile, "obsolete": profile}))
+    after = replace(before, preparation_policy=PreparationPolicy(
+        {"current": root}, {"current": replace(profile, allowed_source_roots=("current",))}))
+    LocalDaemon.initialize_deployment(before)
+    assert after.preparation_policy is not None
+    candidate = [replace(after, preparation_policy=PreparationPolicy(
+        {"current": PreparationSourceRoot(tmp_path / "different", root.shared_snapshot_root)},
+        after.preparation_policy.profiles))]
+    daemon = LocalDaemon(before, trusted_scheduling_loader=lambda: candidate[0])
+    started = daemon.start()
+    operator = daemon.operator_view(LocalDaemonPrincipal(
+        f"uid:{tmp_path.stat().st_uid}", LocalDaemonRole.OPERATOR))
+    binding = {"maintenance_id": "retire", "maintenance_intent_digest": "selected", "expected_gate_revision": 1}
+    try:
+        operator.maintenance({"operation_id": "close", "maintenance_id": "retire",
+            "maintenance_intent_digest": "selected", "action": "close", "expected_revision": 0,
+            "check": None}, expected_coordinator_id=started.coordinator_id)
+        assert operator.reload_scheduling(CoordinatorSchedulingReload(
+            "rebound", started.scheduling_epoch, "remove aliases", binding))["code"] == "reload_rejected"
+        candidate[0] = after
+        assert operator.reload_scheduling(CoordinatorSchedulingReload(
+            "remove", started.scheduling_epoch, "remove aliases", binding))["state"] == "applied"
+        assert daemon.config.preparation_policy == after.preparation_policy
+    finally:
+        daemon.stop()
+
+
+def test_pure_coordinator_identity_reads_deleted_input_without_constructing_runtime(tmp_path, monkeypatch):
+    from loom.queue import deployment
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    payload["remote_profiles"] = [_resident_profile(tmp_path, "local-profile")["descriptor"]]
+    payload["preparation"] = _preparation_policy_payload()
+    data = tmp_path / "dataset"
+    data.mkdir()
+    (data / "challenge").write_bytes(b"dataset")
+    payload["shared_roots"] = {"data": {
+        "host_path": str(data), "container_path": "/loom/data", "access": "ro",
+        "challenge": {"path": "challenge", "sha256": hashlib.sha256(b"dataset").hexdigest()},
+    }}
+    _write_protected(source, payload)
+    accepted = load_coordinator_service_config(source)
+    (data / "challenge").unlink()
+    data.rmdir()
+    with pytest.raises(QueueServiceError):
+        load_coordinator_service_config(source)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("declaration inspection constructed runtime or qualified storage")
+
+    for name in ("LocalDaemonConfig", "_scheduling_composition", "_coordinator_authority_factory"):
+        monkeypatch.setattr(deployment, name, forbidden)
+    assert deployment.read_coordinator_scheduling_fingerprint(source) == accepted.active_fingerprint
+    payload["shared_roots"]["data"]["host_path"] = str(tmp_path / "another-dataset")
+    _write_protected(source, payload)
+    assert deployment.read_coordinator_scheduling_fingerprint(source) != accepted.active_fingerprint
+    assert not data.exists()
+    assert not accepted.daemon.coordinator_root.exists()
+
+
+def test_declaration_only_coordinator_identity_refuses_colocated_execution(tmp_path):
+    from loom.queue.deployment import read_coordinator_scheduling_fingerprint
+
+    source = _coordinator_config(tmp_path)
+    with pytest.raises(QueueConfigError, match="pure coordinator"):
+        read_coordinator_scheduling_fingerprint(source)
+
+
+def test_slurm_admission_is_optional_active_configuration_and_selects_shared_schema(tmp_path):
+    from loom.queue.deployment import inspect_role_declaration, read_coordinator_scheduling_fingerprint
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["local_agent"] = None
+    _write_protected(source, payload)
+    legacy = load_coordinator_service_config(source)
+    assert legacy.daemon.slurm_admission is None
+    assert legacy.daemon.slurm_schema_version == 3
+    for value in (8, None):
+        payload["slurm_admission"] = {"max_reserved_gpus": value}
+        _write_protected(source, payload)
+        selected = load_coordinator_service_config(source)
+        assert selected.daemon.slurm_admission is not None
+        assert selected.daemon.slurm_admission.max_reserved_gpus == value
+        assert selected.daemon.slurm_schema_version == 4
+        assert selected.immutable_fingerprint == legacy.immutable_fingerprint
+        assert selected.active_fingerprint != legacy.active_fingerprint
+        assert read_coordinator_scheduling_fingerprint(source) == selected.active_fingerprint
+        assert inspect_role_declaration(source, role="coordinator") is not None
+    payload["slurm_admission"] = None
+    _write_protected(source, payload)
+    unselected = load_coordinator_service_config(source)
+    assert unselected.active_fingerprint == legacy.active_fingerprint
+    assert unselected.daemon.slurm_schema_version == 3
+    assert legacy.daemon.deployment_root is not None
+    assert not legacy.daemon.deployment_root.exists()
+
+
+@pytest.mark.parametrize("value", [{}, {"max_reserved_gpus": True}, {"max_reserved_gpus": 0},
+                                   {"max_reserved_gpus": -1}, {"max_reserved_gpus": 1.5},
+                                   {"max_reserved_gpus": "8"}, {"max_reserved_gpus": 8, "extra": 1}])
+def test_slurm_admission_rejected_before_target_construction(tmp_path, monkeypatch, value):
+    import loom.queue.deployment as deployment
+
+    source = _coordinator_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["slurm_admission"] = value
+    _write_protected(source, payload)
+    monkeypatch.setattr(deployment, "_trusted_target", lambda *_args: pytest.fail("constructed a target"))
+    with pytest.raises(QueueConfigError, match="slurm_admission|max_reserved_gpus"):
+        load_coordinator_service_config(source)
+    with pytest.raises(QueueConfigError, match="slurm_admission|max_reserved_gpus"):
+        deployment.inspect_role_declaration(source, role="coordinator")
+
+
+def test_submit_pacing_is_normalized_and_part_of_active_agent_identity(tmp_path):
+    from loom.queue.deployment import read_agent_spec
+    from loom.queue._agent_session_journal import _agent_active_fingerprint
+    from dataclasses import replace
+
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    legacy = load_outbound_agent_service_config(source)
+    selected = []
+    for interval in (1, 1.0, 2.0):
+        payload["slurm_submit_interval_seconds"] = interval
+        _write_protected(source, payload)
+        assert read_agent_spec(source).declarations["slurm_submit_interval_seconds"] == float(interval)
+        service = load_outbound_agent_service_config(source)
+        assert service.client.slurm_submit_interval_seconds == float(interval)
+        assert service.immutable_fingerprint == legacy.immutable_fingerprint
+        assert service.active_fingerprint != legacy.active_fingerprint
+        selected.append(service)
+    assert selected[0].active_fingerprint == selected[1].active_fingerprint
+    assert selected[1].active_fingerprint != selected[2].active_fingerprint
+    base = replace(legacy.client, active_configuration_fingerprint=None, declaration_digest=None)
+    assert _agent_active_fingerprint(base) != _agent_active_fingerprint(replace(base, slurm_submit_interval_seconds=1))
+    payload["slurm_submit_interval_seconds"] = None
+    _write_protected(source, payload)
+    assert load_outbound_agent_service_config(source).active_fingerprint == legacy.active_fingerprint
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, "1", float("inf"), float("nan"), 10**400])
+def test_submit_pacing_rejects_invalid_values_before_qualification(tmp_path, monkeypatch, value):
+    import loom.queue.deployment as deployment
+
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["slurm_submit_interval_seconds"] = value
+    _write_protected(source, payload)
+    monkeypatch.setattr(deployment, "_trusted_target", lambda *_args: pytest.fail("constructed a target"))
+    with pytest.raises(QueueConfigError):
+        deployment.read_agent_spec(source)
+
+
+def test_observation_policy_is_active_only_and_preserves_omitted_identity(tmp_path):
+    from dataclasses import replace
+    from loom.queue.deployment import read_agent_spec, inspect_role_declaration
+    from loom.queue._agent_session_journal import _agent_active_fingerprint
+    from loom.queue._slurm_observation import SlurmObservationPolicy
+
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    legacy = load_outbound_agent_service_config(source)
+    selections = []
+    for cap in (300, 300.0, 600):
+        payload["slurm_observation_policy"] = {"failure_backoff_cap_seconds": cap}
+        _write_protected(source, payload)
+        assert read_agent_spec(source).declarations["slurm_observation_policy"] == {"failure_backoff_cap_seconds": float(cap)}
+        assert inspect_role_declaration(source, role="agent").availability == "available"
+        service = load_outbound_agent_service_config(source)
+        assert service.client.slurm_observation_policy == SlurmObservationPolicy(cap)
+        assert service.immutable_fingerprint == legacy.immutable_fingerprint
+        assert service.active_fingerprint != legacy.active_fingerprint
+        selections.append(service.active_fingerprint)
+    assert selections[0] == selections[1] != selections[2]
+    base = replace(legacy.client, active_configuration_fingerprint=None, declaration_digest=None)
+    assert _agent_active_fingerprint(base) != _agent_active_fingerprint(replace(base, slurm_observation_policy=SlurmObservationPolicy(300)))
+    payload["slurm_observation_policy"] = None
+    _write_protected(source, payload)
+    assert load_outbound_agent_service_config(source).active_fingerprint == legacy.active_fingerprint
+
+
+@pytest.mark.parametrize("value", [
+    {}, {"failure_backoff_cap_seconds": True}, {"failure_backoff_cap_seconds": 0},
+    {"failure_backoff_cap_seconds": -1}, {"failure_backoff_cap_seconds": "300"},
+    {"failure_backoff_cap_seconds": float("inf")}, {"failure_backoff_cap_seconds": float("nan")},
+    {"failure_backoff_cap_seconds": 10**400}, {"failure_backoff_cap_seconds": 3601},
+    {"failure_backoff_cap_seconds": 300, "unknown": 1},
+])
+def test_observation_policy_refuses_invalid_selection_before_qualification(tmp_path, monkeypatch, value):
+    import loom.queue.deployment as deployment
+
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["slurm_observation_policy"] = value
+    _write_protected(source, payload)
+    monkeypatch.setattr(deployment, "_trusted_target", lambda *_args: pytest.fail("constructed a target"))
+    for read in (deployment.read_agent_spec, deployment.load_outbound_agent_service_config):
+        with pytest.raises(QueueConfigError):
+            read(source)
+
+
+def test_outbound_transport_budgets_are_read_without_probes_and_bind_policy(tmp_path):
+    from loom.queue.deployment import read_agent_spec
+    source = _agent_config(tmp_path)
+    before = read_agent_spec(source)
+    payload = json.loads(source.read_text())
+    payload["transport_policy"] = {
+        "connect_timeout_seconds": 3, "response_timeout_seconds": 15,
+    }
+    _write_protected(source, payload)
+    after = read_agent_spec(source)
+    assert after.declaration_digest != before.declaration_digest
+    service = load_outbound_agent_service_config(source)
+    assert service.client.transport_policy is not None
+    assert service.client.transport_policy.to_dict() == payload["transport_policy"]
+
+
+def test_retained_slurm_jobs_allow_only_a_transport_timing_reload(tmp_path, monkeypatch):
+    from loom.queue._agent_role_reload import AgentRoleReload
+
+    from loom.pipeline.executors.slurm import FakeSlurmCommandRunner
+    from loom.queue import deployment
+    from tests.integration.queue.test_slurm_ready_stage import _profile
+
+    source = _agent_config(tmp_path)
+    payload = json.loads(source.read_text())
+    payload["resident_profiles"] = []
+    payload["slurm_profiles"] = [{"_target_": "tests.integration.queue.test_slurm_ready_stage._profile"}]
+    profile = _profile(FakeSlurmCommandRunner(), capability_path=tmp_path / "job-capability")
+    monkeypatch.setattr(deployment, "_slurm_profile_composition", lambda _: (profile,))
+
+    _write_protected(source, payload)
+    previous = load_outbound_agent_service_config(source).client
+    role = AgentRoleReload(previous, {}, {}, slurm_enabled=True)
+
+    payload["transport_policy"] = {"connect_timeout_seconds": 10, "response_timeout_seconds": 60}
+    _write_protected(source, payload)
+    selected = load_outbound_agent_service_config(source).client
+    assert selected.active_configuration_fingerprint != previous.active_configuration_fingerprint
+    role.validate(selected, retained_work=True)
+
+    # Reconnect and registration values live outside AgentTlsClientConfig and
+    # must still invalidate the proof that only the request timeout changed.
+    payload["reconnect_seconds"] = 1
+    _write_protected(source, payload)
+    changed = load_outbound_agent_service_config(source).client
+    with pytest.raises(QueueConflictError, match="retained work"):
+        role.validate(changed, retained_work=True)
+
+
+@pytest.mark.optional_dependency
+def test_cached_role_rechecks_include_environment_and_protection(tmp_path, monkeypatch):
+    import weave
+    from loom.queue.deployment import _load_protected_config
+
+    config, included, env = (tmp_path / name for name in ("agent.yaml", "child.yaml", "machine.env"))
+    config.write_text("role:\n  _include_: ./child.yaml\n")
+    included.write_text("name: \x24{oc.env:MACHINE}\n")
+    env.write_text("MACHINE=first\n")
+    for source in (config, included, env):
+        source.chmod(0o600)
+    calls = []
+    original = weave.compose_config
+    def count(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(weave, "compose_config", count)
+    cache = {}
+    def role():
+        return _load_protected_config(config, env_file=env, cache=cache)[2]["role"]
+
+    assert role() == role() == {"name": "first"}
+    assert len(calls) == 1
+    env.write_text("MACHINE=second\n")
+    assert role() == {"name": "second"}
+    included.write_text("name: changed\n")
+    assert role() == {"name": "changed"}
+    assert len(calls) == 3
+    included.chmod(0o666)
+    with pytest.raises(QueueConfigError, match="owner-protected"):
+        role()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from enum import StrEnum
 from typing import cast
 
@@ -55,7 +56,8 @@ from loom.pipeline.stores import (
 )
 from loom.pipeline.stores.service_authority import _pipeline_event_from_wire
 from loom.pipeline.event_sinks import EventSinkFailureRecord, EventObserverLinkRecord
-from loom.pipeline.stores.authority import ExecutionFence
+from loom.pipeline.stores.authority import ActionProducerBinding, ExecutionFence, PreparedAttemptBindRejected
+from loom.pipeline.stores.read_models import ActionResultBinding
 from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData
 
@@ -125,20 +127,30 @@ class AuthorityMutationOperation(StrEnum):
     COORDINATOR_OBSERVERS_CAPABILITY = "coordinator_observers_capability"
     COORDINATOR_PUBLISH_RUN = "coordinator_publish_run"
     COORDINATOR_OPEN_RUN = "coordinator_open_run"
+    INITIALIZE_RUN_ANNOTATIONS = "initialize_run_annotations"
+    READ_RUN_ANNOTATIONS = "read_run_annotations"
+    MUTATE_RUN_ANNOTATIONS = "mutate_run_annotations"
+    LIST_RUN_NOTES = "list_run_notes"
     COORDINATOR_TRANSITION_RUN = "coordinator_transition_run"
     COORDINATOR_TRANSITION_STAGE = "coordinator_transition_stage"
     BIND_COORDINATOR_ADMISSION = "bind_coordinator_admission"
     INSTALL_CANCELLATION_EPOCH = "install_cancellation_epoch"
+    BIND_ACTION_RESULT = "bind_action_result"
+    BIND_ACTION_PRODUCER = "bind_action_producer"
+    RELEASE_ACTION_PRODUCER = "release_action_producer"
     READ_CANCELLATION_EPOCH = "read_cancellation_epoch"
     FINALIZE_CANCELLATION = "finalize_cancellation"
     ENSURE_PREPARED_ATTEMPT = "ensure_prepared_attempt"
     BIND_PREPARED_ATTEMPT = "bind_prepared_attempt"
+    FAIL_PREPARED_ATTEMPT = "fail_prepared_attempt"
     UNBIND_PREPARED_ATTEMPT = "unbind_prepared_attempt"
+    READ_PREPARED_BINDING = "read_prepared_binding"
     GRANT_PREPARED_ATTEMPT = "grant_prepared_attempt"
     CONFIRM_EXECUTION_STARTED = "confirm_execution_started"
     RECORD_MANAGED_TERMINAL = "record_managed_terminal"
     CLOSE_MANAGED_FENCE = "close_managed_fence"
     RECORD_MANAGED_OUTPUT = "record_managed_output"
+    COORDINATOR_LIST_OUTPUT_COMMITS = "coordinator_list_output_commits"
     WRITE_RELIABILITY_POLICY = "write_reliability_policy"
     LIST_RELIABILITY_POLICIES = "list_reliability_policies"
     WRITE_RELIABILITY_STATUS = "write_reliability_status"
@@ -170,15 +182,25 @@ _COORDINATOR_EXECUTION_MUTATIONS = frozenset(
         AuthorityMutationOperation.APPEND_AUDIT_EVENT,
         AuthorityMutationOperation.COORDINATOR_PUBLISH_RUN,
         AuthorityMutationOperation.COORDINATOR_OPEN_RUN,
+        AuthorityMutationOperation.COORDINATOR_LIST_OUTPUT_COMMITS,
+        AuthorityMutationOperation.INITIALIZE_RUN_ANNOTATIONS,
+        AuthorityMutationOperation.READ_RUN_ANNOTATIONS,
+        AuthorityMutationOperation.MUTATE_RUN_ANNOTATIONS,
+        AuthorityMutationOperation.LIST_RUN_NOTES,
         AuthorityMutationOperation.COORDINATOR_TRANSITION_RUN,
         AuthorityMutationOperation.COORDINATOR_TRANSITION_STAGE,
         AuthorityMutationOperation.BIND_COORDINATOR_ADMISSION,
         AuthorityMutationOperation.INSTALL_CANCELLATION_EPOCH,
+        AuthorityMutationOperation.BIND_ACTION_RESULT,
+        AuthorityMutationOperation.BIND_ACTION_PRODUCER,
+        AuthorityMutationOperation.RELEASE_ACTION_PRODUCER,
         AuthorityMutationOperation.READ_CANCELLATION_EPOCH,
         AuthorityMutationOperation.FINALIZE_CANCELLATION,
         AuthorityMutationOperation.ENSURE_PREPARED_ATTEMPT,
         AuthorityMutationOperation.BIND_PREPARED_ATTEMPT,
+        AuthorityMutationOperation.FAIL_PREPARED_ATTEMPT,
         AuthorityMutationOperation.UNBIND_PREPARED_ATTEMPT,
+        AuthorityMutationOperation.READ_PREPARED_BINDING,
         AuthorityMutationOperation.GRANT_PREPARED_ATTEMPT,
         AuthorityMutationOperation.CONFIRM_EXECUTION_STARTED,
         AuthorityMutationOperation.RECORD_MANAGED_TERMINAL,
@@ -416,6 +438,11 @@ class AuthorityMutationService:
                         allow_prepared=operation
                         in {
                             AuthorityMutationOperation.COORDINATOR_OPEN_RUN,
+                            AuthorityMutationOperation.COORDINATOR_LIST_OUTPUT_COMMITS,
+                            AuthorityMutationOperation.INITIALIZE_RUN_ANNOTATIONS,
+                            AuthorityMutationOperation.READ_RUN_ANNOTATIONS,
+                            AuthorityMutationOperation.MUTATE_RUN_ANNOTATIONS,
+                            AuthorityMutationOperation.LIST_RUN_NOTES,
                             AuthorityMutationOperation.APPEND_AUDIT_EVENT,
                             AuthorityMutationOperation.LIST_AUDIT_EVENTS,
                             AuthorityMutationOperation.APPEND_EVENT_SINK_FAILURE,
@@ -430,6 +457,11 @@ class AuthorityMutationService:
                 coordinator_principal=scoped_principal,
             )
             return accepted_authority_response(metadata, result)
+        except PreparedAttemptBindRejected as exc:
+            return rejected_authority_response(metadata, AuthorityProtocolRejection(
+                category=AuthorityProtocolErrorCategory.CONFLICT, code="prepared_attempt_bind_rejected",
+                message=str(exc), detail=_request_detail(payload),
+            ))
         except AuthorityRepositoryCompatibilityError as exc:
             return rejected_authority_response(
                 metadata,
@@ -544,7 +576,7 @@ class AuthorityMutationService:
                 return self._finish_stage_attempt(request)
             case AuthorityMutationOperation.RECORD_OUTPUT_COMMIT:
                 return self._record_output_commit(request)
-            case AuthorityMutationOperation.LIST_OUTPUT_COMMITS:
+            case AuthorityMutationOperation.LIST_OUTPUT_COMMITS | AuthorityMutationOperation.COORDINATOR_LIST_OUTPUT_COMMITS:
                 return self._list_output_commits(request)
             case AuthorityMutationOperation.CREATE_WORKSPACE:
                 return self._create_workspace(request)
@@ -592,12 +624,70 @@ class AuthorityMutationService:
                 )
             case AuthorityMutationOperation.COORDINATOR_OPEN_RUN:
                 return self._coordinator_open_run(request)
+            case AuthorityMutationOperation.INITIALIZE_RUN_ANNOTATIONS:
+                from loom.runs.context import SubmissionContext
+
+                value = _required_body_value(request, "context")
+                if not isinstance(value, Mapping):
+                    raise AuthorityMutationValidationError("annotation context is invalid")
+                annotations = self._repository.initialize_run_annotations(
+                    _required_run_uri(request), SubmissionContext.from_dict(value),
+                    cast(str, _required_body_value(request, "operation_id")),
+                    cast(str, _required_body_value(request, "coordinator_id")))
+                return _result(service_generation=self._service_generation,
+                               body={"annotations": annotations.to_dict()})
+            case AuthorityMutationOperation.READ_RUN_ANNOTATIONS:
+                annotations = self._repository.read_run_annotations(_required_run_uri(request))
+                return _result(service_generation=self._service_generation,
+                               body={"annotations": None if annotations is None else annotations.to_dict()})
+            case AuthorityMutationOperation.MUTATE_RUN_ANNOTATIONS | AuthorityMutationOperation.LIST_RUN_NOTES:
+                from loom.runs.annotations import AnnotationConflictError, _UnrepresentableRunNoteError
+
+                body = request.body
+                assert body is not None
+                result: dict[str, PlainData]
+                if operation == AuthorityMutationOperation.LIST_RUN_NOTES:
+                    if set(body) != {"limit", "cursor"}:
+                        raise AuthorityMutationValidationError("invalid note listing fields")
+                    try:
+                        result = self._repository.list_run_notes(_required_run_uri(request),
+                            cast(int, body["limit"]), cast(str | None, body["cursor"])).to_dict()
+                    except _UnrepresentableRunNoteError as exc:
+                        result = {"unrepresentable_note_id": exc.note_id}
+                else:
+                    if set(body) != {"principal", "mutation_id", "operation", "change"}:
+                        raise AuthorityMutationValidationError("invalid annotation mutation fields")
+                    change = body["change"]
+                    if not isinstance(change, Mapping):
+                        raise ValueError("invalid annotation mutation")
+                    try:
+                        result = self._repository.mutate_run_annotations(_required_run_uri(request),
+                            cast(str, body["principal"]), cast(str, body["mutation_id"]),
+                            cast(str, body["operation"]), change).to_dict()
+                    except AnnotationConflictError as exc:
+                        result = {"conflict": str(exc), "current_revision": exc.current_revision}
+                return _result(service_generation=self._service_generation, body={"result": result})
             case AuthorityMutationOperation.COORDINATOR_TRANSITION_RUN:
                 return self._coordinator_transition_run(request)
             case AuthorityMutationOperation.COORDINATOR_TRANSITION_STAGE:
                 return self._coordinator_transition_stage(request)
             case AuthorityMutationOperation.INSTALL_CANCELLATION_EPOCH:
                 return self._install_cancellation_epoch(request)
+            case AuthorityMutationOperation.BIND_ACTION_RESULT:
+                revision = self._repository.bind_action_result(
+                    _required_run_uri(request), _required_stage_name(request),
+                    ActionResultBinding.from_dict(_required_body_value(request, "binding")),
+                    expected_revision=request.expected_revision,
+                )
+                return _result(revision=revision, service_generation=self._service_generation,
+                               body={"revision": revision.to_dict()})
+            case AuthorityMutationOperation.BIND_ACTION_PRODUCER | AuthorityMutationOperation.RELEASE_ACTION_PRODUCER:
+                binding = ActionProducerBinding.from_dict(_required_body_value(request, "binding"))
+                if operation is AuthorityMutationOperation.BIND_ACTION_PRODUCER:
+                    self._repository.bind_action_producer(_required_run_uri(request), binding)
+                else:
+                    self._repository.release_action_producer(_required_run_uri(request), binding)
+                return _result(service_generation=self._service_generation)
             case AuthorityMutationOperation.READ_CANCELLATION_EPOCH:
                 return self._read_cancellation_epoch(request)
             case AuthorityMutationOperation.FINALIZE_CANCELLATION:
@@ -606,8 +696,22 @@ class AuthorityMutationService:
                 return self._ensure_prepared_attempt(request)
             case AuthorityMutationOperation.BIND_PREPARED_ATTEMPT:
                 return self._bind_prepared_attempt(request)
+            case AuthorityMutationOperation.FAIL_PREPARED_ATTEMPT:
+                failed = self._repository.fail_prepared_attempt(
+                    _required_run_uri(request), assignment_id=_required_body_string(request, "assignment_id"),
+                    attempt_id=_required_body_string(request, "attempt_id"), reason=_required_reason(request),
+                )
+                return _result(service_generation=self._service_generation, body={"failed": failed})
             case AuthorityMutationOperation.UNBIND_PREPARED_ATTEMPT:
                 return self._unbind_prepared_attempt(request)
+            case AuthorityMutationOperation.READ_PREPARED_BINDING:
+                observation = self._repository.read_prepared_binding(
+                    _required_run_uri(request),
+                    assignment_id=_required_body_string(request, "assignment_id"),
+                    attempt_id=_required_body_string(request, "attempt_id"),
+                )
+                return _result(service_generation=self._service_generation,
+                               body={"observation": observation.to_dict()})
             case AuthorityMutationOperation.GRANT_PREPARED_ATTEMPT:
                 return self._grant_prepared_attempt(request)
             case AuthorityMutationOperation.CONFIRM_EXECUTION_STARTED:
@@ -902,8 +1006,13 @@ class AuthorityMutationService:
     def _bind_prepared_attempt(
         self, request: AuthorityProtocolRequest
     ) -> AuthorityProtocolResult:
+        if request.expected_revision is not None:
+            decision = _required_body_value(request, "decision")
+            if not isinstance(decision, Mapping):
+                raise AuthorityMutationValidationError("binding decision must be a mapping")
+            request = replace(request, body=decision)
         self._repository.bind_prepared_attempt(
-            _required_run_uri(request),
+            _required_run_uri(request), expected_revision=request.expected_revision,
             assignment_id=_required_body_string(request, "assignment_id"),
             attempt_id=_required_body_string(request, "attempt_id"),
         )

@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import sqlite3
 from threading import Barrier
+from typing import cast
 
 import pytest
 
@@ -416,6 +417,29 @@ def test_pregrant_cancellation_releases_exact_claim_before_decline(
     )
 
 
+def test_cancel_reconciles_a_claim_acquired_before_prepare_result_was_recorded(tmp_path, monkeypatch):
+    journal = SQLiteAgentJournal(tmp_path / "journal.sqlite")
+    assignment = _assignment()
+    provider, command = _provider()
+    providers = {"cpu": provider}
+    journal.persist_request(assignment, {"request": "durable"})
+
+    def interrupt_before_journal_write(*args):
+        raise OSError("interrupt between provider prepare and journal write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_set_state", interrupt_before_journal_write)
+        with pytest.raises(OSError):
+            journal.prepare_composite(assignment, (command,), providers)
+    assert journal.read_state(assignment.assignment_id) is AssignmentState.REQUEST_DURABLE
+    assert provider.observe(ObserveRequest("agent", "session", "before")).live_claim_ids
+    reopened = SQLiteAgentJournal(journal.path, _allow_initialize=False)
+    assert reopened.cancel_pregrant(assignment.assignment_id, providers) is AssignmentState.DECLINED
+    assert not provider.observe(ObserveRequest("agent", "session", "after")).live_claim_ids
+    reopened.release_declined(assignment.assignment_id, "released-revision")
+    assert reopened.cancel_pregrant(assignment.assignment_id, {}) is AssignmentState.RELEASED
+
+
 def test_journal_rejects_event_gap_and_conflicting_replay(tmp_path) -> None:
     journal = SQLiteAgentJournal(tmp_path / "journal.sqlite")
     assignment = _assignment()
@@ -434,6 +458,15 @@ def test_journal_rejects_event_gap_and_conflicting_replay(tmp_path) -> None:
     with pytest.raises(ManagedLocalError, match="conflicts"):
         journal.record_event(assignment.assignment_id, 1, "event-1", {"kind": "result"})
     assert journal.acknowledge(assignment.assignment_id, 1) == 1
+    journal.record_event(assignment.assignment_id, 2, "event-2", {"kind": "end"})
+    journal.acknowledge(assignment.assignment_id, 2)
+    journal.acknowledge(assignment.assignment_id, 2)
+    with pytest.raises(ManagedLocalError, match="gap"):
+        journal.acknowledge(assignment.assignment_id, 3)
+    with sqlite3.connect(journal.path) as conn:
+        assert conn.execute(
+            "SELECT sequence, acknowledged_sequence FROM events ORDER BY sequence"
+        ).fetchall() == [(1, 1), (2, 2)]
 
 
 def test_regular_file_tree_replay_rejects_extra_companion(tmp_path) -> None:
@@ -526,6 +559,14 @@ def test_coordinator_reserves_atoms_and_run_slot_in_one_transaction(tmp_path) ->
             competing,
             (command.claim,),
             max_parallel_stages=1,
+            decision_receipt=_decision_receipt(competing, command.claim),
+        )
+    # Removing the run ceiling never removes resident resource ownership.
+    with pytest.raises(ManagedLocalError, match="capacity atom"):
+        coordinator.reserve(
+            competing,
+            (command.claim,),
+            max_parallel_stages=None,
             decision_receipt=_decision_receipt(competing, command.claim),
         )
     assert (
@@ -790,6 +831,8 @@ def test_empty_claims_reuse_current_offer_without_consuming_capacity(tmp_path) -
         )
         == "reserved"
     )
+    # Releasing a failed claim-free bind must preserve the peer's consumed offer.
+    coordinator.release_unbound(second.assignment_id)
     consuming_loser = replace(
         consuming,
         assignment_id="assignment-consuming-loser",
@@ -883,7 +926,8 @@ def test_replacement_offer_withholds_old_session_claim_without_inheriting_it(
         )
 
 
-def test_unaccepted_release_can_reopen_the_same_availability_offer(tmp_path) -> None:
+@pytest.mark.parametrize("accepted_binding", [False, True])
+def test_unaccepted_release_can_reopen_the_same_availability_offer(tmp_path, accepted_binding) -> None:
     _provider_value, command = _provider()
     assert isinstance(command.assignment, ManagedAssignment)
     capacity = command.claim.atoms[0]
@@ -913,12 +957,17 @@ def test_unaccepted_release_can_reopen_the_same_availability_offer(tmp_path) -> 
         max_parallel_stages=2,
         decision_receipt=_decision_receipt(first, claim),
     )
-    coordinator.advance(first.assignment_id, expected="reserved", next_state="bound")
+    if accepted_binding:
+        coordinator.advance(first.assignment_id, expected="reserved", next_state="bound")
 
-    assert (
-        coordinator.release_unaccepted(first.assignment_id, reopen_offer=True)
-        == "released"
-    )
+    assert {record.stage_work_id for record in SQLiteStageWorkStore(path).ready_window()} == {
+        second.stage_work_id,
+    }
+
+    if accepted_binding:
+        assert coordinator.release_unaccepted(first.assignment_id, reopen_offer=True) == "released"
+    else:
+        assert coordinator.release_unbound(first.assignment_id) == "released"
     reopened = next(
         record
         for record in SQLiteStageWorkStore(path).list_stage_work()
@@ -927,6 +976,9 @@ def test_unaccepted_release_can_reopen_the_same_availability_offer(tmp_path) -> 
     assert reopened.scheduling_state is SchedulingProjectionState.READY
     assert reopened.scheduling_diagnostics == {}
     assert reopened.projection_revision == 2
+    assert {record.stage_work_id for record in SQLiteStageWorkStore(path).ready_window()} == {
+        first.stage_work_id, second.stage_work_id,
+    }
     assert (
         coordinator.reserve(
             second,
@@ -1083,3 +1135,164 @@ def test_event_replay_after_commit_can_be_acknowledged_exactly_once(tmp_path) ->
         == 1
     )
     assert journal.acknowledge(command.assignment.assignment_id, sequence) == 1
+
+
+@pytest.mark.parametrize("interruption", ["partial", "lost_reply", "wrong_receipt"])
+def test_event_batch_recovers_exact_content_across_restart(tmp_path, interruption):
+    from types import SimpleNamespace
+    from loom.queue import agent_session_transport as transport
+    from loom.queue._agent_event_batch import apply_event_batch, pack_event_batch
+    from loom.queue.agent_sessions import AgentSessionView
+    from loom.queue._agent_session_codec import _MAX_BODY_BYTES, _decode
+    from loom.queue._agent_session_journal import _canonical_json
+    from loom.queue._remote_stage_execution import _ResidentAssignmentWorkspace
+    from loom.queue.errors import QueueConflictError
+
+    _, command = _provider()
+    assignment = command.assignment
+    assert isinstance(assignment, ManagedAssignment)
+    identity = assignment.assignment_id
+    path = tmp_path / "coordinator.sqlite"
+    _seed_stage_work(path, assignment)
+    coordinator = SQLiteCoordinatorAssignments(path, command.claim.atoms)
+    coordinator.publish_offer(_offer(assignment, command.claim.atoms))
+    coordinator.reserve(assignment, (command.claim,), max_parallel_stages=1,
+                        decision_receipt=_decision_receipt(assignment, command.claim))
+    workspace = _ResidentAssignmentWorkspace(tmp_path, identity)
+    for sequence in range(1, 33):
+        workspace.record_event(sequence, f"event-{sequence}", {"message": "x" * 4000})
+
+    def record(session_id, assignment_id, *, sequence, event_id, payload):
+        assert (session_id, assignment_id) == ("session", identity)
+        if interrupted and interruption == "partial" and sequence == 3:
+            raise ConnectionError("coordinator restart")
+        ack = coordinator.record_event(assignment_id, sequence, event_id, payload)
+        return {"assignment_id": assignment_id, "acknowledged_sequence": ack}
+
+    view = cast(AgentSessionView, SimpleNamespace(report_event=record))
+    requests = []
+
+    def exchange(operation, request):
+        assert operation == "event_batch"
+        raw = _canonical_json(request).encode()
+        assert len(raw) <= _MAX_BODY_BYTES
+        requests.append(raw)
+        receipt = apply_event_batch(view, _decode(raw, event_batch=True))
+        if interrupted and interruption == "lost_reply":
+            raise ConnectionError("lost response")
+        if interrupted and interruption == "wrong_receipt":
+            return {**receipt, "request_digest": "wrong"}
+        return receipt
+
+    client = cast(transport.LocalDaemonAgentHttpClient, SimpleNamespace(
+        _supports_event_batch=True, _assignment_call=lambda s, a, fn: fn(),
+        _call=exchange, report_event=record,
+    ))
+    interrupted = True
+    with pytest.raises(QueueConflictError if interruption == "wrong_receipt" else ConnectionError):
+        transport.LocalDaemonAgentHttpClient._flush_workspace_events(client, "session", workspace)
+    assert len(workspace.pending_events()) == 32
+    interrupted = False
+    coordinator = SQLiteCoordinatorAssignments(path, command.claim.atoms)
+    workspace = _ResidentAssignmentWorkspace(tmp_path, identity)
+    batch, _ = pack_event_batch("session", identity, workspace.pending_events(limit=2))
+    batch["events"][1]["sequence"] += 1
+    with pytest.raises(QueueConflictError, match="gap"):
+        apply_event_batch(view, batch)
+    batch["events"][1]["sequence"] -= 1
+    batch["events"][0]["payload"] = {"message": "changed"}
+    with pytest.raises(ManagedLocalError, match="replay conflicts"):
+        apply_event_batch(view, batch)
+    transport.LocalDaemonAgentHttpClient._flush_workspace_events(client, "session", workspace, final=True)
+    assert requests[0] == requests[1]
+    assert len(requests) == 3
+    assert not workspace.pending_events()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM coordinator_events WHERE assignment_id = ?", (identity,)).fetchone()[0] == 32
+
+
+def test_shared_local_projection_keeps_native_tree_without_copy(tmp_path, monkeypatch):
+    from tests.unit.loom.queue.test_remote_stage_execution import _shared_publication_workspace
+    from loom.queue._managed_local import _project_resident_result
+    from loom.pipeline.stores import LocalRunStore
+    import loom.queue._managed_local as managed
+    workspace, _, _, result = _shared_publication_workspace(tmp_path)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("shared local outputs must not be copied or relayed")
+    monkeypatch.setattr(workspace, "output_chunk", forbidden)
+    monkeypatch.setattr(managed, "_publish_regular_file_tree", forbidden)
+    projected = _project_resident_result(result, report=workspace.retain_outputs(), workspace=workspace,
+        worker_request=workspace.worker_request(), run_store=LocalRunStore(tmp_path / "runs"))
+    assert "/loom-artifacts/" in projected.outputs["result"].uri
+    assert not (workspace.root / "retained-outputs").exists()
+
+
+def test_guarded_recovery_settles_unknown_start_without_claiming_a_process_start(
+    tmp_path,
+) -> None:
+    journal = SQLiteAgentJournal(tmp_path / "journal.sqlite")
+    assignment = _assignment()
+    provider, command = _provider()
+    assert isinstance(command.assignment, ManagedAssignment)
+    journal.persist_request(assignment, {"request": "durable"})
+    journal.prepare_composite(assignment, (command,), {"cpu": provider})
+    journal.accept(assignment.assignment_id)
+    journal.grant(assignment.assignment_id, "fence-1")
+    journal.activate_composite(assignment.assignment_id, (command,), {"cpu": provider})
+    calls = 0
+
+    def ambiguous_launch() -> str:
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("spawn response was lost")
+
+    with pytest.raises(TimeoutError):
+        journal.start_once(
+            assignment.assignment_id,
+            "process-1",
+            ambiguous_launch,
+            start_failure=lambda _error: pytest.fail("unknown launch is not no-start"),
+        )
+    assert journal.read_state(assignment.assignment_id) is AssignmentState.START_UNKNOWN
+    with pytest.raises(ManagedLocalError, match="cannot be invoked again"):
+        journal.start_once(
+            assignment.assignment_id,
+            "process-1",
+            ambiguous_launch,
+            start_failure=lambda _error: pytest.fail("unknown launch is not no-start"),
+        )
+    from loom.pipeline.execution.models import StageWorkerResult
+    from loom.pipeline.status import StageStatus
+
+    result = StageWorkerResult(
+        schema_version=1,
+        run_uri=assignment.run_uri,
+        stage_name=assignment.stage_name,
+        attempt=1,
+        status=StageStatus.CANCELLED,
+        started_at="2030-01-01T00:00:00+00:00",
+        finished_at="2030-01-01T00:00:01+00:00",
+        executor_name="local",
+    )
+    with pytest.raises(ManagedLocalError, match="stale"):
+        journal.record_recovered_start_result(
+            assignment.assignment_id, fence="wrong", result=result.to_dict()
+        )
+    with pytest.raises(ManagedLocalError, match="cannot establish success"):
+        journal.record_recovered_start_result(
+            assignment.assignment_id,
+            fence="fence-1",
+            result=replace(result, status=StageStatus.SUCCEEDED).to_dict(),
+        )
+    assert (
+        journal.record_recovered_start_result(
+            assignment.assignment_id, fence="fence-1", result=result.to_dict()
+        )
+        is AssignmentState.RESULT_DURABLE
+    )
+    assert journal.read_result(assignment.assignment_id) == result
+    assert (
+        journal.acknowledge_terminal(assignment.assignment_id)
+        is AssignmentState.TERMINAL_ACKNOWLEDGED
+    )
+    assert calls == 1

@@ -8,8 +8,10 @@ preparation lifecycle.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+import base64
 import errno
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -20,10 +22,12 @@ import stat
 import tarfile
 from typing import cast
 from uuid import uuid4
+import zlib
 
 from loom.artifacts import ArtifactRef
 from loom.fingerprints import format_digest, hash_mapping, validate_digest
 from loom.io.uris import path_to_file_uri
+from loom.runs.context import SubmissionContext
 from loom.serialization import (
     PlainData,
     stable_json_bytes,
@@ -33,6 +37,7 @@ from loom.serialization import (
 
 from .errors import QueueServiceError
 from .models import validate_queue_id
+from .submitted_execution import SubmittedContainerCapability, SubmittedContainerExecution
 
 
 _MAX_INCLUDES = 100
@@ -42,6 +47,8 @@ PREPARATION_STAGE_TARGET = "loom.preparation.PreparationStage"
 PREPARATION_INPUT_CAPABILITY = "preparation-input-v2"
 PREPARATION_STAGED_INPUT_CAPABILITY = "preparation-staged-input-v1"
 PREPARATION_INPUT_CONTEXT_ENV = "LOOM_PREPARATION_INPUT_CONTEXT"
+PREPARATION_CHILD_INPUT_SCHEMA_VERSION = 10
+PREPARATION_CONTEXT_SCHEMA_VERSION = 6
 
 
 def _relative(value: object, field: str, *, dot: bool = False) -> str:
@@ -150,6 +157,19 @@ def _invocation(instance: object) -> None:
                 "preparation stage executor/adapter inputs are obsolete"
             )
     object.__setattr__(instance, "run_options", freeze_plain_data(options))
+    stages = continuation_stage_names(getattr(instance, "staging_continuation_stages"))
+    object.__setattr__(instance, "staging_continuation_stages", stages)
+
+
+def continuation_stage_names(stages: object) -> tuple[str, ...]:
+    """Canonical names selected for released staging handoff."""
+    if not isinstance(stages, (tuple, list)):
+        raise QueueServiceError("staging_continuation_stages must be a sequence")
+    for name in stages:
+        validate_queue_id(name, "staging continuation stage")
+    if len(set(stages)) != len(stages):
+        raise QueueServiceError("staging_continuation_stages contains duplicate stages")
+    return tuple(sorted(stages))
 
 
 def _invocation_data(instance: object) -> dict[str, PlainData]:
@@ -157,6 +177,8 @@ def _invocation_data(instance: object) -> dict[str, PlainData]:
         "overlays": list(getattr(instance, "overlays")),
         "overrides": list(getattr(instance, "overrides")),
         "run_options": thaw_plain_data(getattr(instance, "run_options")),
+        **({"staging_continuation_stages": list(getattr(instance, "staging_continuation_stages"))}
+           if getattr(instance, "staging_continuation_stages") else {}),
     }
 
 
@@ -170,6 +192,16 @@ class PrepareRunRequest:
     native config strings. Sparse plain run options override authored runtime
     settings using the existing config/profile/invocation precedence. Omitted
     option fields stay omitted through capture, worker checks and publication.
+    An explicit ``execution`` selects immutable submitted container bytes before
+    preparation; omission preserves installed-profile execution.
+    ``input_locations`` is an explicit read-only selection from the protected
+    root catalog for the v3 worker contract. Empty means no dataset inputs;
+    omission preserves the profile's static selection. Locations are normalized,
+    deduplicated and retained in intent, including across replay. Composed stages
+    may narrow this selection but cannot widen it through config or overrides.
+    ``staging_continuation_stages`` names captured downstream stages allowed to
+    continue positively released output staging. It requires protected shared
+    publication and never selects continuation for the preparation worker itself.
     """
 
     operation_id: str
@@ -180,11 +212,43 @@ class PrepareRunRequest:
     overlays: tuple[str, ...] = ()
     overrides: tuple[str, ...] = ()
     run_options: Mapping[str, PlainData] = field(default_factory=dict)
+    context: SubmissionContext | None = None
+    execution: SubmittedContainerExecution | None = None
+    input_locations: tuple[Mapping[str, PlainData], ...] | None = None
+    staging_continuation_stages: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from .managed_local_preparation import _validate_run_name
 
         _invocation(self)
+        if self.execution is not None and not isinstance(
+            self.execution, SubmittedContainerExecution
+        ):
+            raise QueueServiceError("preparation execution is invalid")
+        if self.input_locations is not None:
+            from .shared_execution import location
+            from .submitted_execution import SELECTED_INPUT_WORKER_CONTRACT
+
+            if self.execution is None or self.execution.worker_contract != SELECTED_INPUT_WORKER_CONTRACT:
+                raise QueueServiceError("explicit input locations require the v3 worker contract")
+            if not isinstance(self.input_locations, (tuple, list)):
+                raise QueueServiceError("input_locations must be a sequence")
+            locations = [location(item) for item in self.input_locations]
+            unique = {(str(item["root_id"]), str(item["path"])): item for item in locations}
+            object.__setattr__(self, "input_locations", tuple(
+                freeze_plain_data(unique[key]) for key in sorted(unique)
+            ))
+        if self.context is not None:
+            if not isinstance(self.context, SubmissionContext):
+                raise QueueServiceError("preparation context is invalid")
+            explicit_tags = self.run_options.get("tags", {})
+            if isinstance(explicit_tags, Mapping) and any(
+                key in explicit_tags and explicit_tags[key] != value
+                for key, value in self.context.tags.items()
+            ):
+                raise QueueServiceError("explicit context and run_options tags conflict")
+            if self.context.empty:
+                object.__setattr__(self, "context", None)
         validate_queue_id(self.operation_id, "operation_id")
         validate_queue_id(self.preparation_profile, "preparation_profile")
         if self.run_name is not None:
@@ -203,11 +267,17 @@ class PrepareRunRequest:
             "config_path": self.config_path,
             "preparation_profile": self.preparation_profile,
             **_invocation_data(self),
+            **({"context": self.context.to_dict()} if self.context is not None else {}),
+            **({"execution": self.execution.to_dict()} if self.execution is not None else {}),
+            **({"input_locations": [thaw_plain_data(item) for item in self.input_locations]}
+               if self.input_locations is not None else {}),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "PrepareRunRequest":
-        if set(data) - {"overlays", "overrides", "run_options"} != {
+        if "input_locations" in data and data["input_locations"] is None:
+            raise QueueServiceError("input_locations must be a sequence when present")
+        if set(data) - {"overlays", "overrides", "run_options", "context", "execution", "input_locations", "staging_continuation_stages"} != {
             "operation_id",
             "run_name",
             "source",
@@ -224,6 +294,14 @@ class PrepareRunRequest:
             cast(tuple[str, ...], data.get("overlays", ())),
             cast(tuple[str, ...], data.get("overrides", ())),
             cast(Mapping[str, PlainData], data.get("run_options", {})),
+            None if data.get("context") is None else SubmissionContext.from_dict(
+                cast(Mapping[str, object], data["context"])
+            ),
+            None if "execution" not in data else SubmittedContainerExecution.from_dict(
+                data["execution"]
+            ),
+            cast(tuple[Mapping[str, PlainData], ...] | None, data.get("input_locations")),
+            cast(tuple[str, ...], data.get("staging_continuation_stages", ())),
         )
 
     def intent_digest(self, principal_id: str) -> str:
@@ -377,19 +455,16 @@ def _project_processor(value: object) -> dict[str, PlainData] | None:
     if value is None:
         return None
     if (not isinstance(value, Mapping)
-        or set(value) != ({"schema_version", "callable", "evidence_namespace", "recovery_stage"} | ({"target_prefix"} if value.get("schema_version") == 2 else set()))
-        or type(value["schema_version"]) is not int or value["schema_version"] not in (1, 2)):
+        or set(value) != {"schema_version", "callable", "evidence_namespace", "target_prefix"}
+        or type(value["schema_version"]) is not int or value["schema_version"] != 3):
         raise QueueServiceError("unsupported project preparation capability")
-    if value["schema_version"] == 2:
-        validate_queue_id(value["target_prefix"], "project target prefix")
+    validate_queue_id(value["target_prefix"], "project target prefix")
     reference = value["callable"]
     if (not isinstance(reference, str) or ":" not in reference
         or any(not part.isidentifier() for part in reference.replace(":", ".").split("."))
         or reference.count(":") != 1):
         raise QueueServiceError("project preparation callable is invalid")
     validate_queue_id(value["evidence_namespace"], "project evidence namespace")
-    if value["recovery_stage"] is not None:
-        validate_queue_id(value["recovery_stage"], "project recovery stage")
     return cast(dict[str, PlainData], dict(value))
 
 
@@ -419,7 +494,7 @@ def _project_binding(value: object) -> dict[str, PlainData] | None:
     uri = value["target_run_uri"]
     if "run_store_root_uri" in value:
         root = value["run_store_root_uri"]
-        if processor["schema_version"] != 2 or uri is not None or not isinstance(root, str) or path_to_run_uri(run_uri_to_path(root)) != root:
+        if uri is not None or not isinstance(root, str) or path_to_run_uri(run_uri_to_path(root)) != root:
             raise QueueServiceError("project reconciliation binding is invalid")
         return {"processor": processor, "target_run_uri": None, "run_store_root_uri": root}
     if not isinstance(uri, str) or path_to_run_uri(run_uri_to_path(uri)) != uri:
@@ -427,16 +502,75 @@ def _project_binding(value: object) -> dict[str, PlainData] | None:
     return {"processor": processor, "target_run_uri": uri}
 
 
-def project_target_from_key(binding: Mapping[str, PlainData], key: Mapping[str, PlainData]) -> str:
+def project_target_from_key(
+    binding: Mapping[str, PlainData], key: Mapping[str, PlainData], *,
+    generations: Mapping[str, str] | None = None,
+) -> str:
     """Derive the protected target from a checked complete domain key."""
     from loom.pipeline.stores import run_uri_to_path
 
     processor = cast(Mapping[str, PlainData], binding["processor"])
     if binding["target_run_uri"] is not None:
         return cast(str, binding["target_run_uri"])
+    digest = cast(str, key["digest"])
+    if generations:
+        digest = hash_mapping({"key": dict(key), "generations": dict(generations)}).split(":", 1)[1]
     return _project_target_uri(run_uri_to_path(cast(str, binding["run_store_root_uri"])),
-                               cast(str, processor["target_prefix"]) + cast(str, key["digest"]))
+                               cast(str, processor["target_prefix"]) + digest)
 
+
+
+def _scope_data(
+    local: Mapping[str, PlainData] | None, shared: Mapping[str, PlainData] | None,
+) -> dict[str, PlainData]:
+    if shared is not None:
+        return {"kind": "shared", "binding": thaw_plain_data(shared)}
+    if local is not None:
+        return {"kind": "local", "binding": thaw_plain_data(local)}
+    return {"kind": "unscoped"}
+
+
+def _decode_scope(value: object) -> tuple[object, object]:
+    """Decode the current variant; the existing scope owners validate its binding."""
+    if not isinstance(value, Mapping):
+        raise QueueServiceError("preparation scope is invalid")
+    kind = value.get("kind")
+    if kind == "unscoped" and set(value) == {"kind"}:
+        return None, None
+    if kind in ("local", "shared") and set(value) == {"kind", "binding"} and isinstance(value["binding"], Mapping):
+        return (value["binding"], None) if kind == "local" else (None, value["binding"])
+    raise QueueServiceError("preparation scope fields are invalid")
+
+
+CANDIDATE_ENCODING_METADATA = "loom.preparation.candidate_encoding"
+CANDIDATE_DOCUMENT_ENCODING = "canonical-json.v1"
+
+
+def _candidate_document(candidate: Mapping[str, PlainData]) -> str:
+    raw = stable_json_bytes(candidate)
+    if len(raw) > _MAX_BYTES:
+        return raw.decode("utf-8")
+    return "zlib:" + base64.b64encode(zlib.compress(raw)).decode("ascii")
+
+
+@lru_cache(maxsize=1)
+def _read_candidate_document(document: str) -> Mapping[str, PlainData]:
+    """Admit a repeated grant's immutable verification input once per process."""
+    try:
+        if document.startswith("zlib:"):
+            compressed = base64.b64decode(document[5:], validate=True)
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(compressed, _MAX_BYTES + 1)
+            if len(raw) > _MAX_BYTES or not decoder.eof or decoder.unused_data:
+                raise ValueError("invalid compressed verification input")
+        else:
+            raw = document.encode("utf-8")
+        candidate = json.loads(raw)
+        if not isinstance(candidate, dict) or stable_json_bytes(candidate) != raw:
+            raise ValueError("candidate must be a canonical JSON object")
+        return cast(Mapping[str, PlainData], freeze_plain_data(candidate))
+    except (ValueError, zlib.error) as exc:
+        raise QueueServiceError("invalid compact verification input") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,30 +581,72 @@ class PreparationChildInput:
     preparation_profile: str
     config_path: str
     input_receipt: PreparationInputReceipt
-    profile_descriptor: Mapping[str, PlainData]
+    profile_descriptor: Mapping[str, PlainData] | None
     overlays: tuple[str, ...] = ()
     overrides: tuple[str, ...] = ()
     run_options: Mapping[str, PlainData] = field(default_factory=dict)
     local_scope: Mapping[str, PlainData] | None = None
     project_preparation: Mapping[str, PlainData] | None = None
     candidate: Mapping[str, PlainData] | None = None
+    shared_scope: Mapping[str, PlainData] | None = None
+    generations: Mapping[str, str] | None = None
+    action_verification: Mapping[str, PlainData] | None = None
+    execution: SubmittedContainerExecution | None = None
+    container_capability: SubmittedContainerCapability | None = None
+    staging_continuation_stages: tuple[str, ...] = ()
 
-    def __post_init__(self) -> None:
+    _candidate_document: InitVar[str | None] = None
+    _retained_candidate_document: str | None = field(default=None, init=False, compare=False, repr=False)
+
+    def __post_init__(self, _candidate_document: str | None) -> None:
         from types import MappingProxyType
         from ._remote_stage_execution import ResidentProfileDescriptor
 
+        if self.action_verification is not None:
+            from loom.pipeline._action_verification import action_verification_request
+
+            object.__setattr__(self, "action_verification", freeze_plain_data(action_verification_request(self.action_verification)))
+            project = _project_binding(self.project_preparation)
+            if project is None or cast(Mapping[str, PlainData], project["processor"])["schema_version"] != 3 or self.candidate is not None:
+                raise QueueServiceError("action verification requires installed v3 without a whole-target candidate")
+
+        if self.generations is not None:
+            if not isinstance(self.generations, Mapping) or not self.generations:
+                raise QueueServiceError("fresh generation mapping is invalid")
+            for name, token in self.generations.items():
+                validate_queue_id(name, "fresh stage")
+                validate_queue_id(token, "fresh generation")
+            object.__setattr__(self, "generations", MappingProxyType(dict(self.generations)))
+
+        from .shared_execution import scope
+        object.__setattr__(self, "shared_scope", scope(self.shared_scope))
+        if self.shared_scope is not None and (self.local_scope is not None or not isinstance(self.input_receipt, SharedInputReceipt)):
+            raise QueueServiceError("shared configuration requires shared capture and no local pin")
         object.__setattr__(self, "local_scope", _local_scope(self.local_scope))
-        if self.candidate is not None:
+        if _candidate_document is not None:
+            if self.candidate is not None or self.project_preparation is None or self.action_verification is not None:
+                raise QueueServiceError("compact input requires project candidate verification")
+            object.__setattr__(self, "candidate", _read_candidate_document(_candidate_document))
+            object.__setattr__(self, "_retained_candidate_document", _candidate_document)
+        elif self.candidate is not None:
             if not isinstance(self.candidate, Mapping):
                 raise QueueServiceError("candidate descriptor must be plain data")
             if self.project_preparation is None:
                 raise QueueServiceError("candidate verification requires installed project preparation")
             object.__setattr__(self, "candidate", freeze_plain_data(self.candidate))
         project = _project_binding(self.project_preparation)
-        if project is not None and self.local_scope is None:
+        if project is not None and self.local_scope is None and self.shared_scope is None:
             raise QueueServiceError("project preparation requires protected local policy")
         object.__setattr__(self, "project_preparation", project)
         _invocation(self)
+        if self.shared_scope is not None and "staging_continuation" in self.shared_scope:
+            raise QueueServiceError("preparation worker cannot continue output staging")
+        if self.staging_continuation_stages:
+            from .shared_execution import stage_scope
+
+            if self.shared_scope is None:
+                raise QueueServiceError("staging continuation requires shared preparation")
+            stage_scope({}, {}, self.shared_scope, continue_staging=True)
         validate_queue_id(self.operation_id, "preparation operation_id")
         validate_queue_id(self.preparation_profile, "preparation_profile")
         object.__setattr__(
@@ -478,62 +654,126 @@ class PreparationChildInput:
         )
         if not isinstance(self.input_receipt, (SharedInputReceipt, StagedInputReceipt)):
             raise QueueServiceError("preparation child input receipt is invalid")
-        descriptor = ResidentProfileDescriptor.from_dict(self.profile_descriptor)
-        object.__setattr__(
-            self, "profile_descriptor", MappingProxyType(descriptor.to_dict())
-        )
+        if self.execution is None:
+            if self.container_capability is not None:
+                raise QueueServiceError("container capability requires submitted execution")
+            descriptor = ResidentProfileDescriptor.from_dict(self.profile_descriptor)
+            object.__setattr__(
+                self, "profile_descriptor", MappingProxyType(descriptor.to_dict())
+            )
+        else:
+            if (
+                not isinstance(self.execution, SubmittedContainerExecution)
+                or not isinstance(self.container_capability, SubmittedContainerCapability)
+                or self.profile_descriptor is not None
+                or self.local_scope is not None
+                or self.shared_scope is None
+                or not isinstance(self.input_receipt, SharedInputReceipt)
+            ):
+                raise QueueServiceError("submitted preparation binding requires one shared container policy")
+            self.container_capability.require_execution(self.execution)
+            if (
+                self.shared_scope["roots"] != self.container_capability.workload_roots
+                or (None if project is None else project["processor"])
+                != self.execution.project_integration
+            ):
+                raise QueueServiceError("submitted preparation policy or integration conflicts")
 
-    def to_dict(self) -> dict[str, PlainData]:
+    def execution_data(self) -> dict[str, PlainData]:
+        """The exact workload selection shared by child and report boundaries."""
+        if self.execution is None:
+            assert self.profile_descriptor is not None
+            return {"profile_descriptor": dict(self.profile_descriptor)}
+        assert self.container_capability is not None
         return {
-            "schema_version": 5 if self.candidate is not None or (self.project_preparation is not None and self.project_preparation["target_run_uri"] is None) else 4 if self.project_preparation is not None else 2 if self.local_scope is None else 3,
-            **({"candidate": thaw_plain_data(self.candidate)} if self.candidate is not None or (self.project_preparation is not None and self.project_preparation["target_run_uri"] is None) else {}),
-            **({"project_preparation": dict(self.project_preparation)} if self.project_preparation is not None else {}),
-            **({"local_scope": dict(self.local_scope)} if self.local_scope is not None else {}),
+            "execution": self.execution.to_dict(),
+            "container_capability": self.container_capability.to_dict(),
+        }
+
+    def to_dict(self, *, compact_candidate: bool = False) -> dict[str, PlainData]:
+        purpose: dict[str, PlainData] = {"kind": "generic"}
+        if self.project_preparation is not None:
+            purpose = {"kind": "project", "binding": thaw_plain_data(self.project_preparation)}
+            if self.candidate is not None:
+                if compact_candidate and (self._retained_candidate_document is not None or self.staging_continuation_stages):
+                    document = self._retained_candidate_document
+                    if document is None:
+                        # A scalar avoids order-encoding this already ordered configuration
+                        # again in the stage plan, its fingerprint and the runtime snapshot.
+                        document = _candidate_document(self.candidate)
+                    purpose["candidate_json"] = document
+                else:
+                    purpose["candidate"] = thaw_plain_data(self.candidate)
+            if self.action_verification is not None:
+                purpose["kind"] = "verify_result"
+                purpose["request"] = thaw_plain_data(self.action_verification)
+        return {
+            "schema_version": 11 if self.execution is not None else PREPARATION_CHILD_INPUT_SCHEMA_VERSION,
             "operation_id": self.operation_id,
             "preparation_profile": self.preparation_profile,
             "config_path": self.config_path,
             "input_receipt": self.input_receipt.to_dict(),
-            "profile_descriptor": dict(self.profile_descriptor),
+            **self.execution_data(),
+            "scope": _scope_data(self.local_scope, self.shared_scope),
+            "purpose": purpose,
+            **({"generations": dict(self.generations)} if self.generations is not None else {}),
             **_invocation_data(self),
         }
 
     @classmethod
     def from_dict(cls, value: object) -> "PreparationChildInput":
-        if (
-            not isinstance(value, Mapping)
-            or set(value)
-            != ({
-                "schema_version",
-                "operation_id",
-                "preparation_profile",
-                "config_path",
-                "input_receipt",
-                "profile_descriptor",
-                "overlays",
-                "overrides",
-                "run_options",
-            } | ({"local_scope"} if value.get("schema_version") in (3, 4, 5) else set())
-                | ({"project_preparation"} if value.get("schema_version") in (4, 5) else set()) | ({"candidate"} if value.get("schema_version") == 5 else set()))
+        required = {
+            "schema_version", "operation_id", "preparation_profile", "config_path",
+            "input_receipt", "scope", "purpose",
+            "overlays", "overrides", "run_options",
+        }
+        submitted = isinstance(value, Mapping) and "execution" in value
+        required |= {"execution", "container_capability"} if submitted else {"profile_descriptor"}
+        if (not isinstance(value, Mapping)
             or type(value.get("schema_version")) is not int
-            or value.get("schema_version") not in (2, 3, 4, 5)
-            or (value.get("schema_version") in (3, 4, 5) and value.get("local_scope") is None)
-            or (value.get("schema_version") in (4, 5) and value.get("project_preparation") is None)
-            or not isinstance(value.get("input_receipt"), Mapping)
+            or value["schema_version"] != (11 if submitted else PREPARATION_CHILD_INPUT_SCHEMA_VERSION)
+            or not required <= set(value) or set(value) - required - {"generations", "staging_continuation_stages"}
+            or not isinstance(value["input_receipt"], Mapping)):
+            raise QueueServiceError("preparation child input fields or schema are unsupported")
+        local, shared = _decode_scope(value["scope"])
+        purpose = value["purpose"]
+        if not isinstance(purpose, Mapping):
+            raise QueueServiceError("preparation purpose is invalid")
+        kind = purpose.get("kind")
+        fields = set(purpose)
+        if not (
+            (kind == "generic" and fields == {"kind"})
+            or (kind == "project" and fields in ({"kind", "binding"}, {"kind", "binding", "candidate"}, {"kind", "binding", "candidate_json"}))
+            or (kind == "verify_result" and fields == {"kind", "binding", "request"})
         ):
-            raise QueueServiceError("preparation child input is invalid")
-        return cls(
-            cast(str, value["operation_id"]),
-            cast(str, value["preparation_profile"]),
-            cast(str, value["config_path"]),
-            input_receipt_from_dict(value["input_receipt"]),
-            cast(Mapping[str, PlainData], value["profile_descriptor"]),
-            cast(tuple[str, ...], value["overlays"]),
-            cast(tuple[str, ...], value["overrides"]),
-            cast(Mapping[str, PlainData], value["run_options"]),
-            _local_scope(value.get("local_scope")),
-            _project_binding(value.get("project_preparation")),
-            cast(Mapping[str, PlainData] | None, value.get("candidate")),
+            raise QueueServiceError("preparation purpose fields are invalid")
+        compact = "candidate_json" in purpose
+        document = purpose.get("candidate_json")
+        if compact and not isinstance(document, str):
+            raise QueueServiceError("compact verification input must be a string")
+        result = cls(
+            operation_id=cast(str, value["operation_id"]),
+            preparation_profile=cast(str, value["preparation_profile"]),
+            config_path=cast(str, value["config_path"]),
+            input_receipt=input_receipt_from_dict(value["input_receipt"]),
+            profile_descriptor=cast(Mapping[str, PlainData] | None, value.get("profile_descriptor")),
+            overlays=cast(tuple[str, ...], value["overlays"]),
+            overrides=cast(tuple[str, ...], value["overrides"]),
+            run_options=cast(Mapping[str, PlainData], value["run_options"]),
+            local_scope=cast(Mapping[str, PlainData] | None, local),
+            shared_scope=cast(Mapping[str, PlainData] | None, shared),
+            project_preparation=cast(Mapping[str, PlainData] | None, purpose.get("binding")),
+            candidate=cast(Mapping[str, PlainData] | None, purpose.get("candidate")),
+            _candidate_document=cast(str | None, document),
+            generations=cast(Mapping[str, str] | None, value.get("generations")),
+            action_verification=cast(Mapping[str, PlainData] | None, purpose.get("request")),
+            execution=SubmittedContainerExecution.from_dict(value["execution"]) if submitted else None,
+            container_capability=SubmittedContainerCapability.from_dict(value["container_capability"]) if submitted else None,
+            staging_continuation_stages=cast(tuple[str, ...], value.get("staging_continuation_stages", ())),
         )
+        if result.to_dict(compact_candidate=compact) != thaw_plain_data(value):
+            raise QueueServiceError("preparation child input is not current canonical data")
+        return result
 
 
 def _capture_selected_source(

@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import cast
 
 from loom.pipeline.planning import ExecutionPlan
-from loom.pipeline.orchestration import ExecutionRequirement
+from loom.pipeline.orchestration import (
+    ExecutionRequirement, ManagedExecutionRequirement, SubmittedContainerRequirement,
+)
 from loom.pipeline.runtime import (
     ExecutionRoute,
     ExecutionRouteKind,
@@ -48,7 +50,7 @@ from .local_daemon import (
 )
 
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 7
 _RECORD_NAME = "managed_local_runtime.json"
 
 
@@ -58,7 +60,7 @@ def prepare_managed_local_runtime_record(
     run_uri: str,
     plan: ExecutionPlan,
     pipeline: PipelineSpec,
-    execution_requirements: Mapping[str, ExecutionRequirement],
+    execution_requirements: Mapping[str, ManagedExecutionRequirement],
     options: RunOptions | Mapping[str, object] | None = None,
     slurm_profiles: Sequence[SlurmReadyStageProfile] = (),
     scheduling_components: LocalDaemonSchedulingComponents | None = None,
@@ -80,6 +82,10 @@ def prepare_managed_local_runtime_record(
         slurm_profiles=slurm_profiles,
         scheduling_components=scheduling_components,
     )
+    return _write_runtime_record_payload(store, run_uri, payload)
+
+
+def _write_runtime_record_payload(store: LocalRunStore, run_uri: str, payload: dict[str, PlainData]) -> str:
     payload["digest"] = _digest(payload)
     path = _record_path(store, run_uri)
     atomic_write_json(path, payload)
@@ -94,10 +100,11 @@ def _runtime_record_matches_current_intent(
     run_uri: str,
     plan: ExecutionPlan,
     pipeline: PipelineSpec,
-    execution_requirements: Mapping[str, ExecutionRequirement],
+    execution_requirements: Mapping[str, ManagedExecutionRequirement],
     options: RunOptions | Mapping[str, object] | None = None,
     slurm_profiles: Sequence[SlurmReadyStageProfile] = (),
     scheduling_components: LocalDaemonSchedulingComponents | None = None,
+    placements: dict[str, PlainData] | None = None,
 ) -> bool:
     """Return whether a verified record is the current executable intent.
 
@@ -115,6 +122,7 @@ def _runtime_record_matches_current_intent(
         options=options,
         slurm_profiles=slurm_profiles,
         scheduling_components=scheduling_components,
+        placements=placements,
     )
     expected["digest"] = _digest(expected)
     return dict(record) == expected
@@ -126,17 +134,18 @@ def _runtime_payload(
     run_uri: str,
     plan: ExecutionPlan,
     pipeline: PipelineSpec,
-    execution_requirements: Mapping[str, ExecutionRequirement],
+    execution_requirements: Mapping[str, ManagedExecutionRequirement],
     options: RunOptions | Mapping[str, object] | None = None,
     slurm_profiles: Sequence[SlurmReadyStageProfile] = (),
     scheduling_components: LocalDaemonSchedulingComponents | None = None,
+    placements: dict[str, PlainData] | None = None,
 ) -> dict[str, PlainData]:
     """Build the exact payload shared by preparation and replay comparison."""
 
     if plan.run_uri != run_uri or set(plan.stage_order) != set(pipeline.stage_names):
         raise QueueServiceError("managed-local runtime preparation identity conflicts")
     if set(execution_requirements) != set(plan.stage_order) or any(
-        not isinstance(value, ExecutionRequirement)
+        not isinstance(value, (ExecutionRequirement, SubmittedContainerRequirement))
         for value in execution_requirements.values()
     ):
         raise QueueServiceError(
@@ -153,6 +162,49 @@ def _runtime_payload(
         raise QueueServiceError("managed-local runtime requires the local executor")
     runtime_options = normalized.to_dict()
     _reject_forbidden(runtime_options, path="runtime_options")
+    resolved_snapshot = store.read_config_snapshot(run_uri, "resolved")
+    if resolved_snapshot is None:
+        raise QueueServiceError(
+            "managed-local preparation requires a resolved config snapshot"
+        )
+    if placements is None:
+        placements = _runtime_placements(pipeline, normalized, slurm_profiles, scheduling_components)
+    from loom.pipeline._project_contracts import prepared_contracts_digest
+    contracts_digest = prepared_contracts_digest(store, run_uri)
+    composition_ref = store._composition_reference_from_metadata(run_uri)
+    if composition_ref is not None:
+        store.read_composition_manifest(run_uri)
+    return {
+        "schema_version": (
+            8 if parallel_execution_options(normalized).max_parallel_stages is None
+            else _SCHEMA_VERSION
+        ),
+        **({"composition_manifest_ref": composition_ref} if composition_ref is not None else {}),
+        **({"project_contracts_digest": contracts_digest} if contracts_digest is not None else {}),
+        "run_uri": run_uri,
+        "plan": plan.to_dict(),
+        "plan_digest": _digest(plan.to_dict()),
+        "pipeline_digest": hashlib.sha256(
+            resolved_snapshot.encode("utf-8")
+        ).hexdigest(),
+        "runtime_options": runtime_options,
+        "placements": placements,
+        "execution_requirements": {
+            name: execution_requirements[name].to_dict() for name in plan.stage_order
+        },
+        "max_parallel_stages": parallel_execution_options(
+            normalized
+        ).max_parallel_stages,
+    }
+
+
+def _runtime_placements(
+    pipeline: PipelineSpec,
+    normalized: RunOptions,
+    slurm_profiles: Sequence[SlurmReadyStageProfile],
+    scheduling_components: LocalDaemonSchedulingComponents | None,
+) -> dict[str, PlainData]:
+    """Resolve protected scheduling components before transmitting inert placement decisions."""
     composition = scheduling_components or _default_scheduling_components()
     if not isinstance(composition, LocalDaemonSchedulingComponents):
         raise QueueServiceError("managed-local scheduling composition is invalid")
@@ -160,11 +212,6 @@ def _runtime_payload(
     preference_scorers = {
         item.descriptor.kind: item for item in composition.preference_scorers
     }
-    resolved_snapshot = store.read_config_snapshot(run_uri, "resolved")
-    if resolved_snapshot is None:
-        raise QueueServiceError(
-            "managed-local preparation requires a resolved config snapshot"
-        )
     runtime = resolve_run_runtime(normalized, stage_ids=pipeline.stage_names)
     profiles = _slurm_profile_registry(slurm_profiles)
     placements: dict[str, PlainData] = {}
@@ -196,23 +243,7 @@ def _runtime_payload(
             planners=planners,
             resource_policy=exact.resource_policy,
         ).to_dict()
-    return {
-        "schema_version": _SCHEMA_VERSION,
-        "run_uri": run_uri,
-        "plan": plan.to_dict(),
-        "plan_digest": _digest(plan.to_dict()),
-        "pipeline_digest": hashlib.sha256(
-            resolved_snapshot.encode("utf-8")
-        ).hexdigest(),
-        "runtime_options": runtime_options,
-        "placements": placements,
-        "execution_requirements": {
-            name: execution_requirements[name].to_dict() for name in plan.stage_order
-        },
-        "max_parallel_stages": parallel_execution_options(
-            normalized
-        ).max_parallel_stages,
-    }
+    return placements
 
 
 def _stage_placement_policy(
@@ -236,20 +267,27 @@ def _stage_placement_policy(
         raise QueueServiceError("stage placement pool must be non-empty")
     if target is not None and (not isinstance(target, str) or not target):
         raise QueueServiceError("stage placement target must be non-empty or null")
+    route = _execution_route(raw.get("execution_route"), slurm_profiles)
+    # Slurm checks the protected profile and shared bindings at dispatch and
+    # bootstrap; resident offer attributes apply only to managed-agent selection.
+    constraints = (
+        _preparation_constraints(stage, hard_evaluators)
+        if route.kind is ExecutionRouteKind.MANAGED_AGENT else ()
+    )
     return StagePlacementPolicy(
         pool_name=pool,
         target=cast(str | None, target),
         default_resources=ResourceRequest(
             entries={"cpu": ResourceEntry("cpu", 1, "count")}
         ),
-        hard_constraints=_preparation_constraints(stage, hard_evaluators),
+        hard_constraints=constraints,
         preferences=_resolved_preferences(
             stage,
             resources,
             raw.get("preferences"),
             preference_scorers=preference_scorers,
         ),
-        route=_execution_route(raw.get("execution_route"), slurm_profiles),
+        route=route,
     )
 
 
@@ -265,22 +303,44 @@ def _preparation_constraints(
     )
     from ._remote_stage_execution import ResidentProfileDescriptor
 
+    from .shared_execution import (
+        SHARED_EXECUTION_SCOPE, STAGING_CONTINUATION_CAPABILITY,
+        scope, attributes, staging_continuation_required,
+    )
+    shared = scope(stage.fingerprint_fields.get(SHARED_EXECUTION_SCOPE))
+    constraints = ()
+    if shared is not None:
+        evaluator = evaluators.get("attribute")
+        if evaluator is None:
+            raise QueueServiceError("shared execution requires the attribute evaluator")
+        required = attributes(shared)
+        if staging_continuation_required(stage.factory.target_path, stage.stage_config, stage.fingerprint_fields):
+            required["staging_continuation_capability"] = STAGING_CONTINUATION_CAPABILITY
+        constraints = (HardConstraintSpec("shared-execution", "attribute",
+            {"attributes": required}, evaluator.descriptor),)
     if stage.factory.target_path != PREPARATION_STAGE_TARGET:
-        return ()
+        return constraints
     binding = PreparationChildInput.from_dict(stage.stage_config)
-    profile = ResidentProfileDescriptor.from_dict(binding.profile_descriptor)
+    from .submitted_execution import SELECTED_INPUT_WORKER_CONTRACT
+    selection = (
+        ({"container_execution_policy_fingerprint": binding.container_capability.execution_policy_fingerprint}
+         if binding.execution is not None and binding.execution.worker_contract == SELECTED_INPUT_WORKER_CONTRACT
+         else {"container_policy_fingerprint": binding.container_capability.fingerprint})
+        if binding.container_capability is not None else
+        {"resident_profile_fingerprint": ResidentProfileDescriptor.from_dict(binding.profile_descriptor).fingerprint}
+    )
     evaluator = evaluators.get("attribute")
     if evaluator is None:
         raise QueueServiceError(
             "preparation requires the attribute constraint evaluator"
         )
-    return (
+    return constraints + (
         HardConstraintSpec(
             "preparation-input",
             "attribute",
             {
                 "attributes": {
-                    "resident_profile_fingerprint": profile.fingerprint,
+                    **selection,
                     "preparation_input_capability": PREPARATION_INPUT_CAPABILITY,
                     **(
                         {"preparation_staged_capability": PREPARATION_STAGED_INPUT_CAPABILITY}
@@ -352,6 +412,7 @@ def _resolved_preferences(
         "gpu_model_order": "gpu_model",
         "resource_attribute_order": "resource_attribute",
         "packing": "packing",
+        "spreading": "spreading",
     }
     tiers = {
         "agent_order": 0,
@@ -359,6 +420,11 @@ def _resolved_preferences(
         "resource_attribute_order": 1,
         "packing": 2,
     }
+    # Opt-in spreading precedes hardware preferences. Existing declarations
+    # retain their tiers and fingerprints when spreading is absent.
+    if any(isinstance(item, Mapping) and item.get("kind") == "spreading" for item in value):
+        tiers = {kind: tier + 1 for kind, tier in tiers.items()}
+    tiers["spreading"] = 0
     for index, item in enumerate(value):
         if not isinstance(item, Mapping):
             raise QueueServiceError("stage placement preference is invalid")
@@ -384,7 +450,7 @@ def _resolved_preferences(
         data: dict[str, PlainData]
         utility_min = 0
         utility_max = 0
-        if kind == "packing":
+        if kind in {"packing", "spreading"}:
             _exact_preference_fields(item, {"kind", "fallback_after_seconds"})
             data = {}
             utility_min = -(2**63) + 1
@@ -480,10 +546,19 @@ def load_managed_local_runtime_record(
             "managed-local admission requires a fresh exact runtime record"
         )
     try:
-        data = json_loads(path.read_text(encoding="utf-8"), path=str(path))
+        data = json_loads(store._read_document_bytes(path).decode("utf-8"), path=str(path))
     except Exception as exc:
         raise QueueServiceError("managed-local runtime record is corrupt") from exc
-    if not isinstance(data, Mapping) or set(data) != {
+    if (
+        not isinstance(data, Mapping)
+        or type(data.get("schema_version")) is not int
+        or data["schema_version"] not in {_SCHEMA_VERSION, 8}
+    ):
+        raise QueueServiceError(
+            "managed-local runtime record schema is unsupported; finish or cancel "
+            "the saved work in its pinned environment and prepare a fresh identity"
+        )
+    required = {
         "schema_version",
         "run_uri",
         "plan",
@@ -494,25 +569,35 @@ def load_managed_local_runtime_record(
         "execution_requirements",
         "max_parallel_stages",
         "digest",
-    }:
+    }
+    optional = {"project_contracts_digest", "composition_manifest_ref"}
+    if not required.issubset(data) or set(data) - required - optional:
         raise QueueServiceError("managed-local runtime record is unsupported")
     try:
         payload = ensure_plain_data(dict(data), path="managed_local_runtime")
     except Exception as exc:
         raise QueueServiceError("managed-local runtime record is invalid") from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != _SCHEMA_VERSION
-    ):
-        raise QueueServiceError(
-            "managed-local runtime record schema is unsupported; finish or cancel "
-            "the saved work in its pinned environment and prepare a fresh identity"
-        )
+    if not isinstance(payload, dict):
+        raise QueueServiceError("managed-local runtime record is invalid")
     if payload.get("run_uri") != run_uri:
         raise QueueServiceError("managed-local runtime record belongs to another run")
     digest = payload.pop("digest", None)
     if not isinstance(digest, str) or digest != _digest(payload):
         raise QueueServiceError("managed-local runtime record digest conflicts")
+    from ._phase_timing import phase
+
+    with phase("composition_provenance_validation"):
+        if "composition_manifest_ref" in payload:
+            try:
+                store._validate_composition_reference(run_uri, payload["composition_manifest_ref"])
+                store.read_composition_manifest(run_uri)
+            except Exception as exc:
+                raise QueueServiceError("managed composition reference is missing or changed") from exc
+        if "project_contracts_digest" in payload:
+            from loom.pipeline._project_contracts import prepared_contracts_digest
+            actual = prepared_contracts_digest(store, run_uri)
+            if actual is None or actual != payload["project_contracts_digest"]:
+                raise QueueServiceError("managed project report reference is missing or changed")
     plan = payload.get("plan")
     if not isinstance(plan, Mapping) or payload.get("plan_digest") != _digest(plan):
         raise QueueServiceError("managed-local runtime record plan identity conflicts")
@@ -535,7 +620,7 @@ def load_managed_local_runtime_record(
             "managed-local runtime record execution requirements are invalid"
         ) from exc
     max_parallel_stages = payload.get("max_parallel_stages")
-    if (
+    if not (data["schema_version"] == 8 and max_parallel_stages is None) and (
         isinstance(max_parallel_stages, bool)
         or not isinstance(max_parallel_stages, int)
         or max_parallel_stages < 1

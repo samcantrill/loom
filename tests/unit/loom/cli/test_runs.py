@@ -41,7 +41,35 @@ from loom.runs import (
 )
 
 
+def test_runs_index_discovery_only_refreshes_without_summary_catalog(tmp_path):
+    from loom.pipeline.stores import LocalRunStore, path_to_run_uri
+
+    root = tmp_path / 'runs'
+    LocalRunStore(root).create_run(path_to_run_uri(root / 'one'))
+    stdout, stderr = io.StringIO(), io.StringIO()
+    assert main(['runs', 'index', str(root), '--discovery-only', '--format', 'json'],
+                stdout=stdout, stderr=stderr) == 0
+    assert not stderr.getvalue()
+    value = json.loads(stdout.getvalue())
+    assert value['result']['indexed_count'] == 1
+    assert not (root / '.loom_catalog/catalog.sqlite').exists()
+
+
 pytestmark = pytest.mark.unit
+
+
+def test_retired_pipeline_filter_refuses_before_catalogue_access(tmp_path):
+    collection = tmp_path / "absent"
+    stderr = io.StringIO()
+    assert (
+        main(
+            ["runs", "list", str(collection), "--pipeline-fingerprint", "old"],
+            stderr=stderr,
+        )
+        == 2
+    )
+    assert "unrecognized arguments" in stderr.getvalue()
+    assert not collection.exists()
 
 
 def test_runs_index_json_preserves_warning_details(
@@ -110,7 +138,6 @@ def test_runs_list_builds_filters_and_formats_text(
                     run_uri="file:///tmp/runs/a",
                     status="SUCCEEDED",
                     config_fingerprint="config-a",
-                    pipeline_fingerprint="pipeline-a",
                     git_commit="abc123",
                 )
             ]
@@ -132,8 +159,6 @@ def test_runs_list_builds_filters_and_formats_text(
                 "project=demo",
                 "--config-fingerprint",
                 "config-a",
-                "--pipeline-fingerprint",
-                "pipeline-a",
                 "--commit",
                 "abc123",
                 "--stage-status",
@@ -159,7 +184,6 @@ def test_runs_list_builds_filters_and_formats_text(
         (RunFilterKind.RUN_STATUS, None, "SUCCEEDED"),
         (RunFilterKind.TAG, "project", "demo"),
         (RunFilterKind.CONFIG_FINGERPRINT, None, "config-a"),
-        (RunFilterKind.PIPELINE_FINGERPRINT, None, "pipeline-a"),
         (RunFilterKind.GIT_COMMIT, None, "abc123"),
         (RunFilterKind.STAGE_STATUS, "build", "SUCCEEDED"),
         (RunFilterKind.ARTIFACT_IDENTITY, "build.out", "build/out"),

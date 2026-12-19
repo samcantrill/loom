@@ -90,13 +90,15 @@ def main() -> None:
     service = load_coordinator_service_config(
         coordinator_config, env_file=coordinator_environment
     )
+    composed = compose_config(HERE / "pipeline.yaml")
+    (work,) = composed.cfg.pipeline.stages
     receipt = recorder.python(
         "prepare_managed_run",
         lambda: prepare_managed_run(
             service,
-            compose_config(HERE / "pipeline.yaml"),
+            composed,
             "remote-lifecycle",
-            execution_requirements={"work": requirement},
+            execution_requirements={work.name: requirement},
         ),
     )
 
@@ -134,44 +136,14 @@ def main() -> None:
                 "agent detail did not preserve the discovered session fence"
             )
 
-        drain = recorder.cli(
-            "queue",
-            "daemon-agent-drain",
-            "--endpoint",
-            str(endpoint),
-            "--operation-id",
-            "example-remote-drain",
-            "--agent-id",
-            "machine-B",
-            "--session-id",
-            str(detail["session_id"]),
-            "--config-revision",
-            str(detail["config_revision"]),
-            "--pool",
-            "default",
-            "--reason",
-            "example-maintenance",
+        _drain_agent(
+            recorder,
+            endpoint,
+            detail,
+            coordinator_id=str(status["coordinator_id"]),
+            operation_id="example-remote-drain",
+            reason="example-maintenance",
         )
-        drained = recorder.cli(
-            "queue",
-            "daemon-operation-wait",
-            "--endpoint",
-            str(endpoint),
-            "example-remote-drain",
-            "--timeout",
-            "15",
-        )
-        operation = recorder.cli(
-            "queue",
-            "daemon-operation",
-            "--endpoint",
-            str(endpoint),
-            "example-remote-drain",
-        )
-        if drain["state"] not in {"pending_delivery", "applied"}:
-            raise RuntimeError("guarded drain was not durably accepted")
-        if drained["kind"] != "TERMINAL" or operation["state"] != "applied":
-            raise RuntimeError("remote agent did not apply the guarded drain")
 
         resume = recorder.cli(
             "queue",
@@ -180,6 +152,8 @@ def main() -> None:
             str(endpoint),
             "--operation-id",
             "example-remote-resume",
+            "--expected-coordinator-id",
+            str(status["coordinator_id"]),
             "--agent-id",
             "machine-B",
             "--session-id",
@@ -294,6 +268,21 @@ def main() -> None:
                 "remote result relay returned unexpected artifact contents"
             )
         recorder.started_pids.add(report["worker_pid"])
+
+        # A pending work poll keeps the supervisor alive across an interrupt.
+        # Drain the restarted session before stopping this disposable deployment.
+        teardown_id = "example-remote-teardown"
+        restarted = recorder.cli(
+            "queue", "daemon-agent", "--endpoint", str(endpoint), "machine-B"
+        )
+        _drain_agent(
+            recorder,
+            endpoint,
+            restarted,
+            coordinator_id=str(status["coordinator_id"]),
+            operation_id=teardown_id,
+            reason="example-complete",
+        )
     finally:
         try:
             try:
@@ -321,7 +310,7 @@ def main() -> None:
         io_probe="PASS",
         coordinator_id=status["coordinator_id"],
         agent_id="machine-B",
-        final_operation="example-remote-resume",
+        final_operation=teardown_id,
         run_uri=receipt.run_uri,
         result=completed["state"],
         foreground_stop_returncode=stopped_returncode,
@@ -333,6 +322,57 @@ def main() -> None:
         report_value=report["value"],
         root=str(root),
     )
+
+
+def _drain_agent(
+    recorder: JourneyRecorder,
+    endpoint: Path,
+    detail: dict[str, object],
+    *,
+    coordinator_id: str,
+    operation_id: str,
+    reason: str,
+) -> None:
+    drain = recorder.cli(
+        "queue",
+        "daemon-agent-drain",
+        "--endpoint",
+        str(endpoint),
+        "--operation-id",
+        operation_id,
+        "--expected-coordinator-id",
+        coordinator_id,
+        "--agent-id",
+        "machine-B",
+        "--session-id",
+        str(detail["session_id"]),
+        "--config-revision",
+        str(detail["config_revision"]),
+        "--pool",
+        "default",
+        "--reason",
+        reason,
+    )
+    drained = recorder.cli(
+        "queue",
+        "daemon-operation-wait",
+        "--endpoint",
+        str(endpoint),
+        operation_id,
+        "--timeout",
+        "15",
+    )
+    operation = recorder.cli(
+        "queue",
+        "daemon-operation",
+        "--endpoint",
+        str(endpoint),
+        operation_id,
+    )
+    if drain["state"] not in {"pending_delivery", "applied"}:
+        raise RuntimeError("guarded drain was not durably accepted")
+    if drained["kind"] != "TERMINAL" or operation["state"] != "applied":
+        raise RuntimeError("remote agent did not apply the guarded drain")
 
 
 def _running_work(

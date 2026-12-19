@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
@@ -54,6 +55,77 @@ from loom.pipeline.stores.sqlite_authority import (
 pytestmark = pytest.mark.unit
 
 
+def test_revision_status_observes_existing_run_without_building_snapshot(tmp_path, monkeypatch):
+    from loom.pipeline.stores import sqlite_authority
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("revision and status should not materialize stages or attempts")
+
+    monkeypatch.setattr(sqlite_authority, "_snapshot", unexpected)
+    uri = path_to_run_uri(tmp_path / "run")
+    authority = SQLitePerRunAuthorityStore(uri)
+    with pytest.raises(AuthoritySchemaError, match="missing"):
+        authority.read_revision_status(uri)
+    assert not _authority_database_path(uri).exists()
+    created = authority.create_run(uri)
+    assert authority.read_revision_status(uri) == (created, RunStatus.CREATED)
+    planned = authority.transition_run(uri, from_status=RunStatus.CREATED, to_status=RunStatus.PLANNED)
+    assert authority.read_revision_status(uri) == (planned.revision, RunStatus.PLANNED)
+
+
+def test_explicit_sqlite_policy_survives_authority_restart(tmp_path):
+    from loom._sqlite_policy import SQLitePolicy
+    from loom.pipeline.stores.coordinator_authority import (
+        EmbeddedCoordinatorAuthorityFactory, coordinator_authority_identity,
+    )
+
+    private = tmp_path / "authority"
+    private.mkdir(mode=0o700)
+    factory = EmbeddedCoordinatorAuthorityFactory(
+        private, tmp_path / "deployment", sqlite_policy=SQLitePolicy("delete", "extra", 4321)
+    )
+    legacy = EmbeddedCoordinatorAuthorityFactory(private, tmp_path / "deployment")
+    assert set(coordinator_authority_identity(legacy)) == {"family", "binding"}
+    assert coordinator_authority_identity(factory) == {
+        **coordinator_authority_identity(legacy),
+        "sqlite": {"journal_mode": "delete", "synchronous": "extra", "busy_timeout_ms": 4321},
+    }
+    uri = path_to_run_uri(tmp_path / "run")
+    store = factory._store(uri)
+    store.create_run(uri)
+    store.append_audit_event(uri, PipelineEvent(scope=EventScope.run(), event_type="run.created"))
+    reopened = factory(uri)
+    assert len(reopened.list_audit_events(uri)) == 1
+    database = _authority_database_path(uri, store._state_root)
+    with reopened._connect(database, write=True) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert connection.execute("PRAGMA synchronous").fetchone()[0] == 3
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
+    assert not Path(str(database) + "-wal").exists()
+
+
+def test_audit_events_require_retained_current_record_before_mutation(
+    tmp_path: Path,
+) -> None:
+    run_uri = path_to_run_uri(tmp_path / "run")
+    store = SQLitePerRunAuthorityStore()
+    store.create_run(run_uri)
+    event = PipelineEvent(scope=EventScope.run(), event_type="run.created")
+    store.append_audit_event(run_uri, event)
+    database = _authority_database_path(run_uri)
+    # Older audit writers retained only the individual columns after schema upgrades.
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE audit_events SET event_json = NULL")
+    before = database.read_bytes()
+
+    with pytest.raises(AuthorityStoreError, match="requires current event_json"):
+        store.list_audit_events(run_uri)
+    with pytest.raises(AuthorityStoreError, match="requires current event_json"):
+        store.append_audit_event(run_uri, event)
+
+    assert database.read_bytes() == before
+
+
 @dataclass(slots=True)
 class FrozenClock:
     value: str = "2020-01-01T00:00:00Z"
@@ -83,6 +155,7 @@ def _prepared_request(
         next_attempt=next_attempt,
         owner_id="coordinator",
         plan_fingerprint="plan-1",
+        input_bindings=(),
         bound_inputs={},
         upstream_commits={},
         retry_decision_id=retry_decision_id,
@@ -186,13 +259,33 @@ def test_create_run_fails_loudly_for_incomplete_existing_schema(
 
     check = store.check_schema(run_uri)
     assert check.failure is not None
-    assert check.failure.kind is AuthoritySchemaFailureKind.INVALID
+    assert check.failure.kind is AuthoritySchemaFailureKind.UNSUPPORTED_OLDER
 
-    with pytest.raises(AuthoritySchemaError, match="incomplete or invalid"):
+    with pytest.raises(AuthoritySchemaError, match="unsupported older"):
         store.create_run(run_uri)
 
 
-def test_complete_v1_database_migrates_output_commit_without_losing_facts(
+@pytest.mark.parametrize("damage", ["metadata", "audit_events"])
+def test_create_run_refuses_incomplete_current_database_without_repair(tmp_path: Path, damage: str) -> None:
+    run_uri = path_to_run_uri(tmp_path / "run")
+    store = SQLitePerRunAuthorityStore(clock=FrozenClock())
+    store.create_run(run_uri)
+    database = _authority_database_path(run_uri)
+    with sqlite3.connect(database) as conn:
+        if damage == "metadata":
+            conn.execute("DELETE FROM metadata WHERE key = 'schema_version'")
+        else:
+            conn.execute("DROP TABLE audit_events")
+    conn.close()
+    before = {path.name: path.read_bytes() for path in database.parent.iterdir()}
+
+    with pytest.raises(AuthoritySchemaError):
+        store.create_run(run_uri)
+
+    assert {path.name: path.read_bytes() for path in database.parent.iterdir()} == before
+
+
+def test_retired_output_commit_database_is_refused_without_changes(
     tmp_path: Path,
 ) -> None:
     run_uri = path_to_run_uri(tmp_path / "run")
@@ -202,7 +295,7 @@ def test_complete_v1_database_migrates_output_commit_without_losing_facts(
         run_uri, "build", owner_id="one", lease_ttl_seconds=30
     )
     assert allocation.lease is not None
-    committed = store.record_output_commit(
+    store.record_output_commit(
         run_uri,
         "build",
         attempt_id=allocation.attempt.attempt_id,
@@ -230,12 +323,16 @@ def test_complete_v1_database_migrates_output_commit_without_losing_facts(
         """)
         conn.execute("DROP TABLE commits_v2")
         conn.execute("UPDATE metadata SET value = '1' WHERE key = 'schema_version'")
-    history = store.list_output_commits(run_uri)
-    assert history == (committed,)
-    assert store.check_schema(run_uri).supported
+    conn.close()
+    before = {path.name: path.read_bytes() for path in database_path.parent.iterdir()}
+    with pytest.raises(AuthoritySchemaError, match="unsupported older"):
+        store.list_output_commits(run_uri)
+    with pytest.raises(AuthoritySchemaError, match="unsupported older"):
+        store.create_run(run_uri)
+    assert {path.name: path.read_bytes() for path in database_path.parent.iterdir()} == before
 
 
-def test_incomplete_v1_database_rejects_migration_without_partial_changes(
+def test_incomplete_retired_database_is_refused_without_reconstruction(
     tmp_path: Path,
 ) -> None:
     run_uri = path_to_run_uri(tmp_path / "run")
@@ -246,7 +343,7 @@ def test_incomplete_v1_database_rejects_migration_without_partial_changes(
         conn.execute("DROP TABLE artifact_facts")
         conn.execute("UPDATE metadata SET value = '1' WHERE key = 'schema_version'")
 
-    with pytest.raises(AuthoritySchemaError, match="v1 schema is incomplete"):
+    with pytest.raises(AuthoritySchemaError, match="unsupported older"):
         store.list_output_commits(run_uri)
 
     with sqlite3.connect(database_path) as conn:
@@ -711,6 +808,7 @@ def test_prepared_attempt_is_pending_and_replays_the_authority_receipt(
         next_attempt=1,
         owner_id="coordinator",
         plan_fingerprint="plan-1",
+        input_bindings=(),
         bound_inputs={},
         upstream_commits={},
     )
@@ -888,8 +986,10 @@ def test_managed_admission_retry_retains_failure_and_prepares_one_next_attempt(
     run_status: RunStatus,
 ) -> None:
     run_uri = path_to_run_uri(tmp_path / "explicit-retry")
-    store = SQLitePerRunAuthorityStore(clock=FrozenClock())
+    clock = FrozenClock()
+    store = SQLitePerRunAuthorityStore(clock=clock)
     store.create_run(run_uri, status=RunStatus.RUNNING)
+    first_start = store.open_run(run_uri).started_at
     admission = CoordinatorAdmissionRequest(
         "admit-1", "coordinator-1", run_uri, "intent-1"
     )
@@ -919,6 +1019,7 @@ def test_managed_admission_retry_retains_failure_and_prepares_one_next_attempt(
         ),
     )
     snapshot = store.open_run(run_uri)
+    clock.value = "2020-01-01T00:00:03Z"
     failed = store.transition_run(
         run_uri,
         from_status=snapshot.status,
@@ -941,6 +1042,8 @@ def test_managed_admission_retry_retains_failure_and_prepares_one_next_attempt(
     assert replies[0] == replies[1]
     snapshot = store.open_run(run_uri)
     assert snapshot.status is RunStatus.PLANNED
+    assert snapshot.started_at == first_start
+    assert snapshot.finished_at is None
     assert snapshot.stages[0].status is StageStatus.STALE
     assert snapshot.stages[0].attempts == (previous,)
     assert snapshot.stages[1].attempts == (pending.attempt,)
@@ -969,8 +1072,10 @@ def test_managed_admission_retry_retains_failure_and_prepares_one_next_attempt(
         attempt_id=next_attempt.attempt.attempt_id,
     )
     assert store.open_run(run_uri).status is RunStatus.PLANNED
+    clock.value = "2020-01-01T00:00:06Z"
     store.confirm_execution_started(run_uri, fence=next_fence)
     assert store.open_run(run_uri).status is RunStatus.RUNNING
+    assert store.open_run(run_uri).started_at == first_start
     with pytest.raises(AuthorityStoreError, match="terminal result conflicts"):
         store.record_managed_attempt_terminal(
             run_uri,
@@ -1104,52 +1209,6 @@ def test_recovery_close_is_fenced_and_an_ordinary_terminal_winner_supersedes(
             status=StageStatus.FAILED,
             reason=LifecycleReason(code="operator.recovery_close"),
         )
-
-
-def test_v3_authority_database_migrates_managed_fence_table(tmp_path: Path) -> None:
-    run_uri = path_to_run_uri(tmp_path / "v3-managed-migration")
-    store = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    store.create_run(run_uri)
-    database = _authority_database_path(run_uri)
-    with sqlite3.connect(database) as conn:
-        conn.execute("DROP TABLE managed_attempt_bindings")
-        conn.execute("UPDATE metadata SET value = '3' WHERE key = 'schema_version'")
-
-    reopened = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    reopened.open_run(run_uri)
-
-    assert reopened.check_schema(run_uri).failure is None
-    with sqlite3.connect(database) as conn:
-        columns = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(managed_attempt_bindings)")
-        }
-    assert {"terminal_status", "terminal_digest"}.issubset(columns)
-
-
-def test_v4_authority_database_migrates_managed_unbind_receipts(
-    tmp_path: Path,
-) -> None:
-    run_uri = path_to_run_uri(tmp_path / "v4-managed-unbind-migration")
-    store = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    store.create_run(run_uri)
-    database = _authority_database_path(run_uri)
-    with sqlite3.connect(database) as conn:
-        conn.execute("DROP TABLE managed_attempt_unbind_receipts")
-        conn.execute("UPDATE metadata SET value = '4' WHERE key = 'schema_version'")
-
-    reopened = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    reopened.open_run(run_uri)
-
-    assert reopened.check_schema(run_uri).failure is None
-    with sqlite3.connect(database) as conn:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table'"
-            )
-        }
-    assert "managed_attempt_unbind_receipts" in tables
 
 
 def test_coordinator_admission_binding_replays_exact_receipt_and_rejects_conflict(
@@ -1332,6 +1391,36 @@ def test_final_cancellation_settles_prepared_and_never_ready_stages_and_replays(
     assert stages["downstream"].attempts == ()
 
 
+def test_resume_supersedes_only_the_observed_cancellation_and_preserves_receipts(tmp_path):
+    uri = path_to_run_uri(tmp_path / "resume-cancelled")
+    store = SQLitePerRunAuthorityStore()
+    store.create_run(uri, status=RunStatus.RUNNING)
+    admission = CoordinatorAdmissionRequest("admit", "coordinator", uri, "intent")
+    store.bind_coordinator_admission(uri, admission)
+    store.ensure_prepared_attempt(uri, _prepared_request(store.open_run(uri).revision))
+    cancel = CancellationEpochRequest("cancel", "coordinator", uri, ("build", "later"))
+    first = store.install_cancellation_epoch(uri, cancel)
+    store.finalize_cancellation(uri, cancel)
+    cancelled = store.open_run(uri)
+    resume: dict[str, Any] = dict(admission=admission, operation_id="resume", expected_revision=cancelled.revision,
+                  stage_names=cancel.stage_names, resume_cancelled=True)
+    with pytest.raises(AuthorityStoreError, match="current cancellation"):
+        store.resume_failed_admission(uri, **resume, cancellation_operation_id="different")
+    revision = store.resume_failed_admission(uri, **resume, cancellation_operation_id="cancel")
+    assert store.resume_failed_admission(uri, **resume, cancellation_operation_id="cancel") == revision
+    assert store.install_cancellation_epoch(uri, cancel) == first
+    assert store.finalize_cancellation(uri, cancel) is RunStatus.CANCELLED
+    reopened = store.open_run(uri)
+    assert reopened.status is RunStatus.PLANNED
+    assert all(stage.status is StageStatus.STALE for stage in reopened.stages)
+    assert [s.attempts for s in reopened.stages] == [s.attempts for s in cancelled.stages]
+    fresh = replace(cancel, operation_id="cancel-again")
+    assert store.install_cancellation_epoch(uri, fresh).epoch != first.epoch
+    assert store.finalize_cancellation(uri, cancel) is RunStatus.CANCELLED
+    assert store.open_run(uri).status is RunStatus.PLANNED
+    assert store.finalize_cancellation(uri, fresh) is RunStatus.CANCELLED
+
+
 def test_final_cancellation_refuses_a_live_binding_until_exact_unbind(
     tmp_path: Path,
 ) -> None:
@@ -1388,37 +1477,6 @@ def test_final_cancellation_preserves_a_terminal_run_winner(
 
     assert store.finalize_cancellation(run_uri, request) is winner
     assert store.open_run(run_uri).status is winner
-
-
-def test_v5_authority_database_migrates_daemon_authority_receipts(
-    tmp_path: Path,
-) -> None:
-    run_uri = path_to_run_uri(tmp_path / "v5-daemon-authority-migration")
-    store = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    store.create_run(run_uri)
-    database = _authority_database_path(run_uri)
-    with sqlite3.connect(database) as conn:
-        conn.execute("DROP TABLE coordinator_admission_receipts")
-        conn.execute("DROP TABLE cancellation_epochs")
-        conn.execute("DROP TABLE cancellation_epoch_receipts")
-        conn.execute("UPDATE metadata SET value = '5' WHERE key = 'schema_version'")
-
-    reopened = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    reopened.open_run(run_uri)
-
-    assert reopened.check_schema(run_uri).failure is None
-    with sqlite3.connect(database) as conn:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table'"
-            )
-        }
-    assert {
-        "coordinator_admission_receipts",
-        "cancellation_epochs",
-        "cancellation_epoch_receipts",
-    }.issubset(tables)
 
 
 def test_prepared_attempt_revalidates_revision_and_terminal_run(tmp_path: Path) -> None:
@@ -1507,39 +1565,56 @@ def test_concurrent_prepared_attempt_replay_creates_one_attempt(tmp_path: Path) 
     assert len(snapshot.stages[0].attempts) == 1
 
 
-def test_v2_migration_preserves_legacy_pending_attempt_without_backfill(
-    tmp_path: Path,
-) -> None:
-    run_uri = path_to_run_uri(tmp_path / "legacy-pending")
+@pytest.mark.parametrize("retired", [False, True])
+def test_inspection_observes_committed_wal_without_mutating_source(tmp_path: Path, retired: bool) -> None:
+    run_uri = path_to_run_uri(tmp_path / "run")
     store = SQLitePerRunAuthorityStore(clock=FrozenClock())
-    store.create_run(run_uri, status=RunStatus.RUNNING)
-    allocation = store.allocate_stage_attempt(run_uri, "build", owner_id="legacy")
-    database_path = _authority_database_path(run_uri)
-    with sqlite3.connect(database_path) as conn:
-        conn.execute(
-            "UPDATE attempts SET status = 'PENDING' WHERE attempt_id = ?",
-            (allocation.attempt.attempt_id,),
-        )
-        conn.execute("UPDATE stages SET status = 'PENDING' WHERE stage_name = 'build'")
-        conn.execute("DROP TABLE prepared_attempt_receipts")
-        conn.execute("UPDATE metadata SET value = '2' WHERE key = 'schema_version'")
+    store.create_run(run_uri)
+    database = _authority_database_path(run_uri)
+    with sqlite3.connect(database) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        if retired:
+            writer.execute("UPDATE metadata SET value = '10' WHERE key = 'schema_version'")
+        else:
+            writer.execute("UPDATE run_state SET status = 'PLANNED'")
+        writer.commit()
+        assert Path(str(database) + "-wal").stat().st_size > 0
+        before = {path.name: path.read_bytes() for path in database.parent.iterdir()}
 
-    snapshot = store.open_run(run_uri)
-    attempt = snapshot.stages[0].attempts[0]
-    assert attempt.attempt_id == allocation.attempt.attempt_id
-    assert attempt.status is StageStatus.PENDING
-    with sqlite3.connect(database_path) as conn:
-        count = conn.execute(
-            "SELECT COUNT(*) FROM prepared_attempt_receipts"
-        ).fetchone()
-    assert count == (0,)
-    with pytest.raises(AuthorityStoreError, match="does not permit"):
-        store.ensure_prepared_attempt(
-            run_uri,
-            _prepared_request(
-                snapshot.revision,
-                stage_status=StageStatus.PENDING,
-                attempt_id=attempt.attempt_id,
-                next_attempt=2,
-            ),
+        if retired:
+            with pytest.raises(AuthoritySchemaError, match="older"):
+                store.open_run(run_uri)
+            with pytest.raises(AuthoritySchemaError, match="older"):
+                store.create_run(run_uri)
+        else:
+            assert store.open_run(run_uri).status is RunStatus.PLANNED
+
+        assert {path.name: path.read_bytes() for path in database.parent.iterdir()} == before
+    writer.close()
+
+
+def test_separate_state_root_keeps_database_and_live_wal_out_of_materialization(tmp_path: Path) -> None:
+    run_uri = path_to_run_uri(tmp_path / "shared" / "run")
+    state_root = tmp_path / "local"
+    authority = SQLitePerRunAuthorityStore(run_uri, state_root=state_root)
+    revision = authority.create_run(run_uri)
+    database = next(state_root.rglob("authority.sqlite3"))
+    with sqlite3.connect(database) as held:
+        held.execute("PRAGMA journal_mode = WAL")
+        held.execute("BEGIN")
+        held.execute("SELECT * FROM run_state").fetchall()
+        transition = authority.transition_run(
+            run_uri, from_status=RunStatus.CREATED, to_status=RunStatus.PLANNED,
+            expected_revision=revision,
         )
+        assert Path(str(database) + "-wal").is_file()
+        assert Path(str(database) + "-shm").is_file()
+        assert not (tmp_path / "shared").exists()
+    reopened = SQLitePerRunAuthorityStore(run_uri, state_root=state_root)
+    assert reopened.open_run(run_uri).revision == transition.revision
+    database.unlink()
+    with pytest.raises(AuthoritySchemaError, match="missing"):
+        reopened.open_run(run_uri)
+    with pytest.raises(sqlite3.OperationalError):
+        reopened.read_cancellation_epoch_receipt(run_uri, "missing")
+    assert not database.exists()

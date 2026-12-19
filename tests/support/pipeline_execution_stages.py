@@ -35,6 +35,18 @@ class ReportedFailureStage:
             ) from cause
 
 
+class ConfigurationOrderStage:
+    """Fail visibly if constructor or runtime configuration was reordered in transit."""
+
+    def __init__(self, *, parts):
+        assert list(parts) == ["reconstruction", "detrending"]
+
+    def run(self, context, inputs):
+        assert list(context.stage_config["parts"]) == ["reconstruction", "detrending"]
+        assert tuple(context.stage_config["sequence"]) == ("z", "a", "z")
+        return JsonProducerStage().run(context, inputs)
+
+
 class JsonProducerStage:
     def run(
         self,
@@ -65,10 +77,15 @@ class JsonProducerStage:
                     codec_key="json.v1",
                 )
             }
+        payload = {"value": value}
+        padding_bytes = context.stage_config.get("padding_bytes")
+        if padding_bytes is not None:
+            assert isinstance(padding_bytes, int) and padding_bytes >= 0
+            payload["padding"] = "x" * padding_bytes
         return {
             "data": context.save_artifact(
                 "data",
-                {"value": value},
+                payload,
                 artifact_type="json",
                 codec_key="json.v1",
             )
@@ -320,6 +337,9 @@ class ReleaseStage:
     ) -> Mapping[str, ArtifactRef]:
         _ = inputs
         marker_dir = Path(str(context.stage_config["marker_dir"]))
+        marker_environment = context.stage_config.get("marker_dir_environment")
+        if isinstance(marker_environment, str):
+            marker_dir = Path(os.environ[marker_environment]) / marker_dir
         marker_dir.mkdir(parents=True, exist_ok=True)
         (marker_dir / f"{context.stage_name}.started").write_text(
             context.stage_name,
@@ -412,3 +432,26 @@ class TokenizeStage:
                 "tokens", text.split(), artifact_type="json", codec_key="json.v1"
             )
         }
+
+
+class MeasurementProducerStage:
+    """A tiny successful output with valid floating-point artifact metadata."""
+
+    def run(self, context, inputs):
+        return {"data": context.save_artifact(
+            "data", {"value": 41}, artifact_type="json", codec_key="json.v1",
+            metadata={"measurement": 0.1803790032863617,
+                      "field_keys": [f"field_{i}" for i in range(84)]},
+        )}
+
+
+class MeasurementConsumerStage:
+    """Prove that publication/recovery preserves the numeric metadata."""
+
+    def run(self, context, inputs):
+        assert inputs["data"].metadata["measurement"] == 0.1803790032863617
+        assert tuple(inputs["data"].metadata["field_keys"]) == tuple(f"field_{i}" for i in range(84))
+        assert context.load_input("data") == {"value": 41}
+        return {"data": context.save_artifact(
+            "data", {"observed": True}, artifact_type="json", codec_key="json.v1",
+        )}

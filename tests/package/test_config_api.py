@@ -16,7 +16,7 @@ pytest.importorskip("pydantic")
 pytest.importorskip("omegaconf")
 pytest.importorskip("yaml")
 
-from weave import ComposedConfig
+from weave import ComposedConfig, ConfigView
 from weave.errors import ConfigValidationError
 
 
@@ -49,6 +49,7 @@ def test_config_exports_and_signature() -> None:
 
     assert ConfigError
     assert ComposedConfig
+    assert ConfigView
     assert Recipe
     assert RecipeCatalog
     assert compose_config
@@ -64,7 +65,7 @@ def test_config_exports_and_signature() -> None:
     assert RawSourceSnapshotPayload
     assert RawSourceSnapshotReference
     assert ARTIFACT_SAFE_FINGERPRINT_LABEL == "artifact_safe_config"
-    assert ARTIFACT_SAFE_FINGERPRINT_POLICY == "artifact_safe_authored_composition_v1"
+    assert ARTIFACT_SAFE_FINGERPRINT_POLICY == "artifact_safe_authored_composition_v2"
     assert ARTIFACT_SAFE_RUNTIME_REPLAY == "unavailable"
     assert instantiate
     assert register_recipe

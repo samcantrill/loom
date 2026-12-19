@@ -358,6 +358,10 @@ src/loom/
     __init__.py
     models.py
     preflight.py
+    _preflight_common.py
+    _preflight_apptainer.py
+    _preflight_docker.py
+    _preflight_slurm.py
 
   plugins/
     __init__.py
@@ -401,11 +405,11 @@ Public serialization helpers such as `to_dict()` must expose thawed `dict` and
 - recursive plain mapping/sequence validation helpers
 - required/optional field validation
 - schema-version extraction and support checks
-- versioned-document loader and migration dispatch
+- strict current-version document loader
 ```
 
-Migrations remain document-family-owned through explicit migration tables passed
-to the schema helper entrypoints. There is no global migration registry.
+Document families declare one current version. Readers reject other versions;
+serialization provides no conversion callbacks or migration registry.
 
 Config authoring dependencies are owned by `weave`; Loom core imports should not
 import composition modules at import time. Validation is split into:
@@ -610,6 +614,19 @@ object construction. It loads YAML, applies overlays and CLI overrides, resolves
 interpolation, expands named recipes, validates stable boundaries, instantiates
 `_target_` object graphs, records config provenance, and redacts secrets for
 safe persisted output.
+
+Authored mapping and sequence order is semantic configuration data. Configuration
+snapshots use Weave's `weave.ordered-config.v1` encoding, whose arrays retain
+mapping entry order through canonical JSON. Preparation report v2 references a
+compact composition companion v2 that stores each complete equal configuration
+once, including resolved/redacted views and recipe evidence. Stage fingerprint
+payload v3 encodes configuration-bearing fields; consumers decode
+within the receiving process and re-encode before further transport. Preparation
+candidate v2 carries an encoded `configuration`; project verifiers decode that
+field for inspection while computing candidate digests over the unchanged wire
+candidate. Legacy snapshots and fingerprints retain their recorded meaning;
+readers cannot infer authored order that older serializers discarded. This
+contract does not impose sequential scheduling on independent DAG stages.
 
 Expected modules:
 
@@ -1010,7 +1027,11 @@ Current diagnostics modules:
 ```text
 __init__.py    import-light public exports for preflight models and runner entrypoint
 models.py      preflight statuses, severities, groups, request/result models, and plain-data serialization
-preflight.py   local non-persistent preflight runner and check groups
+preflight.py            group dispatch, common checks and check ordering
+_preflight_common.py    per-request context and check result construction
+_preflight_apptainer.py Apptainer execution, storage and resource checks
+_preflight_docker.py    Docker execution, storage and resource checks
+_preflight_slurm.py     Slurm submission, scheduling and path checks
 ```
 
 The diagnostics package root must stay lightweight. `import loom.diagnostics`
@@ -1076,6 +1097,13 @@ APIs, format results, map errors to exit codes, and expose thin commands such
 as validate, plan, run, stage, sweep, status, logs, and artifacts.
 
 The CLI must not duplicate config, pipeline, store, or resume logic.
+
+`cli.run_operations` owns early submission-reference presentation and connect-only
+follow/cancel actions registered by `cli.runs`. It consumes the coordinator's
+incremental native snapshot reads and bounded waits, keeping CLI interruption
+outside Python observation's detachment handling. `cli.run` and `_run` share
+the existing local argument/source-closure validation owners. Catalog actions,
+native acceptance and cancellation authority remain with their existing owners.
 
 ---
 
@@ -1404,3 +1432,192 @@ request's `managed_output_predecessor` metadata and supplies that exact predeces
 to initial and replayed managed output commits. The authority's existing fenced
 transaction owns immutable output history and terminal success; replay after a
 lost response does not substitute the new head for the original predecessor.
+
+## Outbound Agent Session Boundaries
+
+Control messages retain a 65,536-byte transport limit. The Slurm bootstrap
+registration reply permits up to 1,048,576 bytes for a recognized typed stage
+delivery, including ordered scientific configuration and compact retry candidates. Its control envelope
+still obeys the ordinary limit, and semantic fields retain bounded depth and
+collection sizes. Other operations and unrecognized delivery versions do not
+receive this larger budget. Artifact transfer limits are separate and unchanged.
+
+Recognized resident polling assignments and Slurm deliveries use the same
+plain-data rules for fingerprints, resolved runtime, worker metadata and input
+artifact metadata. These fields preserve finite decimal values, including
+authored model parameters and checkpoint metrics. Authored semantic trees have
+a finite depth budget independent of protocol wrappers; control fields retain
+their stricter scalar and depth limits. Resident polling retains the ordinary
+65,536-byte message limit.
+
+`queue/agent_session_transport.py` retains the public TLS configuration, HTTP
+client/server and application integration. Its private collaborators separate
+current responsibilities without adding processes or durable formats:
+
+- `_agent_session_codec.py`: bounded wire decoding and explicit transport
+  uncertainty; no session replay policy.
+- `_agent_session_protocol.py`: registration, reconciliation, resource-offer and
+  delivery decisions using the existing cooperative client owner. The client
+  entry points retain serialization and invoke these functions directly.
+- `_agent_session_journal.py`: the single outbound session journal, its durable
+  identity calculations and transaction boundaries. Retirement and GPU probing
+  use this same journal; assignment references remain in its existing store.
+
+`_agent_role_reload.py` qualifies a trusted replacement against retained profiles
+and binds its activation in the session journal. `_agent_assignment_control.py`
+replays assignment commands and containment evidence. On the coordinator,
+`_coordinator_assignment_control.py` authorizes the session and persists the
+acknowledgement in one transaction. `_agent_session_replacement.py` fences the
+previous session using its recorded assignments and recovery evidence.
+
+The protocol and journal refer to client/configuration types only during type
+checking. Runtime dependencies flow from the public adapter to these private
+owners, and from protocol decisions through the journal to the existing native
+session models. `_agent_assignment.py` owns delivered/retained assignment
+progression and their shared result settlement on that same cooperative client.
+It composes the existing execution journal, providers, native supervisor and
+publication workspace. Containment and authority acknowledgement precede claim
+release and fresh capacity; unknown ownership retains claims. The client keeps
+service entry points and the existing cancellation/release interception seams,
+while private settlement helpers call each other within the assignment owner.
+Supervisor physical ownership, progress lanes and journal formats are unchanged.
+See [Queue](features/queue.md) for replay and concurrency behavior.
+
+## Coordinator Admission And Progression
+
+`_local_daemon_config.py` owns role declarations, normalization and local resource
+composition. `local_daemon.py` re-exports the existing configuration types.
+`_ready_window.py` owns the bounded CPU and GPU scan cursors. The stage-work store
+supplies each page and the dispatcher makes the reservation decision.
+
+`_slurm_bootstrap.py` authorizes registered workers and handles input transfer,
+grant, start permission and result handoff. `_slurm_bootstrap_settlement.py`
+arbitrates grants and pre-start failures using the authority's exact prepared
+binding. The control writer closes before remote calls. Recovery retains an
+authoritative fence in the action claim and then the assignment journal.
+A cancellation accepted during those writes can still deny start permission.
+At startup, older assignments with a durable grant can repair an unfenced
+shared-action claim for the same run and attempt.
+
+Resident execution in `_managed_local.py` prepares the workspace, obtains its
+grant, launches or resumes the worker, and settles the result. Resource
+providers live in `_managed_providers.py`. `_managed_agent_journal.py` owns
+physical claims and launch receipts. `_managed_coordinator_assignments.py` owns
+logical reservations and release.
+
+`local_daemon.py` retains the protected daemon, control store and service entry
+points. `_coordinator_admission.py` owns the existing fresh acceptance, exact
+replay and failed-admission retry transactions on that same daemon. Native
+operator, preparation and run-operation callers all use the daemon entry point;
+its cycle lock, lifetime check and acceptance order remain authoritative.
+
+`_coordinator_run_progress.py` owns reconciliation of already accepted runs and
+invocation of the current placement policy. It uses the composition's existing
+cycle contexts, scheduling epoch, launch lock, graph and cancellation owners.
+`LocalDaemonExecution` keeps its entry points and composes the native execution
+owners; its immutable outcome import remains available at the existing path.
+Progression can continue independently of future fresh-admission policy.
+
+`_bulk_operations.py` owns the two-slot disposable IO pool and owner-scoped FIFO
+wait hints. `_result_verification.py` retains producer audit futures; action
+resolution and preparation/dispatch owners retain their own captured tokens and
+apply only current completions. Workers do not own lifecycle transitions.
+`_shared_publication.py` groups exact publication audits within one operation.
+`_shared_staging_continuation.py` implements an internal continuation operation
+for unsealed output staging after a predecessor's positive native release.
+It requires an admitted predecessor and the caller's live assignment authority,
+renames the tree without a payload-copy fallback, and carries durable handoff
+intents inside that tree across successive interruptions. It never changes
+sealed recovery trees or accepted publications, and does not grant an assignment
+or admit application-specific assembly contents. An explicit optional shared
+scope capability (`released-output-staging-v1`) selects the behavior. Native
+delivery retains the exact authorized source, including a granted predecessor
+that received staging but never obtained start permission. Positive release
+and retained recovery evidence still precede reuse.
+
+Resident acceptance and SLURM grant handlers finish selected handoffs under the
+existing per-assignment publication guard before returning a grant that can
+cause a worker to mount output staging. A native control receipt acknowledges
+the exact source/destination/fence after filesystem durability. Start permission
+requires that receipt; grant replay with an existing receipt never mutates live
+staging. Cancellation independently prevents a new start. Both worker adapters
+remove the native continuation metadata when projecting application requests.
+
+The unselected scope preserves its existing wire shape. Managed preparation
+accepts an optional `staging_continuation_stages` sequence, canonicalized as
+unique sorted stage names and retained in invocation identity. Protected policy
+requires shared publication before accepting the selection. Snapshot construction
+binds it only to named downstream stages; report validation reconstructs that
+selection and rejects missing/unknown targets or a changed scope. The preparation
+worker carries downstream intent but cannot select continuation for itself.
+Omitting the sequence preserves existing request, child and invocation bytes.
+
+Whole-target verification children for opted-in stages carry the candidate as a
+single canonical JSON document in the fixed preparation stage configuration.
+The native serializer compresses documents up to 64 MiB. Older structured
+inputs still round-trip. The receiving process validates the document, retains
+one immutable decoded candidate, and passes the complete descriptor to the
+installed project verifier. This prevents the stage plan and runtime snapshots
+from recursively order-encoding an already ordered scientific configuration.
+
+Native agent and Slurm bootstrap handshakes advertise
+`released-output-staging-v1`. A selected downstream stage, and preparation
+carrying that selection, require the negotiated capability in resident scheduling
+and targeted delivery; Slurm submit-agent selection checks the same capability.
+Agent registration and the allocation bootstrap refuse an unsupported coordinator.
+The capability describes native protocol support. Before a new selected worker
+launch, `resident_readiness.require_staging_continuation_support` uses the existing
+contained probe to check the actual interpreter/image's native contracts. The
+probe is bounded, imports no project configuration, and is omitted for unselected
+work. Submitted probes own the launch's image verification, avoiding a duplicate
+SIF hash. Saved supervisor launch replay does not perform new-launch qualification.
+The embedded local managed path uses the same staging handoff when its worker
+profile and coordinator share a qualified writable publication root. The
+directory can be inside the protected run store on a standalone machine. The
+embedded supervisor proves process settlement and the local agent journal
+records resource release. The coordinator retains the recovery seal and
+completes any selected handoff before the next worker starts.
+An installed project processor can request continuation for checked downstream
+stages. The preparation owner validates those names and applies their storage
+and worker requirements to the captured graph. Preparation refuses that
+selection when the deployment lacks qualified publication storage.
+
+Physical provider/container/shared-storage qualification and application
+integration remain prerequisites to activation. The grant tests exercise native handlers, serialized
+delivery, SQLite receipts and real filesystem handoffs with controlled provider
+release/run-authority facts. They are not physical provider fencing evidence.
+`_phase_timing.py` bounds diagnostic collection independently of authority.
+
+`_coordinator_run_authority.py` owns the existing scoped adapter for one accepted
+run/coordinator binding. It preserves identity checks and guarded-recovery
+mutation restrictions while the per-run store remains the lifecycle and output
+commit authority. The original scoped-adapter import remains available for its
+current consumers. The extraction adds no store, process or scheduling policy.
+
+## Fleet administration
+
+`loom.fleet` owns optional inventory, immutable service-bundle verification and
+bounded operator observations. `loom.cli.fleet` registers import-light commands;
+implementation imports occur only on dispatch. Native `loom.queue.deployment`
+continues to own protected roles and `loom.deployment` owns connection-only
+selection export. Fleet consumes native projections and never reads native SQL
+or imports workload factories. See [Fleet administration](fleet.md).
+
+`fleet/probes.py` supplies ordinary workload stage targets for finite CPU,
+shared-storage and optional CUDA checks. `fleet/self_tests.py` joins retained
+native run intent, committed artifact reads and operator assignment/offer
+observations. It stores only its protected immutable client intent and reports;
+there is no Fleet scheduler or native SQL reader. The native remote workspace
+stamps actual launch UUIDs into existing execution metadata, replacing any
+worker assertion, and `queue/operations.py` exposes that evidence and native
+release proof through the existing targeted operator query.
+
+`queue/_profile_promotion.py` composes the existing authenticated agent control,
+local journal and supervisor owners for maintenance-only executable binding
+changes and startup recovery. It does not relax ordinary reload. Fleet's fixed
+`_workload_host.py` adapter qualifies candidates through native profile readiness
+and stages candidate agent sources. Native promotion owns canonical agent source
+publication, protected executable bindings and retained history.
+`fleet/workload_upgrades.py` composes this owner with the existing maintenance
+gate, conditional policy, check successor and versioned selection surfaces; it
+never installs a service runtime.

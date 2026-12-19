@@ -282,6 +282,13 @@ class GpuOccupancyMonitor:
             self._monotonic_clock(), self.policy.max_observation_age_seconds
         )
 
+    def refresh_due(self) -> bool:
+        """Return whether the polling interval for the installed snapshot has elapsed."""
+        cached = self._snapshot
+        return cached is None or not cached.is_fresh(
+            self._monotonic_clock(), self.policy.poll_interval_seconds,
+        )
+
     def refresh(self, force: bool = False) -> GpuOccupancySnapshot:
         cached = self._snapshot
         now = self._monotonic_clock()
@@ -300,17 +307,29 @@ class GpuOccupancyMonitor:
                 and cached.is_fresh(now, self.policy.poll_interval_seconds)
             ):
                 return cached
-            observations = self._observer.observe()
-            snapshot = GpuOccupancySnapshot(
-                tuple(
-                    observations.get(
-                        uuid,
-                        GpuProcessObservation(uuid, False, False, "device_missing"),
-                    )
-                    for uuid in self._selected_uuids
-                ),
-                utc_timestamp(self._utc_clock()),
-                self._monotonic_clock(),
+            snapshot = _sample_gpu_occupancy(
+                self._observer, self._selected_uuids, self._utc_clock, self._monotonic_clock,
             )
-            self._snapshot = snapshot
-            return snapshot
+            return self._apply_snapshot(snapshot)
+
+    def _apply_snapshot(self, snapshot: GpuOccupancySnapshot) -> GpuOccupancySnapshot:
+        """Install external sampling facts on the provider owner's thread."""
+        if self._snapshot is not None and self._snapshot.completed_monotonic > snapshot.completed_monotonic:
+            return self._snapshot
+        self._snapshot = snapshot
+        return snapshot
+
+
+def _sample_gpu_occupancy(
+    observer: NvidiaSmiGpuProcessObserver,
+    selected_uuids: tuple[str, ...],
+    utc_clock: Callable[[], datetime],
+    monotonic_clock: Callable[[], float],
+) -> GpuOccupancySnapshot:
+    """Return immutable facts timestamped at sampling, before manager dispatch."""
+    observations = observer.observe()
+    return GpuOccupancySnapshot(
+        tuple(observations.get(uuid, GpuProcessObservation(uuid, False, False, "device_missing"))
+              for uuid in selected_uuids),
+        utc_timestamp(utc_clock()), monotonic_clock(),
+    )

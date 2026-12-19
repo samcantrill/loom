@@ -529,51 +529,94 @@ def _completed_metadata_from_dict(data: object) -> "CompletedRunBundleMetadata":
         CompletedRunBundleMetadata,
         MaterializedRef,
         ReadModelWarning,
+        ReliabilityPolicyFact,
         StageLifecycleSnapshot,
     )
     from loom.pipeline.submitted import SubmittedOperationRecord
 
     if not isinstance(data, Mapping):
         raise CatalogValidationError("completed_run must be a mapping")
+    if set(data) != {
+        "lineage_evidence",
+        "run_uri",
+        "status",
+        "schema_version",
+        "revision",
+        "stages",
+        "submitted_operations",
+        "artifact_facts",
+        "cleanup_candidates",
+        "materialized_refs",
+        "reliability_policy_facts",
+        "warnings",
+    }:
+        raise CatalogValidationError(
+            "completed_run requires the current evidence members; re-export the source run"
+        )
     return CompletedRunBundleMetadata(
+        lineage_evidence=_historical_lineage(data["lineage_evidence"]),
         run_uri=_required_str(data, "run_uri"),
         status=RunStatus(_required_str(data, "status")),
         schema_version=_required_int(data, "schema_version"),
         revision=BackendRevision.from_dict(data["revision"]),
         stages=tuple(
             StageLifecycleSnapshot.from_dict(item)
-            for item in _sequence(data.get("stages", ()), "stages")
+            for item in _sequence(data["stages"], "stages")
         ),
         submitted_operations=tuple(
             SubmittedOperationRecord.from_dict(item)
             for item in _sequence(
-                data.get("submitted_operations", ()),
+                data["submitted_operations"],
                 "submitted_operations",
             )
         ),
         artifact_facts=tuple(
             ArtifactFactRecord.from_dict(item)
-            for item in _sequence(data.get("artifact_facts", ()), "artifact_facts")
+            for item in _sequence(data["artifact_facts"], "artifact_facts")
         ),
         cleanup_candidates=tuple(
             CleanupCandidate.from_dict(item)
             for item in _sequence(
-                data.get("cleanup_candidates", ()),
+                data["cleanup_candidates"],
                 "cleanup_candidates",
             )
         ),
         materialized_refs=tuple(
             MaterializedRef.from_dict(item)
             for item in _sequence(
-                data.get("materialized_refs", ()),
+                data["materialized_refs"],
                 "materialized_refs",
+            )
+        ),
+        reliability_policy_facts=tuple(
+            ReliabilityPolicyFact.from_dict(item)
+            for item in _sequence(
+                data["reliability_policy_facts"], "reliability_policy_facts"
             )
         ),
         warnings=tuple(
             ReadModelWarning.from_dict(item)
-            for item in _sequence(data.get("warnings", ()), "warnings")
+            for item in _sequence(data["warnings"], "warnings")
         ),
     )
+
+
+def _historical_lineage(value: object) -> Mapping[str, PlainData] | None:
+    """Validate source evidence without converting it into importing authority."""
+    if value is None:
+        return None
+    from loom.pipeline.stores import StageLifecycleSnapshot
+    from loom.pipeline.stores.authority import OutputCommit
+    if not isinstance(value, Mapping) or set(value) != {
+        "schema_version", "source_run_uri", "evidence_kind", "stages", "output_commits"
+    } or type(value["schema_version"]) is not int or value["schema_version"] != 1 or value["evidence_kind"] != "source_authority_history":
+        raise CatalogValidationError("invalid historical lineage evidence")
+    _required_str(value, "source_run_uri")
+    for stage in _sequence(value["stages"], "stages"):
+        StageLifecycleSnapshot.from_dict(stage)
+    for commit in _sequence(value["output_commits"], "output_commits"):
+        OutputCommit.from_dict(commit)
+    return cast(Mapping[str, PlainData], value)
 
 
 def _required_str(data: Mapping[object, object], field_name: str) -> str:
@@ -721,6 +764,7 @@ def _write_imported_run(
         "portable_run_import": dict(import_provenance),
         "source_run_uri": metadata.run_uri,
         "historical_only": True,
+        "historical_lineage": None if metadata.lineage_evidence is None else dict(metadata.lineage_evidence),
     }
     payload_root = target_dir / _IMPORT_PAYLOAD_ROOT
     staging_dir: Path | None = None
@@ -763,6 +807,7 @@ def _write_imported_run(
             target_run_uri,
             {
                 "executor": "portable-run-import",
+                "historical_lineage": None if metadata.lineage_evidence is None else dict(metadata.lineage_evidence),
                 "backend": "local-bundle",
                 "historical_only": True,
                 "source_run_uri": metadata.run_uri,

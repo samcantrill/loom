@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from loom.serialization import PlainData
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from loom.diagnostics.models import PreflightResult, PreflightCheckResult
+    from .deployment import CoordinatorServiceConfig, OutboundAgentServiceConfig
 
 
 def run_role_preflight(
@@ -26,6 +27,53 @@ def run_role_preflight(
     claims until process containment and provider release are established.
     Connection and scientific checks remain with their actual owning operations.
     """
+    from .deployment import (
+        load_coordinator_service_config,
+        load_outbound_agent_service_config,
+    )
+    from .errors import QueueError
+
+    if role not in {"coordinator", "agent"}:
+        raise ValueError("unknown managed role")
+    loader = (
+        load_coordinator_service_config
+        if role == "coordinator"
+        else load_outbound_agent_service_config
+    )
+    try:
+        service = loader(config_path, env_file=env_file, _allow_unready=True)
+    except QueueError:
+        service = None
+    return _check_loaded_role(
+        service, role=role, probe_io=probe_io, probe_gpu=probe_gpu
+    )
+
+
+def check_loaded_agent(
+    service: OutboundAgentServiceConfig | None,
+    *,
+    probe_io: bool = False,
+    probe_gpu: bool = False,
+) -> "PreflightResult":
+    """Assemble native checks from one already qualified outbound service.
+
+    ``None`` reports unavailable configuration, as :func:`run_role_preflight`
+    does when its loader fails. Software qualification is not repeated. Existing-root binding checks and
+    requested IO/GPU probes still run at this boundary. This report is not a
+    reusable qualification cache or permission to start a different declaration.
+    """
+    return _check_loaded_role(
+        service, role="agent", probe_io=probe_io, probe_gpu=probe_gpu
+    )
+
+
+def _check_loaded_role(
+    service: CoordinatorServiceConfig | OutboundAgentServiceConfig | None,
+    *,
+    role: str,
+    probe_io: bool,
+    probe_gpu: bool,
+) -> "PreflightResult":
     import os
     import sys
     from dataclasses import replace
@@ -35,11 +83,7 @@ def run_role_preflight(
         PreflightGroup as Group,
         PreflightResult,
     )
-    from .deployment import (
-        load_coordinator_service_config,
-        load_outbound_agent_service_config,
-    )
-    from .errors import QueueError
+    from .errors import QueueError, QueueServiceError
     from .resident_readiness import readiness_check
 
     checks: list[PreflightCheckResult] = []
@@ -69,11 +113,14 @@ def run_role_preflight(
             )
         )
 
+    container_policies = ()
     try:
+        if service is None:
+            raise QueueServiceError("protected role configuration is unavailable")
         if role == "coordinator":
-            coordinator = load_coordinator_service_config(
-                config_path, env_file=env_file, _allow_unready=True
-            )
+            coordinator = cast("CoordinatorServiceConfig", service)
+            storage = coordinator.daemon.storage
+            slurm_profiles = coordinator.daemon.slurm_profiles
             gpu_configuration = coordinator
             agent = coordinator.local_agent
             profiles = () if agent is None else (agent.profile,)
@@ -85,11 +132,12 @@ def run_role_preflight(
             )
             capacity = coordinator.effective_capacity
         elif role == "agent":
-            outbound = load_outbound_agent_service_config(
-                config_path, env_file=env_file, _allow_unready=True
-            )
+            outbound = cast("OutboundAgentServiceConfig", service)
+            storage = outbound.client.storage
+            slurm_profiles = outbound.client.slurm_profiles
             gpu_configuration = outbound
             profiles = outbound.client.resident_profiles
+            container_policies = outbound.client.container_policies
             agent_root = outbound.client.agent_root
             roots = () if agent_root is None else (agent_root,)
             capacity = outbound.effective_capacity
@@ -143,6 +191,20 @@ def run_role_preflight(
         repair="Start the configured roles and inspect their connection findings.",
         applicability="startup/reconnect boundary; no connection created by this check",
     )
+    from ._slurm_result_transport import result_transport_capacity
+
+    for index, profile in enumerate(slurm_profiles):
+        if profile.result_storage is None:
+            continue  # Profile qualification owns the required binding check.
+        transport_capacity = result_transport_capacity(profile.result_storage)
+        add(
+            f"resources.slurm_result_transport.{index}", Group.RESOURCES,
+            Status.PASS if transport_capacity["maximum_outstanding_reservations"] else Status.FAIL,
+            "Configured result-transport reservation budget; profiles sharing a root share reservations.",
+            owner="Slurm result transport",
+            repair="Select sufficient retained storage capacity; pending attempts are never evicted.",
+            evidence={"profile_id": profile.profile_id, **transport_capacity},
+        )
     if role == "coordinator":
         add(
             "python.service",
@@ -175,7 +237,23 @@ def run_role_preflight(
                     },
                 )
             )
-    if not profiles:
+    for policy in container_policies:
+        add(
+            "execution.container_policy", Group.IDENTITY, Status.PASS,
+            "Host container runtime and shared roots were qualified by the role loader.",
+            owner="container execution policy",
+            repair="Keep the runtime and shared root challenges available.",
+            evidence={"policy_id": policy.policy_id, "capability_fingerprint": policy.capability.fingerprint},
+        )
+    if not profiles and container_policies:
+        add(
+            "packages.workload", Group.PACKAGES, Status.SKIP,
+            "The submission selects its image; contained-worker compatibility is checked before project imports.",
+            owner="submitted workload",
+            repair="Submit a compatible immutable workload image.",
+            applicability="submission boundary",
+        )
+    if not profiles and not container_policies:
         for name, group in (
             ("packages.required_imports", Group.PACKAGES),
             ("environment.worker", Group.ENVIRONMENT),
@@ -194,18 +272,18 @@ def run_role_preflight(
         "resources.capacity",
         Group.RESOURCES,
         (Status.PASS if capacity is not None else Status.WARN)
-        if profiles
+        if profiles or container_policies
         else Status.SKIP,
         (
             "Agent resource selection was checked against available supported limits."
             if capacity is not None
             else "Legacy profile capacity is declared; host limits and GPU selection were not discovered."
         )
-        if profiles
+        if profiles or container_policies
         else "A pure coordinator needs no execution resources.",
         owner="agent resource providers",
         repair="Select valid agent capacity; current claims are distinct from declared capacity.",
-        applicability="agent resources" if profiles else "coordinator only",
+        applicability="agent resources" if profiles or container_policies else "coordinator only",
         evidence={
             "effective_capacity": None if capacity is None else capacity.to_dict()
         },
@@ -251,7 +329,17 @@ def run_role_preflight(
         repair="Run the project check with its selected data, cache and run configuration.",
         applicability="project check/prepare boundary",
     )
-    if agent_root is not None and Path(agent_root).exists():
+    if (
+        agent_root is not None
+        and Path(agent_root).exists()
+        and (
+            profiles
+            or container_policies
+            or (Path(agent_root) / "supervisor").exists()
+        )
+    ):
+        # Slurm-only agents intentionally have no resident supervisor. Retained
+        # supervisor state still needs comparison after a declaration changes.
         from ._agent_process_supervisor import (
             AgentProcessSupervisorError,
             SupervisorLaunchConfiguration,
@@ -261,7 +349,8 @@ def run_role_preflight(
         try:
             retained = _service_configuration(Path(agent_root) / "supervisor")
             current = SupervisorLaunchConfiguration(
-                retained.agent_id, tuple(profile.launch_profile for profile in profiles)
+                retained.agent_id, tuple(profile.launch_profile for profile in profiles),
+                container_policies, storage=storage,
             )
             matches = retained.fingerprint == current.fingerprint
         except (AgentProcessSupervisorError, OSError):
@@ -339,4 +428,4 @@ def _role_io_probe(root: Path, index: int) -> "PreflightCheckResult":
     )
 
 
-__all__ = ["run_role_preflight"]
+__all__ = ["run_role_preflight", "check_loaded_agent"]

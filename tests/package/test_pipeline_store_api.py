@@ -15,6 +15,7 @@ def test_pipeline_store_public_exports() -> None:
 
     assert stores
     assert set(stores.__all__) == {
+        "AttemptInputBinding",
         "ArtifactStore",
         "RunArtifactStore",
         "StageArtifactStore",
@@ -241,7 +242,6 @@ def test_pipeline_store_public_exports() -> None:
         "DeferredReconciliationResult",
         "DeferredResultEnvelope",
         "reconcile_deferred_result",
-        "LegacyRunStore",
         "RunLifecycleStore",
         "RunDocumentStore",
         "RunFreshnessStore",

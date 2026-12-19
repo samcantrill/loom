@@ -163,7 +163,9 @@ def test_lost_run_acceptance_detach_reconnect_and_two_stage_settlement(
             original(handler, status, value)
 
         monkeypatch.setattr(https._Handler, "_reply", reply)
-    request = RunRequest(_request(), "target-admission")
+    from loom.runs import SubmissionContext
+
+    request = RunRequest(replace(_request(), context=SubmissionContext("reconnect reason", {"project": "example"})), "target-admission")
     try:
         with factory() as client:
             owner = client.describe_connection().coordinator_id
@@ -203,6 +205,9 @@ def test_lost_run_acceptance_detach_reconnect_and_two_stage_settlement(
                 and completed.admission.state.value == "SUCCEEDED"
             ), completed
             assert completed.inspection is not None
+            context: Any = client.get_run_context(completed.admission.run_uri)
+            assert context.annotations.description == "reconnect reason"
+            assert context.initializer_submission["context"]["tags"] == {"project": "example"}
             assert client.start_run(request) == completed.operation
             cancelled = client.cancel_run_operation("prepare-1")
             assert (
@@ -225,6 +230,51 @@ def test_lost_run_acceptance_detach_reconnect_and_two_stage_settlement(
         if daemon._preparations._reconcile_lock.locked():
             daemon._preparations._reconcile_lock.release()
         server.stop()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("boundary", ["annotations", "intent"])
+def test_peer_executes_during_admission_continuation_and_cancel_wins(tmp_path, monkeypatch, boundary):
+    from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
+    from loom.queue import local_daemon_execution
+
+    service = _two_stage_service(tmp_path)
+    LocalDaemon.initialize_deployment(service.daemon)
+    entered, release = Event(), Event()
+    def hold(uri):
+        if uri.endswith("/held-target"):
+            entered.set()
+            assert release.wait(90)
+
+    if boundary == "annotations":
+        original = SQLitePerRunAuthorityStore.read_run_annotations
+        def annotations(store, uri):
+            hold(uri)
+            return original(store, uri)
+        monkeypatch.setattr(SQLitePerRunAuthorityStore, "read_run_annotations", annotations)
+    else:
+        original = local_daemon_execution.load_managed_local_intent
+        def intent(config, uri, **options):
+            hold(uri)
+            return original(config, uri, **options)
+        monkeypatch.setattr(local_daemon_execution, "load_managed_local_intent", intent)
+    daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
+    daemon.start()
+    try:
+        held = RunRequest(replace(_request(), run_name="held-target"), "held-item")
+        peer = RunRequest(replace(_request(), run_name="peer-target", operation_id="peer"), "peer-item")
+        daemon.start_run(held, principal_id="caller")
+        assert entered.wait(30)
+        daemon.start_run(peer, principal_id="caller")
+        assert daemon.wait_operation("peer", timeout=35).operation.state == "applied"
+        assert daemon._wait("peer-item", timeout_seconds=25).state.value == "SUCCEEDED"
+        daemon.cancel_run_operation(held.preparation.operation_id, principal_id="caller")
+        release.set()
+        assert daemon.wait_operation(held.preparation.operation_id, timeout=25).operation.state == "cancelled"
+        with daemon._connection() as conn:
+            assert conn.execute("SELECT 1 FROM managed_admissions WHERE queue_item_id='held-item'").fetchone() is None
+    finally:
+        release.set()
         daemon.stop()
 
 
@@ -456,7 +506,7 @@ def test_run_identity_ownership_and_projection_refusal_before_effects(tmp_path):
 
 def test_failed_run_replay_never_authorizes_retry(tmp_path, monkeypatch):
     from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
-    from tests.support.lifecycle_observers import captured_events, selected_capture
+    from tests.support.lifecycle_observers import captured_events, selected_capture, wait_for_callbacks
 
     service = _two_stage_service(tmp_path, failing=True)
     observed = tmp_path / "observer.jsonl"
@@ -475,6 +525,7 @@ def test_failed_run_replay_never_authorizes_retry(tmp_path, monkeypatch):
         failed = daemon._wait("target-admission", timeout_seconds=25)
         assert failed.state.value == "FAILED"
         authority = SQLitePerRunAuthorityStore(failed.run_uri)
+        wait_for_callbacks(daemon)
         failed_events = authority.list_audit_events(failed.run_uri)
         assert sum(event.event_type == "run.failed" for event in failed_events) == 1
         observed_before_replay = observed.read_bytes()
@@ -501,6 +552,7 @@ def test_failed_run_replay_never_authorizes_retry(tmp_path, monkeypatch):
         assert (
             daemon._wait("target-admission", timeout_seconds=25).state.value == "FAILED"
         )
+        wait_for_callbacks(daemon)
         retried_events = authority.list_audit_events(failed.run_uri)
         assert retried_events[:len(failed_events)] == failed_events
         kinds = [event.event_type for event in retried_events]
@@ -554,13 +606,16 @@ def test_cancel_control_survives_restart_before_settlement(tmp_path, admitted):
         recovered.stop()
 
 
+@pytest.mark.parametrize("resume_owner", (False, True))
 def test_pending_cancellations_do_not_starve_a_settled_control_after_first_page(
-    tmp_path,
+    tmp_path, monkeypatch, resume_owner,
 ):
+    from time import monotonic, sleep
+
     service = _service(tmp_path)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
     LocalDaemon.initialize_deployment(service.daemon)
     daemon = LocalDaemon(service.daemon, preparation=CoordinatorPreparation(service))
-    daemon._preparations._reconcile_lock.acquire()
     daemon.start()
     controls = []
     try:
@@ -579,11 +634,16 @@ def test_pending_cancellations_do_not_starve_a_settled_control_after_first_page(
             )
         # Run the native suppression step for the tail while predecessors still
         # await their own preparation settlement. No retained state is forged.
-        daemon._preparations._advance(daemon._preparations._read("run-32"))
+        deadline = monotonic() + 10
+        while daemon.operation("run-32").state == "pending" and monotonic() < deadline:
+            daemon._preparations._advance(daemon._preparations._read("run-32"))
+            sleep(0.01)
         assert daemon.operation("run-32").state == "cancelled"
-        daemon._preparations._reconcile_cancellations()
-        assert daemon.operation(controls[-1].operation_id).state == "pending"
-        daemon._preparations._reconcile_cancellations()
+        priorities = (("cancel", controls[-1].operation_id),) if resume_owner else ()
+        daemon._preparations._reconcile_cancellations(priorities)
+        if not resume_owner:
+            assert daemon.operation(controls[-1].operation_id).state == "pending"
+            daemon._preparations._reconcile_cancellations()
         assert daemon.operation(controls[-1].operation_id).state == "applied"
         assert all(
             daemon.operation(control.operation_id).state == "pending"
@@ -591,7 +651,6 @@ def test_pending_cancellations_do_not_starve_a_settled_control_after_first_page(
         )
     finally:
         daemon.stop()
-        daemon._preparations._reconcile_lock.release()
 
 
 def test_publication_budget_refusal_still_allows_bounded_cancellation(tmp_path):
@@ -712,6 +771,9 @@ def test_public_run_inspection_and_cancel_use_the_agent_slurm_job(
                 )
             )
             assert record.job_id is not None
+            from loom.pipeline.executors.slurm.ready_stage import SlurmJobPrivateFileProvider
+            provider = profile.job_private_file_provider
+            assert isinstance(provider, SlurmJobPrivateFileProvider)
             bootstrap.register(
                 operation_id=record.assignment.operation_id,
                 request_digest=record.assignment.request_digest,
@@ -719,7 +781,7 @@ def test_public_run_inspection_and_cancel_use_the_agent_slurm_job(
                 cluster=record.cluster,
                 incarnation="queued-bootstrap",
                 capability=base64.b64encode(
-                    Path(profile.job_private_file_provider.fixed_path).read_bytes()
+                    Path(provider.fixed_path).read_bytes()
                 ).decode(),
             )
             bootstrap.inputs_ready(record.assignment.assignment_id, "queued-bootstrap")

@@ -5,15 +5,21 @@ from __future__ import annotations
 import atexit
 import base64
 import secrets
+import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cache
+from multiprocessing import get_context
 from multiprocessing.managers import BaseManager
 from typing import Any, cast
 from urllib.parse import urlparse
 
 from loom.artifacts import ArtifactRef
+from loom.runs.context import RunAnnotations, SubmissionContext
+from loom.runs.annotations import AnnotationConflictError, AnnotationValidationError, RunNote, RunNotePage
+from ._run_annotations import create_annotations_schema, initialize_annotations, read_annotations, mutate_annotations, read_notes
 from loom.pipeline.cleanup.records import CleanupReport, CleanupResult
 from loom.pipeline.event_sinks import EventObserverLinkRecord, EventSinkFailureRecord
 from loom.pipeline.events import EventScope, PipelineEvent, PipelineEventRecord
@@ -28,6 +34,7 @@ from loom.pipeline.transition_policy import (
     TransitionIntent,
     ensure_run_transition,
     ensure_stage_transition,
+    run_transition_timestamps,
 )
 from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData, thaw_plain_data
@@ -103,6 +110,10 @@ _EXPOSED = (
     "create_run",
     "health",
     "open_run",
+    "initialize_run_annotations",
+    "read_run_annotations",
+    "mutate_run_annotations",
+    "list_run_notes",
     "transition_run",
     "transition_stage",
     "allocate_stage_attempt",
@@ -165,9 +176,11 @@ class LocalAuthorityService:
         if port < 0:
             raise AuthorityStoreError("service port must be non-negative")
         resolved_authkey = authkey or secrets.token_bytes(32)
-        core = _ServiceAuthorityCore()
-        manager_type = _server_manager_type(core)
-        manager = manager_type(address=(host, port), authkey=resolved_authkey)
+        # Forking an active coordinator can inherit SQLite mutexes held by
+        # another thread. Even garbage collection in the child can deadlock.
+        manager = _LocalAuthorityManager(
+            address=(host, port), authkey=resolved_authkey, ctx=get_context("spawn"),
+        )
         manager.start()
         address = cast(tuple[str, int], manager.address)
         return cls(
@@ -262,6 +275,24 @@ class ServiceAuthorityStore(PerRunAuthorityStore):
 
     def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot:
         return AuthoritativeRunSnapshot.from_dict(self._call("open_run", run_uri))
+
+    def initialize_run_annotations(self, run_uri: str, context: SubmissionContext,
+                                   operation_id: str | None, coordinator_id: str | None) -> RunAnnotations:
+        return RunAnnotations.from_dict(cast(Mapping[str, object], self._call("initialize_run_annotations", run_uri,
+            context.to_dict(), operation_id, coordinator_id)))
+
+    def read_run_annotations(self, run_uri: str) -> RunAnnotations | None:
+        value = self._call("read_run_annotations", run_uri)
+        return None if value is None else RunAnnotations.from_dict(cast(Mapping[str, object], value))
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> RunAnnotations | RunNote:
+        value = cast(Mapping[str, object], self._call("mutate_run_annotations", run_uri, principal,
+            mutation_id, operation, dict(change)))
+        return RunAnnotations.from_dict(value) if operation == "patch_run_annotations" else RunNote.from_dict(value)
+
+    def list_run_notes(self, run_uri: str, limit: int = 50, cursor: str | None = None) -> RunNotePage:
+        return RunNotePage.from_dict(cast(Mapping[str, object], self._call("list_run_notes", run_uri, limit, cursor)))
 
     def transition_run(
         self,
@@ -690,6 +721,8 @@ class ServiceAuthorityStore(PerRunAuthorityStore):
             raise AuthorityServiceUnavailable(
                 "authority service is unavailable"
             ) from exc
+        except (AnnotationConflictError, AnnotationValidationError):
+            raise
         except ValueError as exc:
             raise AuthorityStoreError(str(exc)) from exc
 
@@ -776,7 +809,12 @@ class _RunState:
     ):
         self.run_uri = run_uri
         self.status = status
+        self.reason: LifecycleReason | None = None
         self.revision = revision
+        self.started_at, self.finished_at = run_transition_timestamps(
+            started_at=None, started_at_known=True, to_status=status,
+            timestamp=cast(str, revision.created_at),
+        )
         self.metadata = dict(metadata or {})
         self.idempotency_key = idempotency_key
         self.stage_statuses: dict[str, StageStatus] = {}
@@ -802,6 +840,8 @@ class _RunState:
 class _ServiceAuthorityCore:
     def __init__(self) -> None:
         self._runs: dict[str, _RunState] = {}
+        self._annotation_db = sqlite3.connect(":memory:", check_same_thread=False)
+        create_annotations_schema(self._annotation_db)
         self._revision = 0
         self._tick = 0
         self._lease_expiry_ticks: dict[str, int] = {}
@@ -922,6 +962,31 @@ class _ServiceAuthorityCore:
     def open_run(self, run_uri: str) -> dict[str, PlainData]:
         return self.snapshot(run_uri)
 
+    def initialize_run_annotations(self, run_uri: str, context: Mapping[str, object],
+                                   operation_id: str | None, coordinator_id: str | None) -> dict[str, PlainData]:
+        value = SubmissionContext.from_dict(context)
+        with self._lock, self._annotation_db:
+            self._require_run(run_uri)
+            return initialize_annotations(self._annotation_db, run_uri, value, operation_id, coordinator_id).to_dict()
+
+    def read_run_annotations(self, run_uri: str) -> dict[str, PlainData] | None:
+        with self._lock:
+            self._require_run(run_uri)
+            result = read_annotations(self._annotation_db, run_uri)
+            return None if result is None else result.to_dict()
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> dict[str, PlainData]:
+        with self._lock, self._annotation_db:
+            self._require_run(run_uri)
+            return mutate_annotations(self._annotation_db, run_uri, principal, mutation_id, operation,
+                                      change).to_dict()
+
+    def list_run_notes(self, run_uri: str, limit: int, cursor: str | None) -> dict[str, PlainData]:
+        with self._lock:
+            self._require_run(run_uri)
+            return read_notes(self._annotation_db, run_uri, limit, cursor).to_dict()
+
     def transition_run(
         self,
         run_uri: str,
@@ -940,7 +1005,12 @@ class _ServiceAuthorityCore:
             previous = state.status
             ensure_run_transition(previous, to_status, intent=intent)
             state.status = to_status
+            state.reason = _reason_from_wire(reason)
             state.revision = self._next_revision()
+            state.started_at, state.finished_at = run_transition_timestamps(
+                started_at=state.started_at, started_at_known=True,
+                to_status=to_status, timestamp=cast(str, state.revision.created_at),
+            )
             return StatusTransition(
                 run_uri=run_uri,
                 previous_status=previous,
@@ -1407,21 +1477,16 @@ class _ServiceAuthorityCore:
                 None,
             )
             if existing is not None:
-                if not _event_matches_record(resolved_event, existing):
+                if not existing.matches_event(resolved_event):
                     raise ValueError(
                         f"event_id {resolved_event.event_id!r} conflicts with an existing event"
                     )
                 return existing.to_dict()
-            record = PipelineEventRecord(
+            record = PipelineEventRecord.from_event(
+                resolved_event,
                 run_uri=run_uri,
                 sequence=len(state.events) + 1,
-                timestamp=resolved_event.timestamp or self._now(),
-                scope=resolved_event.scope,
-                event_type=resolved_event.event_type,
-                payload=_plain_mapping_from_wire(
-                    resolved_event.payload, "PipelineEventRecord.payload"
-                ),
-                event_id=resolved_event.event_id,
+                occurred_at=resolved_event.timestamp or self._now(),
             )
             state.events.append(record)
             state.revision = self._next_revision()
@@ -1544,6 +1609,10 @@ class _ServiceAuthorityCore:
             return AuthoritativeRunSnapshot(
                 run_uri=run_uri,
                 status=state.status,
+                reason=state.reason,
+                started_at=state.started_at,
+                finished_at=state.finished_at,
+                started_at_known=True,
                 schema_version=AUTHORITY_SCHEMA_VERSION,
                 revision=state.revision,
                 stages=stages,
@@ -1837,16 +1906,18 @@ class _ServiceAuthorityCore:
         return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _server_manager_type(core: _ServiceAuthorityCore) -> type[BaseManager]:
-    class AuthorityServiceManager(BaseManager):
-        pass
+class _LocalAuthorityManager(BaseManager):
+    """Importable manager for a fresh local service process."""
 
-    AuthorityServiceManager.register(
-        "authority",
-        callable=lambda: core,
-        exposed=_EXPOSED,
-    )
-    return AuthorityServiceManager
+
+@cache
+def _local_authority_core() -> _ServiceAuthorityCore:
+    # Manager request creation is serialized; every client of this service
+    # receives the same core, constructed only inside its owning process.
+    return _ServiceAuthorityCore()
+
+
+_LocalAuthorityManager.register("authority", callable=_local_authority_core, exposed=_EXPOSED)
 
 
 def _client_manager_type() -> type[BaseManager]:
@@ -1921,16 +1992,6 @@ def _pipeline_event_from_wire(value: object) -> PipelineEvent:
         timestamp=timestamp,
         event_id=cast(str | None, mapping.get("event_id")),
     )
-
-
-def _event_matches_record(event: PipelineEvent, record: PipelineEventRecord) -> bool:
-    if (
-        record.scope != event.scope
-        or record.event_type != event.event_type
-        or record.payload != event.payload
-    ):
-        return False
-    return event.timestamp is None or record.timestamp == event.timestamp
 
 
 def _plain_mapping_from_wire(value: object, path: str) -> dict[str, PlainData]:

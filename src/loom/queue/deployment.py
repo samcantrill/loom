@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+from ._storage_policy import parse_storage_policy
+from ._slurm_terminal_recovery import parse_terminal_recovery
+from ._slurm_admission import parse_slurm_admission, submit_interval
+from ._slurm_observation import parse_slurm_observation_policy
+
+from contextlib import contextmanager
+
+from .operations import OperatorObservation
+
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 from importlib import import_module
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import stat
 from threading import Event
+from time import monotonic
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-from loom.serialization import PlainData, thaw_plain_data
+if TYPE_CHECKING:
+    from .gpu.local import LocalGpuInventoryProvider
+
+from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 
 from ._remote_stage_execution import (
     AgentResourceInventory,
@@ -37,8 +51,11 @@ from ._agent_process_supervisor import (
     AgentProcessSupervisorError,
     AgentProcessSupervisorService,
     SupervisorLaunchConfiguration,
+    _SupervisorCommunicationError,
 )
 from ._managed_local import _ManagedApplicationSuspended
+from ._agent_progress import _steps, _delay, _Spawn, _set_assignment_owner
+from ._recovery_retry import _RecoveryRetry
 from .agent_sessions import (
     AgentPolicyConfig,
     AgentPrincipalPolicy,
@@ -46,6 +63,7 @@ from .agent_sessions import (
     LocalOwnerOperatorPolicy,
     TransportPrincipalPolicy,
 )
+from ._agent_transport_policy import parse_transport_policy
 from .errors import QueueConfigError, QueueConflictError, QueueError, QueueServiceError
 from .local_daemon import (
     ConfiguredGpuDevice,
@@ -61,6 +79,7 @@ from .resident_readiness import (
 )
 from .gpu.occupancy import GpuOccupancyPolicy
 from ._preparation_policy import PreparationPolicy, load_preparation_policy
+from .submitted_execution import SubmittedContainerCapability
 from .preparation import (
     PREPARATION_INPUT_CAPABILITY,
     PREPARATION_STAGED_INPUT_CAPABILITY,
@@ -169,6 +188,7 @@ class CoordinatorServiceConfig:
     local_agent: LocalAgentServiceConfig | None = None
     _scheduling_source: str | None = field(default=None, repr=False, compare=False)
     event_observers: Any = field(default=None, repr=False, compare=False)
+    _slurm_source: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +227,40 @@ class OutboundAgentServiceConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentSpec:
+    """Protected outbound declarations, without execution qualification.
+
+    ``declarations`` is a deeply immutable tree with normalized defaults and
+    private path bindings. Its digest identifies declarations, not installed
+    software or observed hardware. Executable paths preserve their symlink
+    spelling. The source and environment filenames are provenance only.
+    Obtain a spec with :func:`read_agent_spec`; pass it to
+    :func:`qualify_agent_spec` when execution evidence is required.
+    """
+
+    source_path: Path
+    environment_path: Path | None
+    agent_root: Path
+    declaration_digest: str
+    declarations: Mapping[str, PlainData] = field(repr=False)
+    # Preserve the published fingerprint projections' authored representation.
+    _payload: Mapping[str, object] = field(repr=False, compare=False)
+
+    @property
+    def storage(self):
+        return parse_storage_policy(self.declarations.get("storage"))
+
+    @property
+    def sqlite_policy(self):
+        storage = self.storage
+        return None if storage is None else storage.sqlite
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "declarations", freeze_plain_data(self.declarations))
+        object.__setattr__(self, "_payload", freeze_plain_data(self._payload))
+
+
+@dataclass(frozen=True, slots=True)
 class RunInspectionClientConfig:
     """Protected configuration for the standalone read-only inspection client."""
 
@@ -214,22 +268,7 @@ class RunInspectionClientConfig:
     source_path: Path
 
 
-def load_coordinator_service_config(
-    path: str | Path,
-    *,
-    env_file: str | Path | None = None,
-    current: CoordinatorServiceConfig | None = None,
-    _allow_unready: bool = False,
-    _deadline: float | None = None,
-) -> CoordinatorServiceConfig:
-    """Load one protected coordinator role, observing its selected installation.
-
-    During reload, pass the currently installed service snapshot as ``current``.
-    An unchanged scheduling declaration from the same protected source reuses
-    its existing component instances and priority resolver. Changed declarations
-    are constructed normally and remain subject to the daemon's retained-identity
-    checks. This does not activate the replacement or bypass the reload gate.
-    """
+def _read_coordinator_declaration(path, *, env_file=None):
     source, environment_path, payload, _ = _load_protected_config(
         path, env_file=env_file
     )
@@ -249,22 +288,41 @@ def load_coordinator_service_config(
             "agent_server",
             "authority",
         },
-        {"scheduling", "slurm_profiles", "preparation", "event_sinks"},
+        {"scheduling", "slurm_profiles", "preparation", "event_sinks", "shared_roots", "assignment_payload_root_id", "container_capabilities", "storage", "slurm_admission", "slurm_terminal_recovery"},
         "coordinator service config",
     )
-    from ._lifecycle_observers import LifecycleObservers, parse_event_sinks
-
-    observers = LifecycleObservers(parse_event_sinks(payload.get("event_sinks")))
     _header(payload, "loom.coordinator-service")
+    parse_storage_policy(payload.get("storage"))
     payload = _normalize_coordinator_payload(payload)
-    base = source.parent
-    root = _path(payload, "deployment_root", base)
-    local_agent = _local_agent_service(
-        payload["local_agent"], base, allow_unready=_allow_unready, deadline=_deadline
-    )
+    return source, environment_path, payload
+
+
+def read_coordinator_scheduling_fingerprint(path: str | Path, *, env_file: str | Path | None = None) -> str:
+    """Read a pure coordinator's authored scheduling identity without execution IO.
+
+    This only compares a protected declaration with already accepted native
+    scheduling evidence. It does not qualify storage, construct scheduler or
+    authority plugins, initialize state, or authorize a new configuration.
+    Colocated agents require observed execution and are not supported here.
+    """
+    source, _, payload = _read_coordinator_declaration(path, env_file=env_file)
+    if payload["local_agent"] is not None:
+        raise QueueConfigError("declaration-only scheduling identity requires a pure coordinator")
+    _, _, preparation = _coordinator_execution_declarations(payload, source.parent, None)
+    return _canonical_fingerprint({
+        "coordinator": _coordinator_active_projection(payload, preparation=preparation),
+        "local_agent": _local_agent_active_projection(None),
+    })
+
+
+def _coordinator_execution_declarations(payload, base, local_agent):
     remote_profiles = tuple(
         _profile_descriptor(_mapping_value(value, f"remote_profiles[{index}]"))
         for index, value in enumerate(_sequence(payload, "remote_profiles"))
+    )
+    container_capabilities = tuple(
+        SubmittedContainerCapability.from_dict(value)
+        for value in (_sequence(payload, "container_capabilities") if "container_capabilities" in payload else ())
     )
     preparation_policy = load_preparation_policy(
         payload.get("preparation"),
@@ -273,14 +331,64 @@ def load_coordinator_service_config(
         if local_agent is None
         else local_agent.profile.launch_profile,
         base=base,
+        container_capabilities=container_capabilities,
+        shared_roots=cast(Mapping[str, PlainData], payload.get("shared_roots", {})),
         descriptors=(
             *remote_profiles,
             *((local_agent.profile.descriptor,) if local_agent is not None else ()),
         ),
     )
+    return remote_profiles, container_capabilities, preparation_policy
+
+
+def load_coordinator_service_config(
+    path: str | Path,
+    *,
+    env_file: str | Path | None = None,
+    current: CoordinatorServiceConfig | None = None,
+    _allow_unready: bool = False,
+    _deadline: float | None = None,
+    _gpu_inventory_provider: LocalGpuInventoryProvider | None = None,
+) -> CoordinatorServiceConfig:
+    """Load one protected coordinator role, observing its selected installation.
+
+    During reload, pass the currently installed service snapshot as ``current``.
+    An unchanged scheduling declaration from the same protected source reuses
+    its existing component instances and priority resolver. Unchanged protected
+    Slurm declarations likewise retain the existing profile instances. Changed declarations
+    are constructed normally and remain subject to the daemon's retained-identity
+    checks. This does not activate the replacement or bypass the reload gate.
+    """
+    source, environment_path, payload = _read_coordinator_declaration(path, env_file=env_file)
+    from ._lifecycle_observers import LifecycleObservers, parse_event_sinks
+
+    observers = LifecycleObservers(parse_event_sinks(payload.get("event_sinks")))
+    base = source.parent
+    root = _path(payload, "deployment_root", base)
+    local_agent = _local_agent_service(
+        payload["local_agent"], base, allow_unready=_allow_unready, deadline=_deadline,
+        gpu_inventory_provider=_gpu_inventory_provider,
+    )
+    remote_profiles, container_capabilities, preparation_policy = _coordinator_execution_declarations(
+        payload, base, local_agent
+    )
+    authority_factory = _coordinator_authority_factory(
+        _mapping(payload, "authority"), base, deployment_root=root,
+        storage=parse_storage_policy(payload.get("storage")),
+        require_slurm=bool(payload.get("slurm_profiles")),
+    )
+    coordinator_identity = _coordinator_immutable_projection(payload)
+    if "state_root" in _mapping(payload, "authority"):
+        from loom.pipeline.stores.coordinator_authority import (
+            coordinator_authority_identity,
+        )
+
+        coordinator_identity["authority"] = coordinator_authority_identity(
+            authority_factory
+        )
     fingerprint = _canonical_fingerprint(
         {
-            "coordinator": _coordinator_immutable_projection(payload),
+            "coordinator": coordinator_identity,
             "local_agent": _local_agent_immutable_projection(local_agent),
         }
     )
@@ -293,9 +401,6 @@ def load_coordinator_service_config(
         }
     )
     policy = _agent_policy(_mapping(payload, "agent_policy"))
-    authority_factory = _coordinator_authority_factory(
-        _mapping(payload, "authority"), base
-    )
     scheduling_source = json.dumps(
         payload.get("scheduling"),
         sort_keys=True,
@@ -315,7 +420,22 @@ def load_coordinator_service_config(
         scheduling, priority_resolver = _scheduling_composition(
             payload.get("scheduling")
         )
-    slurm_profiles = _slurm_profile_composition(payload.get("slurm_profiles"))
+    slurm_source = json.dumps(
+        payload.get("slurm_profiles"),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    if (
+        current is not None
+        and current.source_path == source
+        and current.environment_path == environment_path
+        and current.immutable_fingerprint == fingerprint
+        and current._slurm_source == slurm_source
+    ):
+        slurm_profiles = current.daemon.slurm_profiles
+    else:
+        slurm_profiles = _slurm_profile_composition(payload.get("slurm_profiles"))
     server_value = payload["agent_server"]
     server = (
         None
@@ -323,6 +443,11 @@ def load_coordinator_service_config(
         else _agent_server(_mapping_value(server_value, "agent_server"), base)
     )
     daemon = LocalDaemonConfig(
+        slurm_admission=parse_slurm_admission(payload.get("slurm_admission")),
+        slurm_terminal_recovery=parse_terminal_recovery(payload.get("slurm_terminal_recovery")),
+        storage=parse_storage_policy(payload.get("storage")),
+        shared_roots=cast(Mapping[str, PlainData], payload.get("shared_roots", {})),
+        assignment_payload_root_id=cast(str | None, payload.get("assignment_payload_root_id")),
         coordinator_root=root / "coordinator",
         agent_root=None if local_agent is None else local_agent.agent_root,
         run_store_root=_path(payload, "run_store_root", base),
@@ -351,6 +476,7 @@ def load_coordinator_service_config(
         ),
         agent_policy=policy,
         remote_profiles=remote_profiles,
+        container_capabilities=container_capabilities,
         coordinator_authority_factory=authority_factory,
         scheduling_components=scheduling,
         admission_priority_resolver=priority_resolver,
@@ -389,6 +515,7 @@ def load_coordinator_service_config(
         local_agent=local_agent,
         _scheduling_source=scheduling_source,
         event_observers=observers,
+        _slurm_source=slurm_source,
     )
 
 
@@ -398,7 +525,27 @@ def load_outbound_agent_service_config(
     env_file: str | Path | None = None,
     _allow_unready: bool = False,
     _deadline: float | None = None,
+    _gpu_inventory_provider: LocalGpuInventoryProvider | None = None,
 ) -> OutboundAgentServiceConfig:
+    """Read protected declarations and fully qualify the selected installation."""
+    return qualify_agent_spec(
+        read_agent_spec(path, env_file=env_file),
+        _allow_unready=_allow_unready,
+        _deadline=_deadline,
+        _gpu_inventory_provider=_gpu_inventory_provider,
+    )
+
+
+def read_agent_spec(
+    path: str | Path, *, env_file: str | Path | None = None
+) -> AgentSpec:
+    """Read and normalize an outbound declaration without probing execution.
+
+    Protected YAML/includes and the explicit environment remain mandatory.
+    No worker imports, container probes, image hashing, hardware discovery or
+    trusted factory construction occur. Referenced execution files need not
+    exist. This snapshot alone does not authorize execution or root ownership.
+    """
     source, environment_path, payload, _ = _load_protected_config(
         path, env_file=env_file
     )
@@ -416,12 +563,179 @@ def load_outbound_agent_service_config(
             "registration",
             "reconnect_seconds",
         },
-        {"provider_factory", "resources", "slurm_profiles"},
+        {
+            "provider_factory",
+            "resources",
+            "slurm_profiles",
+            "max_concurrent_assignments",
+            "container_policies",
+            "storage",
+            "transport_policy",
+            "slurm_submit_interval_seconds",
+            "slurm_observation_policy",
+        },
         "outbound agent service config",
     )
     _header(payload, "loom.outbound-agent-service")
+    max_concurrent_assignments = payload.get("max_concurrent_assignments", 1)
+    if (
+        isinstance(max_concurrent_assignments, bool)
+        or not isinstance(max_concurrent_assignments, int)
+        or not 1 <= max_concurrent_assignments <= 1024
+    ):
+        raise QueueConfigError(
+            "max_concurrent_assignments must be an integer from 1 through 1024"
+        )
+    if payload.get("slurm_profiles") and max_concurrent_assignments > 1:
+        raise QueueConfigError(
+            "max_concurrent_assignments above one is unsupported with slurm_profiles"
+        )
+    parse_storage_policy(payload.get("storage"))
     payload = _normalize_outbound_agent_payload(payload)
     base = source.parent
+    registration = _outbound_registration(payload)
+    declarations = dict(payload)
+    for name in (
+        "agent_root",
+        "server_ca_path",
+        "certificate_path",
+        "private_key_path",
+    ):
+        declarations[name] = str(_path(payload, name, base))
+    # The transport constructor is inert with no execution profiles or factory.
+    AgentTlsClientConfig(
+        transport_policy=parse_transport_policy(payload.get("transport_policy")),
+        url=_string(payload, "url"),
+        server_ca_path=Path(cast(str, declarations["server_ca_path"])),
+        certificate_path=Path(cast(str, declarations["certificate_path"])),
+        private_key_path=Path(cast(str, declarations["private_key_path"])),
+    )
+    declarations["max_concurrent_assignments"] = max_concurrent_assignments
+    declarations["registration"] = asdict(registration)
+    declarations["resources"] = _agent_resource_declaration(payload.get("resources"))
+    occupancy_policy = _gpu_occupancy_policy(payload.get("resources"))
+    if occupancy_policy is not None and payload.get("provider_factory") is not None:
+        raise QueueConfigError(
+            "NVIDIA occupancy cannot be bypassed by a custom provider factory"
+        )
+    if declarations["resources"] is not None:
+        resources = cast(dict[str, object], declarations["resources"])
+        gpu = cast(dict[str, object], resources["gpu"])
+        gpu["occupancy"] = (
+            None if occupancy_policy is None else occupancy_policy.to_dict()
+        )
+    declarations["provider_factory"] = payload.get("provider_factory")
+    if payload.get("provider_factory") is not None:
+        _trusted_target_name(
+            _mapping(payload, "provider_factory"), "remote provider factory"
+        )
+    slurm = _slurm_profile_declarations(payload.get("slurm_profiles"))
+    declarations["slurm_profiles"] = slurm
+    preparation_staged = (
+        PREPARATION_STAGED_INPUT_CAPABILITY in registration.capabilities
+    )
+    preparation = (
+        PREPARATION_INPUT_CAPABILITY in registration.capabilities or preparation_staged
+    )
+    profiles = [
+        _resident_profile_declaration(
+            _mapping_value(value, f"resident_profiles[{index}]"),
+            base,
+            f"resident_profiles[{index}]",
+            preparation=preparation,
+            preparation_staged=preparation_staged,
+        )
+        for index, value in enumerate(_sequence(payload, "resident_profiles"))
+    ]
+    policies = _submitted_container_policies(payload)
+    if policies:
+        declarations["container_policies"] = [policy.to_dict() for policy in policies]
+        if declarations["resources"] is None:
+            raise QueueConfigError("submitted containers require explicit agent resource inventory")
+    if not profiles and not slurm and not policies:
+        raise QueueConfigError(
+            "resident_profiles must not be empty without external SLURM profiles"
+        )
+    declarations["resident_profiles"] = profiles
+    if len(
+        {
+            cast(Mapping[str, object], profile["descriptor"])["profile_id"]
+            for profile in profiles
+        }
+    ) != len(profiles):
+        raise QueueConfigError("agent resident profile IDs must be unique")
+    if declarations["resources"] is not None and not (profiles or policies):
+        raise QueueConfigError("agent resource inventory requires a resident profile")
+    if declarations["resources"] is None and profiles:
+        capacities = [
+            (
+                profile["cpu_capacity"],
+                profile["memory_capacity_bytes"],
+                [
+                    device["descriptor"]
+                    for device in cast(list[dict[str, object]], profile["gpu_devices"])
+                ],
+            )
+            for profile in profiles
+        ]
+        if any(capacity != capacities[0] for capacity in capacities[1:]):
+            raise QueueConfigError(
+                "agent resident profiles must share one capacity domain"
+            )
+    # Trusted constructors own their opaque arguments, including any relative
+    # paths. Bind their invocation directory without interpreting those values.
+    if payload.get("provider_factory") is not None or slurm:
+        declarations["composition_directory"] = str(Path.cwd())
+    plain = cast(Mapping[str, object], thaw_plain_data(declarations))
+    return AgentSpec(
+        source,
+        environment_path,
+        Path(cast(str, declarations["agent_root"])),
+        _canonical_fingerprint(plain),
+        cast(Mapping[str, PlainData], declarations),
+        payload,
+    )
+
+
+def qualify_agent_spec(
+    spec: AgentSpec, *, _allow_unready: bool = False, _deadline: float | None = None,
+    _gpu_inventory_provider: LocalGpuInventoryProvider | None = None,
+) -> OutboundAgentServiceConfig:
+    """Qualify a declaration snapshot using the normal execution checks.
+
+    This observes software and resources and constructs trusted providers.
+    Existing software, immutable and active fingerprints retain their meanings;
+    declaration evidence is separate and is never inferred for programmatic
+    service configurations. Protected inputs are snapshotted by the reader.
+    """
+    source, environment_path = spec.source_path, spec.environment_path
+    payload = cast(dict[str, object], thaw_plain_data(spec._payload))
+    directory = spec.declarations.get("composition_directory")
+    if directory is not None and directory != str(Path.cwd()):
+        raise QueueConfigError(
+            "agent composition directory changed after declaration read"
+        )
+    for name in (
+        "agent_root",
+        "server_ca_path",
+        "certificate_path",
+        "private_key_path",
+    ):
+        payload[name] = spec.declarations[name]
+    for authored, declared in zip(
+        _sequence(payload, "resident_profiles"),
+        cast(Sequence[Mapping[str, PlainData]], spec.declarations["resident_profiles"]),
+        strict=True,
+    ):
+        profile = cast(dict[str, object], authored)
+        for name in ("project_root", "python_executable"):
+            profile[name] = declared[name]
+        if "preparation_shared_roots" in profile:
+            profile["preparation_shared_roots"] = thaw_plain_data(
+                declared["preparation_shared_roots"]
+            )
+    base = source.parent
+    max_concurrent_assignments = cast(int, payload.get("max_concurrent_assignments", 1))
     capabilities = _strings(
         _mapping(payload, "registration"), "capabilities", non_empty=True
     )
@@ -439,7 +753,10 @@ def load_outbound_agent_service_config(
         )
         for index, value in enumerate(_sequence(payload, "resident_profiles"))
     )
-    if not profiles and not payload.get("slurm_profiles"):
+    policies = _submitted_container_policies(payload)
+    for policy in policies:
+        policy.qualify()
+    if not profiles and not payload.get("slurm_profiles") and not policies:
         raise QueueConfigError(
             "resident_profiles must not be empty without external SLURM profiles"
         )
@@ -460,13 +777,14 @@ def load_outbound_agent_service_config(
                     if profile.preparation_shared_roots
                     else {}
                 ),
+                **({"shared_roots": dict(profile.shared_roots)} if profile.shared_roots else {}),
             }
             for value, profile in zip(authored_profiles, profiles, strict=True)
         ],
     }
     fingerprint = _canonical_fingerprint(_outbound_immutable_projection(payload))
     resource_inventory, effective_capacity = _agent_resource_inventory(
-        payload.get("resources")
+        payload.get("resources"), _gpu_inventory_provider
     )
     occupancy_policy = _gpu_occupancy_policy(payload.get("resources"))
     if occupancy_policy is not None and payload.get("provider_factory") is not None:
@@ -485,25 +803,7 @@ def load_outbound_agent_service_config(
             ),
         }
     )
-    registration_value = _mapping(payload, "registration")
-    _exact(
-        registration_value,
-        {
-            "config_revision",
-            "inventory_revision",
-            "availability_revision",
-            "pools",
-            "capabilities",
-        },
-        "outbound agent registration",
-    )
-    registration = OutboundAgentRegistrationConfig(
-        config_revision=_string(registration_value, "config_revision"),
-        inventory_revision=_string(registration_value, "inventory_revision"),
-        availability_revision=_string(registration_value, "availability_revision"),
-        pools=_strings(registration_value, "pools", non_empty=True),
-        capabilities=_strings(registration_value, "capabilities", non_empty=True),
-    )
+    registration = _outbound_registration(payload)
     provider_factory = None
     if payload.get("provider_factory") is not None:
         provider_factory = _trusted_target(
@@ -511,7 +811,21 @@ def load_outbound_agent_service_config(
         )
         if not callable(provider_factory):
             raise QueueConfigError("remote provider factory target is invalid")
+    # A Slurm-only agent can adjust transport timing with an occupied outbox.
+    # Bind every other authored field, including those outside the TLS client.
+    transport_reload_fingerprint = None
+    if payload.get("slurm_profiles") and not (profiles or policies or provider_factory):
+        transport_reload_fingerprint = _canonical_fingerprint({
+            key: thaw_plain_data(value)
+            for key, value in spec.declarations.items()
+            if key != "transport_policy"
+        })
     client = AgentTlsClientConfig(
+        slurm_submit_interval_seconds=submit_interval(payload.get("slurm_submit_interval_seconds")),
+        slurm_observation_policy=parse_slurm_observation_policy(payload.get("slurm_observation_policy")),
+        storage=parse_storage_policy(payload.get("storage")),
+        max_concurrent_assignments=max_concurrent_assignments,
+        transport_policy=parse_transport_policy(payload.get("transport_policy")),
         url=_string(payload, "url"),
         server_ca_path=_path(payload, "server_ca_path", base),
         certificate_path=_path(payload, "certificate_path", base),
@@ -521,11 +835,14 @@ def load_outbound_agent_service_config(
             Any, _slurm_profile_composition(payload.get("slurm_profiles"))
         ),
         resident_profiles=profiles,
+        container_policies=policies,
         resource_inventory=resource_inventory,
         gpu_occupancy_policy=occupancy_policy,
         agent_resource_provider_factory=cast(Any, provider_factory),
         deployment_configuration_fingerprint=fingerprint,
         active_configuration_fingerprint=active_fingerprint,
+        declaration_digest=spec.declaration_digest,
+        _transport_reload_fingerprint=transport_reload_fingerprint,
     )
     return OutboundAgentServiceConfig(
         client,
@@ -536,6 +853,22 @@ def load_outbound_agent_service_config(
         active_fingerprint,
         environment_path,
         effective_capacity=effective_capacity,
+    )
+
+
+def _outbound_registration(payload: Mapping[str, object]) -> OutboundAgentRegistrationConfig:
+    value = _mapping(payload, "registration")
+    _exact(
+        value,
+        {"config_revision", "inventory_revision", "availability_revision", "pools", "capabilities"},
+        "outbound agent registration",
+    )
+    return OutboundAgentRegistrationConfig(
+        config_revision=_string(value, "config_revision"),
+        inventory_revision=_string(value, "inventory_revision"),
+        availability_revision=_string(value, "availability_revision"),
+        pools=_strings(value, "pools", non_empty=True),
+        capabilities=_strings(value, "capabilities", non_empty=True),
     )
 
 
@@ -575,7 +908,58 @@ def run_outbound_agent_service(
     trusted_config_loader: Callable[[], OutboundAgentServiceConfig] | None = None,
     lifetime: str | None = None,
     expected_coordinator_id: str | None = None,
+    start_held: bool = False,
 ) -> None:
+    """Progress bounded resident assignments with independent control receipts.
+
+    The configured assignment ceiling is advertised unchanged; this service
+    manages independent deliveries fairly. Application stop preserves processes and
+    claims and waits for its finite external operations before closing transport.
+    """
+    from ._agent_progress import _run_manager
+
+    from ._profile_promotion import recover
+    recovered = recover(config.client)
+    if recovered is not config.client:
+        config = load_outbound_agent_service_config(config.source_path, env_file=config.environment_path)
+        config = replace(config, client=replace(config.client, external_supervisor=recovered.external_supervisor))
+
+    observing: list[LocalDaemonAgentHttpClient | None] = [None]
+
+    def controls():
+        while not stop.is_set():
+            client = observing[0]
+            if client is not None:
+                try:
+                    yield from client._receive_service_controls()
+                except _ManagedApplicationSuspended:
+                    # A closing client also suspends during reconnect; the
+                    # service's receipt owner continues with its replacement.
+                    pass
+                except (QueueError, AgentProcessSupervisorError):
+                    pass
+            yield from _delay(0.05)
+
+    _run_manager(
+        _outbound_service_steps(
+            config, stop=stop, trusted_config_loader=trusted_config_loader,
+            lifetime=lifetime, expected_coordinator_id=expected_coordinator_id,
+            observing=observing, start_held=start_held,
+        ),
+        controls(),
+    )
+
+
+def _outbound_service_steps(
+    config: OutboundAgentServiceConfig,
+    *,
+    stop: Event,
+    trusted_config_loader: Callable[[], OutboundAgentServiceConfig] | None = None,
+    lifetime: str | None = None,
+    expected_coordinator_id: str | None = None,
+    observing: list[LocalDaemonAgentHttpClient | None],
+    start_held: bool = False,
+):
     """Run a foreground agent, preserving supervised work on service stop.
 
     Stop interrupts active and retained-worker observation at durable replay
@@ -587,6 +971,9 @@ def run_outbound_agent_service(
 
     generation = str(uuid4())
     active = config
+    from .retirement import require_unretired
+    if active.client.agent_root is not None:
+        require_unretired(active.client.agent_root)
     pending: OutboundAgentServiceConfig | None = None
 
     def load_client() -> AgentTlsClientConfig:
@@ -595,6 +982,23 @@ def run_outbound_agent_service(
             raise QueueServiceError("trusted agent configuration loader is unavailable")
         pending = trusted_config_loader()
         return pending.client
+
+    def load_promotion(candidate: str) -> tuple[AgentTlsClientConfig, dict[str, Any]]:
+        nonlocal pending
+        path = Path(candidate)
+        if not path.is_absolute() or path.parent != active.source_path.parent:
+            raise QueueServiceError("promotion candidate must share the trusted source path frame")
+        pending = load_outbound_agent_service_config(path, env_file=active.environment_path)
+        pending = replace(pending, source_path=active.source_path, client=replace(
+            pending.client, external_supervisor=active.client.external_supervisor))
+        # The native owner retains the exact authored publication before cutover.
+        _, _, authored, _ = _load_protected_config(path, env_file=active.environment_path)
+        return pending.client, {
+            "path": str(active.source_path), "candidate": str(path),
+            "environment": None if active.environment_path is None else str(active.environment_path),
+            "before": active.source_path.read_text(),
+            "after": json.dumps(authored, sort_keys=True),
+        }
 
     def prepare_install(
         replacement: AgentTlsClientConfig,
@@ -614,20 +1018,105 @@ def run_outbound_agent_service(
     client: LocalDaemonAgentHttpClient | None = _open_outbound_agent(
         active.client,
         trusted_config_loader=None if trusted_config_loader is None else load_client,
+        trusted_promotion_loader=load_promotion,
         prepare_role_reload=prepare_install,
+        start_held=start_held,
     )
+    client._service_progress = True
+    client._suspend_requested = stop.is_set
+    observing[0] = client
     from ._service_lifetime import record_process, retained_lifetime
 
     if active.client.agent_root is not None:
         try:
-            lifetime = retained_lifetime(active.client.agent_root, lifetime)
-            record_process(active.client.agent_root, stopped=False)
+            lifetime = retained_lifetime(
+                active.client.agent_root, lifetime,
+                sqlite_policy=active.client.sqlite_policy,
+            )
+            record_process(
+                active.client.agent_root, stopped=False,
+                sqlite_policy=active.client.sqlite_policy,
+            )
         except BaseException:
             client.close()
             raise
     else:
         lifetime = lifetime or "persistent"
     while True:
+        assignments = {}
+        recovery = None
+        maintenance = None
+        refreshing = False
+        retiring = False
+        suspended = Event()
+
+        def suspending(suspended=suspended):
+            return stop.is_set() or suspended.is_set()
+
+        def recover(reference):
+            assert client is not None
+            _set_assignment_owner(reference[1])
+            retry = _RecoveryRetry()
+
+            def progress():
+                assert client is not None
+                journal = client._execution_journal
+                state = None if journal is None else journal.find_state(reference[1])
+                fence = None if journal is None or state is None else journal.read_grant_fence(reference[1])
+                return state, fence
+
+            while not suspending():
+                delay = 0.1
+                try:
+                    yield from _steps(
+                        client._resume_retained_assignments, (reference,),
+                        suspend_requested=suspending,
+                    )
+                except (QueueError, AgentProcessSupervisorError) as error:
+                    state, fence = progress()
+                    delay = retry.failed(
+                        error, assignment_id=reference[1],
+                        operation_id=None if fence is None else f"{reference[1]}:launch:{fence}",
+                        state=(state, fence),
+                    )
+                if reference not in client._require_journal().unresolved_assignment_references():
+                    return
+                retry.observe_progress(progress())
+                yield from _delay(delay)
+
+        def delivered(reference, delivery):
+            assert client is not None
+            session_id, assignment_id = reference
+            _set_assignment_owner(assignment_id)
+            request = yield from _steps(client._resolve_delivery, session_id, delivery.get("request"))
+            return (yield from _steps(client._execute_delivered_assignment,
+                session_id, request, suspend_requested=suspending))
+
+        def maintain_offers():
+            nonlocal refreshing
+            assert client is not None
+            while not suspending() and not retiring:
+                now = monotonic()
+                if now >= client._next_resource_maintenance and not client._defer_offer_until_poll_settles:
+                    policy = active.client.gpu_occupancy_policy
+                    interval = min(5.0, _OUTBOUND_OFFER_TTL_SECONDS / 2)
+                    if policy is not None:
+                        interval = min(interval, policy.poll_interval_seconds)
+                    client._next_resource_maintenance = now + interval
+                    refreshing = True
+                    try:
+                        yield from _steps(client.refresh_resource_offer, ttl_seconds=_OUTBOUND_OFFER_TTL_SECONDS)
+                    finally:
+                        refreshing = False
+                yield from _delay(0.05)
+
+        def repair_session():
+            assert client is not None
+            yield from _steps(client._replay_pending_reconciliation)
+            yield from _steps(client._resume_pending_poll,
+                wait_timeout_ms=_OUTBOUND_POLL_WAIT_MS,
+                suspend_requested=suspending)
+
         try:
             if stop.is_set():
                 return
@@ -637,14 +1126,33 @@ def run_outbound_agent_service(
                     trusted_config_loader=(
                         None if trusted_config_loader is None else load_client
                     ),
+                    trusted_promotion_loader=load_promotion,
                     prepare_role_reload=prepare_install,
                 )
-            client._resume_pending_poll(
-                wait_timeout_ms=_OUTBOUND_POLL_WAIT_MS,
-                suspend_requested=stop.is_set,
-            )
-            client.resume_retained_work(suspend_requested=stop.is_set)
-            handshake = client.handshake()
+            client._service_progress = True
+            client._suspend_requested = suspending
+            observing[0] = client
+            recovery = yield _Spawn(repair_session())
+            journal = client._require_journal()
+            # Every known startup owner progresses independently. Poll recovery
+            # closes the inventory; admission then proves ownership, not exit.
+            while not stop.is_set():
+                for reference in journal.unresolved_assignment_references():
+                    if reference not in assignments:
+                        assignments[reference] = yield _Spawn(recover(reference))
+                for reference, view in tuple(assignments.items()):
+                    if view.complete:
+                        del assignments[reference]
+                        if view.error is not None:
+                            raise view.error
+                if recovery.complete:
+                    if recovery.error is not None:
+                        raise recovery.error
+                    break
+                yield from _delay(0.01)
+            if stop.is_set():
+                return
+            handshake = (yield from _steps(client.handshake))
             coordinator_epoch = cast(str, handshake["coordinator_epoch"])
             coordinator_id = cast(str, handshake["coordinator_id"])
             if (
@@ -660,9 +1168,9 @@ def run_outbound_agent_service(
                     "register",
                     client.agent_root_id,
                     active.registration.config_revision,
-                    *((generation,) if lifetime == "run" else ()),
+                    str(uuid4()),
                 )
-                session = client.register(
+                session = (yield from _steps(client._register_service,
                     AgentRegistration(
                         operation_id,
                         coordinator_id,
@@ -674,23 +1182,46 @@ def run_outbound_agent_service(
                         active.registration.pools,
                         active.registration.capabilities,
                     )
-                )
-            elif session.coordinator_epoch != coordinator_epoch:
-                session = client.reconcile(
+                ))
+            if session.coordinator_epoch != coordinator_epoch:
+                session = (yield from _steps(client.reconcile,
                     session.session_id,
                     coordinator_epoch,
                     idempotency_key=_operation_id(
                         "reconcile", session.session_id, coordinator_epoch
                     ),
-                )
+                ))
+            # External jobs retain ownership too. Reconcile their exact tasks
+            # and acknowledged effects before admission, without joining the
+            # lifetime of known queued/running scheduler allocations.
+            while client._slurm_recovery_pending():
+                if stop.is_set():
+                    return
+                if client._service_control_due:
+                    client._service_control_due = False
+                    yield from _steps(client.poll_control, session.session_id)
+                yield from _steps(client.drive_slurm_jobs)
+                yield from _delay(0.05)
             if lifetime != "run" and active.client.agent_root is not None:
                 record_process(
                     active.client.agent_root,
                     stopped=False,
                     coordinator_id=coordinator_id,
                     session_id=session.session_id,
+                    sqlite_policy=active.client.sqlite_policy,
                 )
+            # A reopened client first recovers the original poll and its session.
+            # This task owns all periodic observations until that client closes.
+            client._resource_maintenance_enabled = True
+            maintenance = yield _Spawn(maintain_offers())
             while not stop.is_set():
+                if maintenance.complete and maintenance.error is not None:
+                    raise maintenance.error
+                for reference, view in tuple(assignments.items()):
+                    if view.complete:
+                        del assignments[reference]
+                        if view.error is not None:
+                            raise view.error
                 if lifetime == "run":
                     retirement = {
                         "session_id": session.session_id,
@@ -698,7 +1229,7 @@ def run_outbound_agent_service(
                         "generation": generation,
                         "action": "observe",
                     }
-                    decision = client._call("service_lifetime", retirement)
+                    decision = (yield from _steps(client._call, "service_lifetime", retirement))
                     if decision.get("state") == "authorized":
                         if decision.get("coordinator_id") != coordinator_id or any(
                             decision.get(key) != retirement[key]
@@ -707,20 +1238,24 @@ def run_outbound_agent_service(
                             raise QueueConflictError(
                                 "service retirement evidence is stale"
                             )
-                        client.retire_clean(
+                        retiring = True
+                        while not maintenance.complete:
+                            yield from _delay(0.01)
+                        (yield from _steps(client.retire_clean,
                             session.session_id,
                             idempotency_key="service-retire-" + generation,
-                        )
+                        ))
                         client.shutdown_clean()
-                        client._call(
+                        (yield from _steps(client._call,
                             "service_lifetime", {**retirement, "action": "closed"}
-                        )
+                        ))
                         if active.client.agent_root is not None:
                             record_process(
                                 active.client.agent_root,
                                 stopped=True,
                                 coordinator_id=coordinator_id,
                                 session_id=session.session_id,
+                                sqlite_policy=active.client.sqlite_policy,
                             )
                         return
                     if active.client.agent_root is not None:
@@ -729,39 +1264,83 @@ def run_outbound_agent_service(
                             stopped=False,
                             coordinator_id=coordinator_id,
                             session_id=session.session_id,
+                            sqlite_policy=active.client.sqlite_policy,
                         )
-                client.poll_control(session.session_id)
+                if client._service_control_due:
+                    client._service_control_due = False
+                    yield from _steps(client.poll_control, session.session_id)
                 session = client.active_session()
                 if session is None:
                     raise QueueServiceError("agent session ended without retirement")
-                client._resource_maintenance_enabled = True  # noqa: SLF001
-                client.refresh_resource_offer(ttl_seconds=_OUTBOUND_OFFER_TTL_SECONDS)
-                session = client.active_session()
-                if session is None:
-                    raise QueueServiceError("agent session ended without retirement")
+                yield from _steps(client.drive_slurm_jobs)
+                # A scheduler step can yield while the receipt lane records a
+                # drain. Apply it before opening another assignment poll.
+                if client._service_control_due:
+                    client._service_control_due = False
+                    yield from _steps(client.poll_control, session.session_id)
+                    session = client.active_session()
+                    if session is None:
+                        raise QueueServiceError("agent session ended without retirement")
+                if client._drained or client._restart_with_retained_work or len(journal.unresolved_assignment_references()) >= active.client.max_concurrent_assignments:
+                    yield from _delay(0.05)
+                    continue
+                if active.client.slurm_profiles and not (
+                    active.client.resident_profiles or active.client.container_policies
+                ):
+                    # External scheduler work has its own transport and cannot
+                    # receive a resident assignment. A stranded resident poll
+                    # would otherwise prevent this owner's next offer refresh.
+                    yield from _delay(0.25)
+                    continue
+                if refreshing or monotonic() >= client._next_resource_maintenance:
+                    # Observe changed capacity before opening the next poll.
+                    yield from _delay(0.01)
+                    continue
                 sequence = client.next_poll_sequence(session.session_id)
-                client.execute_one(
+                delivery = (yield from _steps(client.wait_for_work_with_slurm,
                     session.session_id,
                     session.availability_revision,
                     sequence=sequence,
                     wait_timeout_ms=_OUTBOUND_POLL_WAIT_MS,
-                    suspend_requested=stop.is_set,
-                )
+                ))
+                if delivery.get("result") == "idle":
+                    # A fenced release or unavailable offer can return immediately,
+                    # without yielding to the control receiver or the release owner.
+                    yield from _delay(0.05)
+                elif delivery.get("result") == "assignment":
+                    # complete_poll already owns the original request by ID.
+                    for reference in journal.unresolved_assignment_references():
+                        if reference not in assignments:
+                            assignments[reference] = yield _Spawn(delivered(reference, delivery))
                 session = client.active_session()
                 if session is None:
                     raise QueueServiceError("agent session ended without retirement")
         except _ManagedApplicationSuspended:
             return
-        except QueueError:
+        except (QueueError, _SupervisorCommunicationError) as exc:
             if stop.is_set():
                 return
-            stop.wait(active.reconnect_seconds)
+            suspended.set()
+            logging.getLogger(__name__).warning(
+                "outbound agent reconnect deferred (%s): %s", type(exc).__name__, exc,
+            )
+            # A lost process-owner reply retains its launch and claims. Reopen
+            # the application and join that receipt through ordinary recovery.
+            (yield from _delay(active.reconnect_seconds))
         finally:
+            suspended.set()
+            observing[0] = None
+            while any(
+                view is not None and not view.complete
+                for view in (*assignments.values(), recovery, maintenance)
+            ):
+                yield from _delay(0.01)
             if client is not None:
+                observing[0] = None
                 closing = client
                 client = None
                 try:
-                    if lifetime != "run" or stop.is_set():
+                    if not active.client.external_supervisor and (lifetime != "run" or stop.is_set()):
                         closing.shutdown_clean()
                 except (QueueConflictError, QueueServiceError):
                     # Retained or uncertain work deliberately keeps its process
@@ -779,24 +1358,30 @@ def _open_outbound_agent(
     config: AgentTlsClientConfig,
     *,
     trusted_config_loader: Callable[[], AgentTlsClientConfig] | None = None,
+    trusted_promotion_loader: Callable[[str], tuple[AgentTlsClientConfig, dict[str, Any]]] | None = None,
     prepare_role_reload: (
         Callable[[AgentTlsClientConfig], Callable[[], None]] | None
     ) = None,
+    start_held: bool = False,
 ) -> LocalDaemonAgentHttpClient:
     try:
         return LocalDaemonAgentHttpClient(
             config,
             trusted_config_loader=trusted_config_loader,
+            trusted_promotion_loader=trusted_promotion_loader,
             prepare_role_reload=prepare_role_reload,
+            start_held=start_held,
         )
     except QueueServiceError as exc:
-        if str(exc) != "managed supervisor endpoint is unavailable":
+        if config.external_supervisor or str(exc) != "managed supervisor endpoint is unavailable":
             raise
     if config.agent_root is None:
         raise QueueServiceError("outbound agent root is unavailable")
     configuration = SupervisorLaunchConfiguration(
         _read_remote_agent_root_id(config.agent_root),
         tuple(item.launch_profile for item in config.resident_profiles),
+        config.container_policies,
+        storage=config.storage,
     )
     try:
         AgentProcessSupervisorService.start_empty_initialized(
@@ -807,15 +1392,45 @@ def _open_outbound_agent(
     return LocalDaemonAgentHttpClient(
         config,
         trusted_config_loader=trusted_config_loader,
+        trusted_promotion_loader=trusted_promotion_loader,
         prepare_role_reload=prepare_role_reload,
+        start_held=start_held,
     )
 
 
+@dataclass(frozen=True)
+class _ComposedRole:
+    sources: tuple[tuple[Path, Path, str, bool], ...]
+    environment_digest: str
+    declaration: bytes
+    digest: str
+
+    def current(self, environment_digest: str) -> bool:
+        if environment_digest != self.environment_digest:
+            return False
+        for authored, resolved, digest, base in self.sources:
+            current = _protected_input_path(authored, label="deployment config source", require_owner_only=base)
+            if current != resolved:
+                return False
+            with current.open("rb") as stream:
+                if "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    return False
+        return True
+
+
 def _load_protected_config(
-    path: str | Path, *, env_file: str | Path | None = None
+    path: str | Path, *, env_file: str | Path | None = None,
+    cache: dict[tuple[Path, Path | None], _ComposedRole] | None = None,
 ) -> tuple[Path, Path | None, Mapping[str, object], str]:
     source = _protected_input_path(path, label="deployment config")
     environment_path, environment = _read_explicit_environment(env_file)
+    key = (source, environment_path)
+    environment_digest = ""
+    if cache is not None:
+        environment_digest = hashlib.sha256(json.dumps(dict(environment), sort_keys=True).encode()).hexdigest()
+        cached = cache.get(key)
+        if cached is not None and cached.current(environment_digest):
+            return source, environment_path, json.loads(cached.declaration), cached.digest
     try:
         from weave import compose_config
     except ModuleNotFoundError as exc:
@@ -842,12 +1457,25 @@ def _load_protected_config(
     encoded = json.dumps(
         plain, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    return (
-        source,
-        environment_path,
-        cast(Mapping[str, object], plain),
-        hashlib.sha256(encoded).hexdigest(),
-    )
+    digest = hashlib.sha256(encoded).hexdigest()
+    if cache is not None:
+        cache.pop(key, None)
+        # Relative and absolute file includes have a single authored target.
+        # Search-based includes, recipes and overlays must run the loader again.
+        sources = []
+        for artifact in composed.source_artifacts:
+            resolved = Path(artifact.path)
+            if artifact.kind == "base":
+                authored = source
+            elif artifact.kind == "include" and artifact.metadata.get("target_kind") in {"absolute", "explicit_relative"}:
+                authored = Path(str(artifact.metadata["source_path"])).parent / str(artifact.metadata["authored_target"])
+            else:
+                break
+            sources.append((authored, resolved, artifact.content_digest, artifact.kind == "base"))
+        else:
+            if sources and sources[0][:2] == (source, source) and sources[0][3] and not composed.recipe_manifest:
+                cache[key] = _ComposedRole(tuple(sources), environment_digest, encoded, digest)
+    return source, environment_path, cast(Mapping[str, object], plain), digest
 
 
 _ENVIRONMENT_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -902,6 +1530,12 @@ def _normalize_coordinator_payload(
     """Normalize role-owned numeric values before identity projections."""
 
     normalized = dict(payload)
+    recovery = parse_terminal_recovery(payload.get("slurm_terminal_recovery"))
+    if recovery is not None:
+        normalized["slurm_terminal_recovery"] = recovery.to_dict()
+    admission = parse_slurm_admission(payload.get("slurm_admission"))
+    if admission is not None:
+        normalized["slurm_admission"] = admission.to_dict()
     normalized["poll_interval_seconds"] = _positive_number(
         payload, "poll_interval_seconds"
     )
@@ -922,6 +1556,7 @@ def _local_agent_service(
     *,
     allow_unready: bool = False,
     deadline: float | None = None,
+    gpu_inventory_provider: LocalGpuInventoryProvider | None = None,
 ) -> LocalAgentServiceConfig | None:
     """Load the optional protected agent role used by a local coordinator."""
 
@@ -957,7 +1592,7 @@ def _local_agent_service(
         raise QueueConfigError("local agent service requires one resident profile")
     provider_configuration = payload.get("providers")
     resource_inventory, effective_capacity = _agent_resource_inventory(
-        payload.get("resources")
+        payload.get("resources"), gpu_inventory_provider
     )
     profile = profiles[0]
     if resource_inventory is not None:
@@ -985,12 +1620,31 @@ def _local_agent_service(
     )
 
 
+def _submitted_container_policies(payload: Mapping[str, object]):
+    from ._submitted_container_policy import SubmittedContainerPolicy
+
+    policies = tuple(SubmittedContainerPolicy.from_dict(value)
+                     for value in (_sequence(payload, "container_policies")
+                                   if "container_policies" in payload else ()))
+    if len({policy.policy_id for policy in policies}) != len(policies):
+        raise QueueConfigError("agent container policy IDs must be unique")
+    return policies
+
+
 def _normalize_outbound_agent_payload(
     payload: Mapping[str, object],
 ) -> Mapping[str, object]:
     """Normalize outbound role values before identity projections."""
 
     normalized = dict(payload)
+    if payload.get("transport_policy") is not None:
+        normalized["transport_policy"] = parse_transport_policy(payload["transport_policy"]).to_dict()
+    interval = submit_interval(payload.get("slurm_submit_interval_seconds"))
+    if interval is not None:
+        normalized["slurm_submit_interval_seconds"] = interval
+    observation = parse_slurm_observation_policy(payload.get("slurm_observation_policy"))
+    if observation is not None:
+        normalized["slurm_observation_policy"] = observation.to_dict()
     normalized["reconnect_seconds"] = _positive_number(payload, "reconnect_seconds")
     normalized["resident_profiles"] = [
         _normalize_resident_profile(
@@ -1003,26 +1657,15 @@ def _normalize_outbound_agent_payload(
 
 
 def _agent_resource_inventory(
-    value: object,
+    value: object, provider: LocalGpuInventoryProvider | None = None,
 ) -> tuple[AgentResourceInventory | None, EffectiveAgentCapacity | None]:
     """Load one agent-owned capacity declaration and its selected NVIDIA cards."""
 
-    if value is None:
+    resources = _agent_resource_declaration(value)
+    if resources is None:
         return None, None
-    resources = _mapping_value(value, "agent resources")
-    _exact(
-        resources,
-        {"cpu_capacity", "memory_capacity_bytes", "gpu"},
-        "agent resources",
-    )
     gpu = _mapping(resources, "gpu")
-    _required_allowed(
-        gpu, {"provider", "devices"}, {"occupancy"}, "agent GPU resources"
-    )
-    provider = _string(gpu, "provider")
     selection = _string(gpu, "devices")
-    if provider != "nvidia":
-        raise QueueConfigError("agent GPU resource provider is unsupported")
     devices: tuple[ResidentGpuDevice, ...] = ()
     if selection != "none":
         from .gpu.nvidia import (
@@ -1031,9 +1674,9 @@ def _agent_resource_inventory(
         )
 
         try:
-            selected = resolve_nvidia_gpu_selection(
-                selection, NvidiaSmiGpuInventoryProvider().discover()
-            )
+            if provider is None:
+                provider = NvidiaSmiGpuInventoryProvider()
+            selected = resolve_nvidia_gpu_selection(selection, provider.get_inventory())
             devices = tuple(
                 ResidentGpuDevice(
                     GpuDeviceDescriptor(
@@ -1062,6 +1705,31 @@ def _agent_resource_inventory(
     except QueueServiceError as exc:
         raise QueueConfigError("agent resources exceed effective capacity") from exc
     return inventory, effective_capacity
+
+
+def _agent_resource_declaration(value: object) -> dict[str, object] | None:
+    """Validate declared capacity without discovering hardware or host limits."""
+    if value is None:
+        return None
+    resources = _mapping_value(value, "agent resources")
+    _exact(
+        resources,
+        {"cpu_capacity", "memory_capacity_bytes", "gpu"},
+        "agent resources",
+    )
+    gpu = _mapping(resources, "gpu")
+    _required_allowed(
+        gpu, {"provider", "devices"}, {"occupancy"}, "agent GPU resources"
+    )
+    provider = _string(gpu, "provider")
+    _string(gpu, "devices")
+    if provider != "nvidia":
+        raise QueueConfigError("agent GPU resource provider is unsupported")
+    return {
+        "cpu_capacity": _positive_int(resources, "cpu_capacity"),
+        "memory_capacity_bytes": _non_negative_int(resources, "memory_capacity_bytes"),
+        "gpu": dict(gpu),
+    }
 
 
 def _gpu_occupancy_policy(value: object) -> GpuOccupancyPolicy | None:
@@ -1164,6 +1832,10 @@ def _canonical_fingerprint(value: Mapping[str, object]) -> str:
 def _coordinator_authority_factory(
     value: Mapping[str, object],
     base: Path,
+    *,
+    deployment_root: Path,
+    storage=None,
+    require_slurm: bool = False,
 ) -> CoordinatorAuthorityFactory:
     """Construct one explicit trusted authority factory for this role.
 
@@ -1174,7 +1846,26 @@ def _coordinator_authority_factory(
 
     kind = _string(value, "kind")
     if kind == "embedded":
-        _exact(value, {"kind"}, "embedded authority")
+        _required_allowed(value, {"kind"}, {"state_root"}, "embedded authority")
+        if "state_root" in value:
+            from loom.pipeline.stores.coordinator_authority import (
+                EmbeddedCoordinatorAuthorityFactory,
+            )
+            from loom.pipeline.stores.authority import AuthorityStoreError
+
+            try:
+                return cast(
+                    CoordinatorAuthorityFactory,
+                    EmbeddedCoordinatorAuthorityFactory(
+                        state_root=_path(value, "state_root", base),
+                        deployment_root=deployment_root,
+                        sqlite_policy=None if storage is None else storage.sqlite,
+                    ),
+                )
+            except AuthorityStoreError as exc:
+                raise QueueConfigError(str(exc)) from exc
+        if storage is not None:
+            raise QueueConfigError("explicit storage requires an embedded authority state_root")
         from loom.pipeline.stores.coordinator_authority import (
             embedded_coordinator_authority,
         )
@@ -1197,9 +1888,10 @@ def _coordinator_authority_factory(
         from loom.pipeline.stores.coordinator_authority import (
             CoordinatorAuthorityTlsConfig,
             https_coordinator_authority_factory,
+            require_slurm_authority_compatibility,
         )
 
-        return cast(
+        factory = cast(
             CoordinatorAuthorityFactory,
             https_coordinator_authority_factory(
                 _string(value, "url"),
@@ -1214,20 +1906,23 @@ def _coordinator_authority_factory(
         )
     except (OSError, ValueError) as exc:
         raise QueueConfigError("HTTPS authority is unavailable or invalid") from exc
+    if require_slurm:
+        try:
+            require_slurm_authority_compatibility(factory)
+        except ValueError as exc:
+            raise QueueConfigError(str(exc)) from exc
+    return factory
 
 
 def _trusted_target(value: Mapping[str, object], label: str) -> object:
     """Instantiate one protected `_target_` eagerly and without discovery."""
 
-    target = _string(value, "_target_")
+    module_name, attribute = _trusted_target_name(value, label)
     kwargs = {
         key: _construct_trusted_value(item, f"{label}.{key}")
         for key, item in value.items()
         if key != "_target_"
     }
-    module_name, separator, attribute = target.rpartition(".")
-    if not separator or not module_name or not attribute:
-        raise QueueConfigError(f"{label} target is invalid")
     try:
         constructor = getattr(import_module(module_name), attribute)
     except (ImportError, AttributeError) as exc:
@@ -1238,6 +1933,14 @@ def _trusted_target(value: Mapping[str, object], label: str) -> object:
         return constructor(**kwargs)
     except Exception as exc:  # trusted code, normalized at the config boundary
         raise QueueConfigError(f"{label} target is invalid") from exc
+
+
+def _trusted_target_name(value: Mapping[str, object], label: str) -> tuple[str, str]:
+    target = _string(value, "_target_")
+    module_name, separator, attribute = target.rpartition(".")
+    if not separator or not module_name or not attribute:
+        raise QueueConfigError(f"{label} target is invalid")
+    return module_name, attribute
 
 
 def _construct_trusted_value(value: object, label: str) -> object:
@@ -1318,13 +2021,54 @@ def _target_sequence(value: object, label: str) -> tuple[object, ...]:
 def _slurm_profile_composition(value: object) -> tuple[object, ...]:
     """Construct complete ready-stage profiles from one protected source."""
 
+    declarations = _slurm_profile_declarations(value)
+    if not declarations:
+        return ()
+    from loom.pipeline.executors.slurm.ready_stage import SlurmReadyStageProfile
+
+    profiles: list[SlurmReadyStageProfile] = []
+    for index, mapping in enumerate(declarations):
+        label = f"slurm_profiles[{index}]"
+        if "_target_" in mapping:
+            target = _trusted_target(mapping, label)
+            if not isinstance(target, SlurmReadyStageProfile):
+                raise QueueConfigError(f"{label} target is not a ready-stage profile")
+            profiles.append(target)
+            continue
+        kwargs = {
+            key: _construct_trusted_value(item_value, f"{label}.{key}")
+            for key, item_value in mapping.items()
+        }
+        if kwargs.get("submitted_container_policy") is not None:
+            from ._submitted_container_policy import SubmittedContainerPolicy
+
+            kwargs["submitted_container_policy"] = SubmittedContainerPolicy.from_dict(
+                kwargs["submitted_container_policy"]
+            ).to_dict()
+        executable = kwargs.pop("bootstrap_executable", None)
+        bootstrap_config = kwargs.pop("bootstrap_config_path", None)
+        for value in (executable, bootstrap_config):
+            if value is not None and (not isinstance(value, str) or not Path(value).is_absolute()):
+                raise QueueConfigError(f"{label} bootstrap paths must be absolute")
+        kwargs["bootstrap_argv"] = (
+            executable or "loom", "slurm-bootstrap",
+            *(("--config", bootstrap_config) if bootstrap_config is not None else ()),
+        )
+        try:
+            profile = SlurmReadyStageProfile(**cast(Any, kwargs))
+        except Exception as exc:
+            raise QueueConfigError(f"{label} is invalid") from exc
+        profiles.append(profile)
+    if len({profile.profile_id for profile in profiles}) != len(profiles):
+        raise QueueConfigError("slurm profile IDs must be unique")
+    return cast(tuple[object, ...], tuple(profiles))
+
+
+def _slurm_profile_declarations(value: object) -> tuple[Mapping[str, object], ...]:
     if value is None:
         return ()
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         raise QueueConfigError("slurm_profiles must be a sequence")
-    from loom.pipeline.executors.slurm.ready_stage import SlurmReadyStageProfile
-
-    profiles: list[SlurmReadyStageProfile] = []
     required = {
         "profile_id",
         "partition",
@@ -1351,30 +2095,27 @@ def _slurm_profile_composition(value: object) -> tuple[object, ...]:
         "poll_interval_seconds",
         "containment_helper",
         "result_storage",
+        "submitted_container_policy",
+        "bootstrap_executable",
+        "bootstrap_config_path",
+        "time",
+        "accounting_history",
+        "requeue",
+        "batch_shell",
+        "batch_working_directory",
+        "batch_output_path",
+        "allocation_storage",
     }
+    declarations = []
     for index, item in enumerate(value):
         label = f"slurm_profiles[{index}]"
         mapping = _mapping_value(item, label)
         if "_target_" in mapping:
-            target = _trusted_target(mapping, label)
-            if not isinstance(target, SlurmReadyStageProfile):
-                raise QueueConfigError(f"{label} target is not a ready-stage profile")
-            profiles.append(target)
-            continue
-        _required_allowed(mapping, required, optional, label)
-        kwargs = {
-            key: _construct_trusted_value(item_value, f"{label}.{key}")
-            for key, item_value in mapping.items()
-        }
-        kwargs["bootstrap_argv"] = ("loom", "slurm-bootstrap")
-        try:
-            profile = SlurmReadyStageProfile(**cast(Any, kwargs))
-        except Exception as exc:
-            raise QueueConfigError(f"{label} is invalid") from exc
-        profiles.append(profile)
-    if len({profile.profile_id for profile in profiles}) != len(profiles):
-        raise QueueConfigError("slurm profile IDs must be unique")
-    return cast(tuple[object, ...], tuple(profiles))
+            _trusted_target_name(mapping, label)
+        else:
+            _required_allowed(mapping, required, optional, label)
+        declarations.append(mapping)
+    return tuple(declarations)
 
 
 def _coordinator_immutable_projection(
@@ -1392,7 +2133,9 @@ def _coordinator_immutable_projection(
             "port": server_mapping.get("port"),
         }
     )
+    storage = parse_storage_policy(payload.get("storage"))
     return {
+        **({"storage": storage.to_dict()} if storage is not None else {}),
         "schema_version": payload["schema_version"],
         "kind": payload["kind"],
         "machine_id": payload["machine_id"],
@@ -1414,11 +2157,15 @@ def _outbound_immutable_projection(
                 "descriptor": dict(_mapping(profile, "descriptor")),
             }
         )
+    storage = parse_storage_policy(payload.get("storage"))
     return {
+        **({"storage": storage.to_dict()} if storage is not None else {}),
         "schema_version": payload["schema_version"],
         "kind": payload["kind"],
         "url": payload["url"],
         "resident_profiles": profiles,
+        **({"container_capabilities": [policy.capability.to_dict() for policy in _submitted_container_policies(payload)]}
+           if payload.get("container_policies") else {}),
     }
 
 
@@ -1436,13 +2183,19 @@ def _coordinator_active_projection(
         dict[str, object],
         _without_paths(
             {
+                **({"slurm_admission": payload["slurm_admission"]} if payload.get("slurm_admission") is not None else {}),
+                **({"slurm_terminal_recovery": payload["slurm_terminal_recovery"]} if payload.get("slurm_terminal_recovery") is not None else {}),
                 "poll_interval_seconds": payload["poll_interval_seconds"],
                 "max_accepted_time_step_seconds": payload[
                     "max_accepted_time_step_seconds"
                 ],
                 "agent_policy": payload["agent_policy"],
                 "agent_server_credentials": server_credentials,
+                **({"assignment_payload_root_id": payload["assignment_payload_root_id"]} if payload.get("assignment_payload_root_id") is not None else {}),
+                **({"shared_roots_digest": _canonical_fingerprint(_mapping(payload, "shared_roots"))} if payload.get("shared_roots") else {}),
                 "remote_profiles": payload["remote_profiles"],
+                **({"container_capabilities": payload["container_capabilities"]}
+                   if payload.get("container_capabilities") else {}),
                 "scheduling": payload.get("scheduling"),
                 "slurm_profiles": payload.get("slurm_profiles"),
                 **(
@@ -1482,6 +2235,8 @@ def _local_agent_active_projection(
             for item in profile.gpu_devices
         ],
         "providers": local_agent.provider_configuration,
+        **({"temporary_mounts": list(profile.temporary_mounts)} if profile.temporary_mounts else {}),
+        **({"shared_roots_digest": hashlib.sha256(json.dumps(dict(profile.shared_roots), sort_keys=True).encode()).hexdigest()} if profile.shared_roots else {}),
         **(
             {
                 "preparation_shared_roots": _preparation_mapping_identity(
@@ -1507,13 +2262,19 @@ def _outbound_active_projection(payload: Mapping[str, object]) -> dict[str, obje
         {
             key: item
             for key, item in _mapping_value(value, "resident profile").items()
-            if key not in {"readiness", "preparation_shared_roots", "container"}
+            if key not in {"readiness", "preparation_shared_roots", "container", "shared_roots", "temporary_mounts"}
         }
         for value in _sequence(payload, "resident_profiles")
     ]
     for profile, value in zip(
         profiles, _sequence(payload, "resident_profiles"), strict=True
     ):
+        temporary = _mapping_value(value, "resident profile").get("temporary_mounts")
+        if temporary:
+            profile["temporary_mounts"] = temporary
+        shared = _mapping_value(value, "resident profile").get("shared_roots")
+        if shared:
+            profile["shared_roots_digest"] = hashlib.sha256(json.dumps(shared, sort_keys=True).encode()).hexdigest()
         roots = _mapping_value(value, "resident profile").get(
             "preparation_shared_roots"
         )
@@ -1527,9 +2288,23 @@ def _outbound_active_projection(payload: Mapping[str, object]) -> dict[str, obje
             {
                 "registration": payload["registration"],
                 "reconnect_seconds": payload["reconnect_seconds"],
+                **({"transport_policy": payload["transport_policy"]} if payload.get("transport_policy") is not None else {}),
+                **({"slurm_submit_interval_seconds": payload["slurm_submit_interval_seconds"]} if payload.get("slurm_submit_interval_seconds") is not None else {}),
+                **({"slurm_observation_policy": payload["slurm_observation_policy"]} if payload.get("slurm_observation_policy") is not None else {}),
                 "resident_profiles": profiles,
+                **({"container_policy_fingerprints": [policy.fingerprint for policy in _submitted_container_policies(payload)]}
+                   if payload.get("container_policies") else {}),
                 "provider_factory": payload.get("provider_factory"),
                 "slurm_profiles": payload.get("slurm_profiles"),
+                **(
+                    {
+                        "max_concurrent_assignments": payload[
+                            "max_concurrent_assignments"
+                        ]
+                    }
+                    if payload.get("max_concurrent_assignments", 1) != 1
+                    else {}
+                ),
             }
         ),
     )
@@ -1591,6 +2366,35 @@ def _resident_profile(
     preparation: bool = False,
     preparation_staged: bool = False,
 ) -> ResidentExecutionProfile:
+    profile = ResidentExecutionProfile(
+        **_resident_profile_arguments(
+            value,
+            base,
+            label,
+            preparation=preparation,
+            preparation_staged=preparation_staged,
+        )
+    )
+    profile = qualified_resident_profile(profile, _deadline=deadline)
+    result = profile.readiness_result
+    assert result is not None
+    if not result.ok and not allow_unready:
+        failed = next(item for item in result.checks if item.status == "FAIL")
+        raise QueueConfigError(
+            f"resident profile readiness failed ({failed.check_id}): {failed.message}"
+        )
+    return profile
+
+
+def _resident_profile_arguments(
+    value: Mapping[str, object],
+    base: Path,
+    label: str,
+    *,
+    preparation: bool = False,
+    preparation_staged: bool = False,
+) -> dict[str, Any]:
+    """Parse profile fields without constructing an execution profile."""
     _required_allowed(
         value,
         {
@@ -1602,7 +2406,7 @@ def _resident_profile(
             "gpu_devices",
             "environment",
         },
-        {"readiness", "preparation_shared_roots", "container"},
+        {"readiness", "preparation_shared_roots", "container", "shared_roots", "temporary_mounts"},
         label,
     )
     devices: list[ResidentGpuDevice] = []
@@ -1622,21 +2426,30 @@ def _resident_profile(
     environment = _mapping(value, "environment")
     if any(not isinstance(item, str) for item in environment.values()):
         raise QueueConfigError(f"{label}.environment values must be strings")
+    if any(not key for key in environment):
+        raise QueueConfigError(f"{label}.environment names must not be empty")
+    AgentResourceInventory(
+        _positive_int(value, "cpu_capacity"),
+        _non_negative_int(value, "memory_capacity_bytes"),
+        tuple(devices),
+    )
     requirements = _resident_readiness_requirements(value.get("readiness"))
     if preparation:
         requirements = replace(requirements, preparation=True)
     if preparation_staged:
         requirements = replace(requirements, preparation_staged=True)
-    profile = ResidentExecutionProfile(
-        _resident_descriptor_declaration(_mapping(value, "descriptor")),
-        _path(value, "project_root", base),
-        _executable_path(value, "python_executable", base),
-        _positive_int(value, "cpu_capacity"),
-        _non_negative_int(value, "memory_capacity_bytes"),
-        tuple(devices),
-        cast(Mapping[str, str], environment),
-        requirements,
+    return dict(
+        descriptor=_resident_descriptor_declaration(_mapping(value, "descriptor")),
+        project_root=_path(value, "project_root", base),
+        python_executable=_executable_path(value, "python_executable", base),
+        cpu_capacity=_positive_int(value, "cpu_capacity"),
+        memory_capacity_bytes=_non_negative_int(value, "memory_capacity_bytes"),
+        gpu_devices=tuple(devices),
+        environment=cast(Mapping[str, str], environment),
+        readiness_requirements=requirements,
         container=cast(Mapping[str, PlainData] | None, value.get("container")),
+        shared_roots=cast(Mapping[str, PlainData], value.get("shared_roots", {})),
+        **({"temporary_mounts": value["temporary_mounts"]} if "temporary_mounts" in value else {}),
         preparation_shared_roots={
             alias: _path({"root": path}, "root", base)
             for alias, path in _mapping_value(
@@ -1644,15 +2457,69 @@ def _resident_profile(
             ).items()
         },
     )
-    profile = qualified_resident_profile(profile, _deadline=deadline)
-    result = profile.readiness_result
-    assert result is not None
-    if not result.ok and not allow_unready:
-        failed = next(item for item in result.checks if item.status == "FAIL")
-        raise QueueConfigError(
-            f"resident profile readiness failed ({failed.check_id}): {failed.message}"
-        )
-    return profile
+
+
+def _resident_profile_declaration(
+    value: Mapping[str, object],
+    base: Path,
+    label: str,
+    *,
+    preparation: bool,
+    preparation_staged: bool,
+) -> dict[str, object]:
+    from ._agent_process_supervisor import _preparation_root_bindings
+    from ._container_worker import container_binding
+    from .shared_execution import root_bindings
+
+    arguments = _resident_profile_arguments(
+        value,
+        base,
+        label,
+        preparation=preparation,
+        preparation_staged=preparation_staged,
+    )
+    from ._temporary_storage import temporary_mount_targets
+    temporary = temporary_mount_targets(arguments.get("temporary_mounts", ()), arguments["container"])
+    arguments.pop("temporary_mounts", None)
+    if temporary:
+        arguments["temporary_mounts"] = list(temporary)
+    descriptor = arguments["descriptor"]
+    requirements = asdict(arguments.pop("readiness_requirements"))
+    project = arguments["project_root"]
+    # Readiness paths use the worker's project frame, which may be a container
+    # namespace. Preserve '..' since its meaning can depend on worker symlinks.
+    requirements["source_roots"] = [
+        str(project / root) for root in requirements["source_roots"]
+    ]
+    requirements["import_roots"] = {
+        name: str(project / root) for name, root in requirements["import_roots"].items()
+    }
+    requirements["lockfile"] = str(project / requirements["lockfile"])
+    return {
+        **arguments,
+        "descriptor": {
+            "profile_id": descriptor.profile_id,
+            "revision": descriptor.revision,
+        },
+        "project_root": str(project),
+        "python_executable": str(arguments["python_executable"]),
+        "gpu_devices": [
+            {
+                "descriptor": device.descriptor.to_dict(),
+                "binding_value": device.binding_value,
+            }
+            for device in arguments["gpu_devices"]
+        ],
+        "readiness": requirements,
+        "container": container_binding(arguments["container"]),
+        "shared_roots": root_bindings(arguments["shared_roots"]),
+        "preparation_shared_roots": {
+            alias: str(path)
+            for alias, path in _preparation_root_bindings(
+                arguments["preparation_shared_roots"]
+            ).items()
+        },
+    }
 
 
 def _resident_readiness_requirements(value: object) -> ResidentReadinessRequirements:
@@ -1712,7 +2579,7 @@ def _resident_descriptor_declaration(
     _required_allowed(
         value,
         {"profile_id", "revision"},
-        {"project_fingerprint", "environment_fingerprint", "executor_fingerprint"},
+        {"project_fingerprint", "environment_fingerprint", "executor_fingerprint", "shared_roots"},
         "resident descriptor",
     )
     # Software fingerprints are derived from the selected installation. Existing
@@ -1941,13 +2808,219 @@ def _required_allowed(
 
 
 __all__ = [
+    "AgentSpec",
     "CoordinatorServiceConfig",
     "DEPLOYMENT_CONFIG_SCHEMA_VERSION",
     "OutboundAgentRegistrationConfig",
     "OutboundAgentServiceConfig",
     "RunInspectionClientConfig",
     "load_coordinator_service_config",
+    "read_coordinator_scheduling_fingerprint",
     "load_outbound_agent_service_config",
     "load_run_inspection_client_config",
+    "qualify_agent_spec",
+    "read_agent_spec",
     "run_outbound_agent_service",
 ]
+
+
+def inspect_role_declaration(
+    path: str | Path, *, role: str, env_file: str | Path | None = None
+) -> "OperatorObservation":
+    """Parse protected role declarations without qualification or factory imports.
+
+    The fingerprint identifies declarations, not installed software. Credentials,
+    environment values and private paths are omitted from the public projection.
+    Protected source failures are reported without echoing configuration values.
+    """
+    from .operations import OperatorObservation
+    from loom.timestamps import utc_timestamp
+
+    if role not in {"agent", "coordinator"}:
+        raise QueueConfigError("role must be agent or coordinator")
+    if role == "agent":
+        spec = read_agent_spec(path, env_file=env_file)
+        fingerprint = spec.declaration_digest
+        profiles = cast(Sequence[Mapping[str, object]], spec.declarations["resident_profiles"])
+        identities = [cast(PlainData, profile["descriptor"]) for profile in profiles]
+        container_identities = [cast(PlainData, policy.capability.to_dict()) for policy in _submitted_container_policies(spec.declarations)]
+    else:
+        source, _, payload, _ = _load_protected_config(path, env_file=env_file)
+        _required_allowed(payload, {"schema_version", "kind", "deployment_root", "run_store_root", "machine_id", "poll_interval_seconds", "max_accepted_time_step_seconds", "local_agent", "remote_profiles", "agent_policy", "agent_server", "authority"}, {"scheduling", "slurm_profiles", "preparation", "event_sinks", "shared_roots", "assignment_payload_root_id", "container_capabilities", "storage", "slurm_admission", "slurm_terminal_recovery"}, "coordinator service config")
+        _header(payload, "loom.coordinator-service")
+        parse_storage_policy(payload.get("storage"))
+        normalized = dict(_normalize_coordinator_payload(payload))
+        if payload["agent_server"] is not None:
+            _agent_server(_mapping(payload, "agent_server"), source.parent)
+        for name in ("deployment_root", "run_store_root"):
+            normalized[name] = str(_path(payload, name, source.parent))
+        _string(payload, "machine_id")
+        _agent_policy(_mapping(payload, "agent_policy"))
+        authority = _mapping(payload, "authority")
+        if authority.get("kind") == "embedded":
+            _required_allowed(authority, {"kind"}, {"state_root"}, "embedded authority")
+            if "state_root" in authority:
+                _path(authority, "state_root", source.parent)
+        elif authority.get("kind") == "https":
+            _exact(authority, {"kind", "url", "service_id", "workspace_id", "tls"}, "HTTPS authority")
+            for key in ("url", "service_id", "workspace_id"):
+                _string(authority, key)
+            tls = _mapping(authority, "tls")
+            _exact(tls, {"ca", "certificate", "private_key"}, "HTTPS authority TLS")
+            for key in tls:
+                _path(tls, key, source.parent)
+        else:
+            raise QueueConfigError("authority kind is unsupported")
+        _slurm_profile_declarations(payload.get("slurm_profiles"))
+        identities = [cast(PlainData, _profile_descriptor(_mapping_value(item, "remote profile")).to_dict()) for item in _sequence(payload, "remote_profiles")]
+        container_identities = [cast(PlainData, SubmittedContainerCapability.from_dict(item).to_dict())
+                                for item in (_sequence(payload, "container_capabilities")
+                                             if "container_capabilities" in payload else ())]
+        if payload["local_agent"] is not None:
+            reference = _mapping(payload, "local_agent")
+            _exact(reference, {"config", "env_file"}, "local_agent")
+            local_source, _, local, _ = _load_protected_config(_path(reference, "config", source.parent), env_file=None if reference["env_file"] is None else _path(reference, "env_file", source.parent))
+            _required_allowed(local, {"schema_version", "kind", "agent_root", "resident_profiles"}, {"providers", "resources"}, "local agent service config")
+            _header(local, "loom.local-agent-service")
+            _path(local, "agent_root", local_source.parent)
+            _agent_resource_declaration(local.get("resources"))
+            occupancy = _gpu_occupancy_policy(local.get("resources"))
+            if occupancy is not None and local.get("providers") is not None:
+                raise QueueConfigError("NVIDIA occupancy cannot be bypassed by custom providers")
+            profiles = [_resident_profile_declaration(_mapping_value(item, "resident profile"), local_source.parent, "resident profile", preparation=False, preparation_staged=False) for item in _sequence(local, "resident_profiles")]
+            if len(profiles) != 1:
+                raise QueueConfigError("local agent service requires one resident profile")
+            normalized["local_agent"] = {**local, "resident_profiles": profiles}
+            identities.extend(cast(PlainData, profile["descriptor"]) for profile in profiles)
+        # Opaque trusted targets are declarations here. Their actual constructors
+        # own qualification; reading this document must never import them.
+        def targets(value: object) -> None:
+            if isinstance(value, Mapping):
+                if "_target_" in value:
+                    _trusted_target_name(value, "role declaration target")
+                for child in value.values():
+                    targets(child)
+            elif isinstance(value, (tuple, list)):
+                for child in value:
+                    targets(child)
+        targets(normalized)
+        fingerprint = _canonical_fingerprint(normalized)
+    return OperatorObservation("role-declaration", utc_timestamp(), fingerprint, "current", "available", {"role": role, "declaration_fingerprint": fingerprint, "protected_paths": "validated", "profile_identities": identities, "container_execution_capabilities": container_identities, "credentials": "redacted", "qualified": False})
+
+
+@contextmanager
+def service_replacement_guard(
+    service, expected_root_id: str, *, recovery_results=None, retirement_control=None, allow_admission_upgrade=False,
+):
+    """Hold a stopped, settled native role during current runtime replacement.
+
+    The caller has already drained admission/work and stopped the communication
+    service. Pending poll outcomes and missing native evidence refuse; no work is
+    cancelled, no root initialized and no identity replaced by this guard.
+    An ``AgentSpec`` may inspect an unavailable predecessor without execution
+    probes, but requires its exact accepted native declaration binding. This
+    grants ownership only; candidate qualification and maintenance authorization
+    remain the caller's responsibility.
+    Explicit ``recovery_results`` instead rechecks the Fleet-owned cohort of
+    durable successful contained results. Journals remain retained for ordinary
+    startup replay; this does not assert logical settlement.
+    An exact applied ``retirement_control`` permits its acknowledgement to await
+    the replacement's startup. Every other effect must be settled. Fleet may
+    select the exact v19 predecessor for the forward admission-schema upgrade.
+    """
+    from .errors import QueueConflictError
+    from ._agent_session_journal import _RemoteAgentJournal
+    from .agent_session_transport import _has_retained_agent_work
+    from .retirement import (
+        _retained_agent_owners, read_agent_declaration_binding, require_unretired,
+    )
+    from ._agent_process_supervisor import retained_supervisor_guard
+    from .local_daemon import _acquire_lock, _open_root
+    from ._service_lifetime import _retained_coordinator_operations
+    from .local_daemon_execution import local_daemon_owner_work_is_retained
+
+    if retirement_control is not None and (
+        recovery_results is not None
+        or not isinstance(service, (OutboundAgentServiceConfig, AgentSpec))
+    ):
+        raise QueueConflictError("retirement continuation requires an agent without result recovery")
+    if isinstance(service, (OutboundAgentServiceConfig, AgentSpec)):
+        spec = read_agent_spec(service.source_path, env_file=service.environment_path)
+        binding = None
+        if isinstance(service, AgentSpec):
+            if spec.declaration_digest != service.declaration_digest:
+                raise QueueConflictError("replacement declaration changed after inspection")
+            binding = read_agent_declaration_binding(spec.agent_root, spec.declaration_digest)
+            if binding is None:
+                raise QueueConflictError("replacement requires accepted agent declaration binding")
+            immutable, active = binding.immutable_fingerprint, binding.active_fingerprint
+        else:
+            if spec.declaration_digest != service.client.declaration_digest:
+                raise QueueConflictError("replacement declaration changed after qualification")
+            immutable, active = service.immutable_fingerprint, service.active_fingerprint
+        if spec.storage is not None:
+            spec.storage.require_owner()
+        journal = _RemoteAgentJournal(spec.agent_root,
+            expected_configuration_fingerprint=immutable,
+            expected_active_configuration_fingerprint=active, sqlite_policy=spec.sqlite_policy)
+        try:
+            if binding is not None and read_agent_declaration_binding(
+                spec.agent_root, spec.declaration_digest
+            ) != binding:
+                raise QueueConflictError("replacement declaration changed during ownership check")
+            require_unretired(spec.agent_root)
+            if journal.root_id != expected_root_id:
+                raise QueueConflictError("replacement native root identity changed")
+            execution, slurm = _retained_agent_owners(spec)
+            if retirement_control is not None:
+                from .service_upgrade import require_retirement_replacement
+                require_retirement_replacement(
+                    spec, expected_root_id=expected_root_id, control=retirement_control,
+                )
+            elif recovery_results is not None:
+                from .service_upgrade import require_result_recovery
+                require_result_recovery(
+                    spec.agent_root, expected_root_id=expected_root_id,
+                    role="agent", agent_results=recovery_results,
+                )
+            elif (_has_retained_agent_work(journal, execution, slurm)
+                    or journal.recovery_poll(_OUTBOUND_POLL_WAIT_MS) is not None):
+                raise QueueConflictError("replacement requires settled agent work and poll outcomes")
+            from .service_upgrade import replacement_requires_supervisor
+
+            if (spec.declarations["resident_profiles"] or spec.declarations.get("container_policies")
+                    or replacement_requires_supervisor(spec.agent_root)):
+                with retained_supervisor_guard(spec.agent_root, agent_id=journal.root_id):
+                    yield
+            else:
+                # The agent journal lock already owns this stopped Slurm-only
+                # role; its declared scheduler store was opened and checked above.
+                yield
+        finally:
+            journal.close()
+    else:
+        config = service.daemon
+        if config.agent_root is not None:
+            raise QueueConflictError("replacement requires a pure coordinator")
+        # Refuse unsupported roots before creating the lock, then recheck under it.
+        _open_root(config.coordinator_root, role="coordinator", for_storage_upgrade=allow_admission_upgrade)
+        with _acquire_lock(config.coordinator_root):
+            require_unretired(config.coordinator_root)
+            actual = _open_root(config.coordinator_root, role="coordinator", for_storage_upgrade=allow_admission_upgrade)
+            if actual != expected_root_id:
+                raise QueueConflictError("replacement native root identity changed")
+            if allow_admission_upgrade:
+                from .local_daemon import _validate_deployment_binding
+                _validate_deployment_binding(config, coordinator_id=actual)
+            local_daemon_owner_work_is_retained(config, coordinator_id=actual, agent_id=None)
+            if recovery_results is not None:
+                from .service_upgrade import require_result_recovery
+                require_result_recovery(
+                    config.coordinator_root, expected_root_id=expected_root_id,
+                    role="coordinator", agent_results=recovery_results,
+                )
+            else:
+                with config.connect_database(config.control_database) as conn:
+                    if _retained_coordinator_operations(conn):
+                        raise QueueConflictError("replacement requires settled coordinator work")
+            yield

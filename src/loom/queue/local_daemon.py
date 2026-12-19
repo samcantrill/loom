@@ -7,19 +7,31 @@ saga. Clients provide only a queue identity and run URI.
 
 from __future__ import annotations
 
-from .gpu.occupancy import GpuOccupancyPolicy, GpuOccupancyMonitor
+from loom._sqlite_policy import SQLitePolicy, initialize_database
+from loom.pipeline.stores.atomic import atomic_write_text, _fsync_path_strict
+from ._local_daemon_config import (
+    _default_admission_priority as _default_admission_priority,
+    LocalDaemonRole as LocalDaemonRole,
+    LocalDaemonPrincipal as LocalDaemonPrincipal,
+    ConfiguredGpuDevice as ConfiguredGpuDevice,
+    LocalDaemonSchedulingComponents as LocalDaemonSchedulingComponents,
+    _default_scheduling_components as _default_scheduling_components,
+    LocalDaemonConfig as LocalDaemonConfig,
+)
+from ._storage_policy import StoragePolicy
+
+from .gpu.occupancy import GpuOccupancyPolicy
 from ._managed_local import (
     ResourceAvailabilityStatus,
     ObserveRequest,
-    GpuResourceProvider,
     _CompositeAgentResourceProvider,
 )
 from .run import _public_operation_id
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 import fcntl
 import hashlib
@@ -30,23 +42,16 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
-from threading import Event, RLock, Thread
+from threading import BoundedSemaphore, Event, RLock, Thread, current_thread
 import time
 from typing import TYPE_CHECKING, Any, Iterator, cast
 from uuid import uuid4
 
+from loom._sqlite_inspection import inspect_sqlite_database
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
+from ._queue_listing import QueueSelection, queue_page
 from loom.timestamps import parse_timestamp, utc_timestamp
-from loom.pipeline.executors.slurm.ready_stage import SlurmReadyStageProfile
-from loom.scheduling import (
-    CapacityAtom,
-    ExactQuantity,
-    HardConstraintEvaluator,
-    PreferenceScorer,
-    ResourcePlanner,
-    SchedulingComponentDescriptor,
-    SchedulingPolicy,
-)
+from .operations import OperatorObservation
 
 from .agent_sessions import (
     AgentControl,
@@ -54,6 +59,8 @@ from .agent_sessions import (
     AgentPolicyConfig,
     AgentSessionView,
     SessionReplacementRequest,
+    ensure_agent_lookup_indexes,
+    invalidate_current_offers,
     initialize_agent_session_schema,
     replace_agent_session,
     validate_agent_session_schema,
@@ -61,16 +68,19 @@ from .agent_sessions import (
 from ._agent_process_supervisor import (
     AgentProcessSupervisorClient,
     AgentProcessSupervisorError,
-    ResidentWorkerLaunchProfile,
 )
 from ._managed_local import AgentResourceProvider
-from ._remote_stage_execution import GpuDeviceDescriptor, ResidentProfileDescriptor
-from ._preparation_policy import PreparationPolicy
-from .errors import QueueConflictError, QueueServiceError, QueueStorageError
+from .errors import QueueConflictError, QueueServiceError, QueueStorageError, _AcceptedTimeError
+from ._action_results import ensure_attempt_lookup_indexes
+from ._admission_scan import LEGACY_CANCELLED, AdmissionScan, SchedulingAdmissions, ensure_scan_index, ensure_retry_index
+from ._service_signals import _ChangeConnection, _ChangeSignal, _KeyedWaiters, _ServiceSignal, write_status
+from ._recovery_retry import _RecoveryRetry
+from ._context_preparation import PendingContext
+from ._run_observations import RunObservation, RunObservationPending
 
 if TYPE_CHECKING:
+    from ._owner_journals import SlurmStorageFacts, StorageObserver
     from ._preparation_operations import PreparationCallbacks
-    from .coordinator_authority import CoordinatorAuthorityFactory
     from .local_daemon_execution import (
         LocalDaemonExecution,
         LocalDaemonExecutionOutcome,
@@ -79,7 +89,7 @@ if TYPE_CHECKING:
     from .run import RunRequest
 
 
-_COORDINATOR_SCHEMA_VERSION = 16
+_COORDINATOR_SCHEMA_VERSION = 20
 _AGENT_SCHEMA_VERSION = 12
 # Outbound session roots and coordinator roots independently reject old forms.
 _LOCAL_DAEMON_SCHEMA_VERSION = _AGENT_SCHEMA_VERSION
@@ -88,12 +98,6 @@ _MAX_RUN_PRIORITY = 1_000_000
 _MAX_ADMISSION_PAGE_SIZE = 100
 _DEPLOYMENT_BINDING_FILE = "deployment-binding.json"
 _LOGGER = logging.getLogger(__name__)
-
-
-def _default_admission_priority(_run_uri: str) -> int:
-    """The protected default policy grants no client-selected preference."""
-
-    return 0
 
 
 class LocalDaemonAdmissionState(StrEnum):
@@ -112,11 +116,23 @@ class LocalDaemonAdmissionState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class CoordinatorSchedulingReload:
-    """Inert request to read and install protected coordinator-local config."""
+    """Inert request to read and install protected coordinator-local config.
+
+    Policy transition modes carry the exact maintenance owner, intent digest
+    and gate revision. ``gpu_policy_contraction`` permits only nonempty GPU
+    inventory subsets while preserving identities and other configuration.
+    ``gpu_policy_expansion`` permits strict supersets with unchanged existing
+    device descriptions under the same settled maintenance guards.
+    """
 
     operation_id: str
     expected_scheduling_epoch: str
     reason: str
+    retirement: Mapping[str, PlainData] | None = None
+    container_policy_addition: Mapping[str, PlainData] | None = None
+    publication_budget_increase: Mapping[str, PlainData] | None = None
+    gpu_policy_contraction: Mapping[str, PlainData] | None = None
+    gpu_policy_expansion: Mapping[str, PlainData] | None = None
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -134,18 +150,47 @@ class CoordinatorSchedulingReload:
                 "scheduling reload reason must be 1..512 characters"
             )
 
+        modes = (self.retirement, self.container_policy_addition, self.publication_budget_increase, self.gpu_policy_contraction, self.gpu_policy_expansion)
+        if sum(value is not None for value in modes) > 1:
+            raise QueueServiceError("coordinator policy transition modes are mutually exclusive")
+        for name in ("retirement", "container_policy_addition", "publication_budget_increase", "gpu_policy_contraction", "gpu_policy_expansion"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if (not isinstance(value, Mapping)
+                or set(value) != {"maintenance_id", "maintenance_intent_digest", "expected_gate_revision"}
+                or any(not isinstance(value[key], str) or not value[key] or len(value[key]) > 512
+                       for key in ("maintenance_id", "maintenance_intent_digest"))
+                or type(value["expected_gate_revision"]) is not int
+                or value["expected_gate_revision"] < 0):
+                raise QueueServiceError("coordinator retirement binding is invalid")
+            object.__setattr__(self, name, freeze_plain_data(value))
+
     def to_dict(self) -> dict[str, PlainData]:
         return {
             "operation_id": self.operation_id,
             "expected_scheduling_epoch": self.expected_scheduling_epoch,
             "reason": self.reason,
+            **({"retirement": thaw_plain_data(self.retirement)} if self.retirement is not None else {}),
+            **({"container_policy_addition": thaw_plain_data(self.container_policy_addition)}
+               if self.container_policy_addition is not None else {}),
+            **({"publication_budget_increase": thaw_plain_data(self.publication_budget_increase)}
+               if self.publication_budget_increase is not None else {}),
+            **({"gpu_policy_contraction": thaw_plain_data(self.gpu_policy_contraction)}
+               if self.gpu_policy_contraction is not None else {}),
+            **({"gpu_policy_expansion": thaw_plain_data(self.gpu_policy_expansion)}
+               if self.gpu_policy_expansion is not None else {}),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "CoordinatorSchedulingReload":
         _exact_fields(
             data,
-            {"operation_id", "expected_scheduling_epoch", "reason"},
+            {"operation_id", "expected_scheduling_epoch", "reason"} | ({"retirement"} if "retirement" in data else set())
+            | ({"container_policy_addition"} if "container_policy_addition" in data else set())
+            | ({"publication_budget_increase"} if "publication_budget_increase" in data else set())
+            | ({"gpu_policy_contraction"} if "gpu_policy_contraction" in data else set())
+            | ({"gpu_policy_expansion"} if "gpu_policy_expansion" in data else set()),
             "coordinator scheduling reload",
         )
         return cls(
@@ -154,6 +199,11 @@ class CoordinatorSchedulingReload:
                 data, "expected_scheduling_epoch"
             ),
             reason=_required_string(data, "reason"),
+            retirement=cast(Mapping[str, PlainData] | None, data.get("retirement")),
+            container_policy_addition=cast(Mapping[str, PlainData] | None, data.get("container_policy_addition")),
+            publication_budget_increase=cast(Mapping[str, PlainData] | None, data.get("publication_budget_increase")),
+            gpu_policy_contraction=cast(Mapping[str, PlainData] | None, data.get("gpu_policy_contraction")),
+            gpu_policy_expansion=cast(Mapping[str, PlainData] | None, data.get("gpu_policy_expansion")),
         )
 
 
@@ -468,576 +518,6 @@ class RecoverUnknownAssignment:
         )
 
 
-class LocalDaemonRole(StrEnum):
-    CLIENT = "client"
-    OPERATOR = "operator"
-    AGENT = "agent"
-    QUERY = "query"
-    SLURM_BOOTSTRAP = "slurm_bootstrap"
-
-
-@dataclass(frozen=True, slots=True)
-class ConfiguredGpuDevice:
-    """One configured manageable GPU; ``binding_value`` never leaves the agent."""
-
-    descriptor: GpuDeviceDescriptor
-    binding_value: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.descriptor, GpuDeviceDescriptor):
-            raise QueueServiceError("configured GPU descriptor is invalid")
-        if self.descriptor.allocation_mode != "exclusive":
-            raise QueueServiceError(
-                "configured GPU sharing requires an enforceable provider adapter"
-            )
-        if (
-            not isinstance(self.binding_value, str)
-            or not self.binding_value
-            or "\0" in self.binding_value
-        ):
-            raise QueueServiceError(
-                "configured GPU binding_value must be a safe non-empty string"
-            )
-        if "," in self.binding_value:
-            raise QueueServiceError(
-                "configured GPU binding_value must not contain a list separator"
-            )
-
-
-@dataclass(frozen=True, slots=True)
-class LocalDaemonPrincipal:
-    """Trusted adapter-derived principal; request bodies never select it."""
-
-    subject: str
-    role: LocalDaemonRole
-    credential_id: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.subject, str) or not self.subject:
-            raise QueueServiceError("daemon principal subject must be non-empty")
-        object.__setattr__(self, "role", LocalDaemonRole(self.role))
-        if self.credential_id is not None and (
-            not isinstance(self.credential_id, str) or not self.credential_id
-        ):
-            raise QueueServiceError("daemon principal credential ID must be non-empty")
-
-
-@dataclass(frozen=True, slots=True)
-class LocalDaemonSchedulingComponents:
-    """Trusted, complete scheduling composition for one coordinator epoch.
-
-    The objects are trusted project code. Durable state records only their inert
-    descriptors; executable objects never cross a process or persistence boundary.
-    """
-
-    planners: tuple[ResourcePlanner, ...]
-    hard_evaluators: tuple[HardConstraintEvaluator, ...]
-    preference_scorers: tuple[PreferenceScorer, ...]
-    policy: SchedulingPolicy
-
-    def __post_init__(self) -> None:
-        planners = tuple(self.planners)
-        hard = tuple(self.hard_evaluators)
-        preferences = tuple(self.preference_scorers)
-        if not planners or any(
-            not isinstance(item, ResourcePlanner) for item in planners
-        ):
-            raise QueueServiceError("scheduling composition requires resource planners")
-        if not hard or any(
-            not isinstance(item, HardConstraintEvaluator) for item in hard
-        ):
-            raise QueueServiceError("scheduling composition requires hard evaluators")
-        if not preferences or any(
-            not isinstance(item, PreferenceScorer) for item in preferences
-        ):
-            raise QueueServiceError(
-                "scheduling composition requires preference scorers"
-            )
-        if not isinstance(self.policy, SchedulingPolicy):
-            raise QueueServiceError("scheduling composition requires one policy")
-        components = (*planners, *hard, *preferences, self.policy)
-        descriptors = tuple(getattr(item, "descriptor", None) for item in components)
-        if any(
-            not isinstance(item, SchedulingComponentDescriptor) for item in descriptors
-        ):
-            raise QueueServiceError("scheduling component descriptors are invalid")
-        typed_descriptors = tuple(
-            item
-            for item in descriptors
-            if isinstance(item, SchedulingComponentDescriptor)
-        )
-        if len({item.kind for item in typed_descriptors}) != len(typed_descriptors):
-            raise QueueServiceError("scheduling component kinds must be unique")
-        if any(
-            planner.resource_kind != planner.descriptor.kind for planner in planners
-        ):
-            raise QueueServiceError("resource planner identities are inconsistent")
-        if any(
-            not planner.claim_contracts
-            or any(
-                contract.kind != planner.resource_kind
-                for contract in planner.claim_contracts
-            )
-            for planner in planners
-        ):
-            raise QueueServiceError("resource planner claim contracts are inconsistent")
-        object.__setattr__(self, "planners", planners)
-        object.__setattr__(self, "hard_evaluators", hard)
-        object.__setattr__(self, "preference_scorers", preferences)
-
-    @property
-    def descriptors(self) -> tuple[SchedulingComponentDescriptor, ...]:
-        return tuple(
-            sorted(
-                (
-                    item.descriptor
-                    for item in (
-                        *self.planners,
-                        *self.hard_evaluators,
-                        *self.preference_scorers,
-                        self.policy,
-                    )
-                ),
-                key=lambda item: item.key,
-            )
-        )
-
-
-def _default_scheduling_components() -> LocalDaemonSchedulingComponents:
-    """Return the explicit built-in production composition."""
-
-    from loom.pipeline.runtime import CpuResourcePlanner, MemoryResourcePlanner
-    from loom.pipeline.runtime.scheduling_preferences import (
-        GpuModelPreferenceScorer,
-        OrderedAgentPreferenceScorer,
-        PackingPreferenceScorer,
-        ResourceAttributePreferenceScorer,
-    )
-    from loom.pipeline.runtime.scheduling_resources import GpuResourcePlanner
-    from loom.scheduling import (
-        AttributeConstraintEvaluator,
-        FifoSchedulingPolicy,
-        TargetConstraintEvaluator,
-    )
-
-    return LocalDaemonSchedulingComponents(
-        planners=(
-            CpuResourcePlanner(),
-            MemoryResourcePlanner(),
-            GpuResourcePlanner(),
-        ),
-        hard_evaluators=(
-            TargetConstraintEvaluator(),
-            AttributeConstraintEvaluator(),
-        ),
-        preference_scorers=(
-            OrderedAgentPreferenceScorer(),
-            GpuModelPreferenceScorer(),
-            ResourceAttributePreferenceScorer(),
-            PackingPreferenceScorer(),
-        ),
-        policy=FifoSchedulingPolicy(),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class LocalDaemonConfig:
-    """Protected configuration for one local coordinator and agent."""
-
-    coordinator_root: Path
-    agent_root: Path | None
-    run_store_root: Path
-    resident_worker_launch_profile: ResidentWorkerLaunchProfile | None
-    machine_id: str = "machine-A"
-    cpu_capacity: int = 1
-    memory_capacity_bytes: int = 0
-    gpu_devices: tuple[ConfiguredGpuDevice, ...] = ()
-    agent_resource_providers: tuple[AgentResourceProvider, ...] | None = None
-    agent_resource_capacity: tuple[CapacityAtom, ...] = field(init=False, repr=False)
-    poll_interval_seconds: float = 0.05
-    agent_policy: AgentPolicyConfig = AgentPolicyConfig()
-    remote_profiles: tuple[ResidentProfileDescriptor, ...] = ()
-    slurm_profiles: tuple[SlurmReadyStageProfile, ...] = ()
-    scheduling_components: LocalDaemonSchedulingComponents = field(
-        default_factory=_default_scheduling_components
-    )
-    admission_priority_resolver: Callable[[str], int] = _default_admission_priority
-    max_accepted_time_step_seconds: float = 3600.0
-    deployment_root: Path | None = None
-    deployment_configuration_fingerprint: str | None = None
-    active_configuration_fingerprint: str | None = None
-    coordinator_authority_factory: CoordinatorAuthorityFactory | None = None
-    gpu_occupancy_policy: GpuOccupancyPolicy | None = None
-    preparation_policy: PreparationPolicy | None = None
-    resident_preparation_ready: bool = False
-    resident_preparation_staged_ready: bool = False
-
-    @property
-    def preparation_enabled(self) -> bool:
-        return self.preparation_policy is not None and bool(
-            self.preparation_policy.effective_modes
-        )
-
-    def __post_init__(self) -> None:
-        coordinator = Path(self.coordinator_root)
-        if type(self.resident_preparation_ready) is not bool:
-            raise QueueServiceError("resident preparation readiness must be boolean")
-        if type(self.resident_preparation_staged_ready) is not bool:
-            raise QueueServiceError(
-                "resident staged preparation readiness must be boolean"
-            )
-        if self.preparation_policy is not None and not isinstance(
-            self.preparation_policy, PreparationPolicy
-        ):
-            raise QueueServiceError("preparation policy is invalid")
-        agent = None if self.agent_root is None else Path(self.agent_root)
-        run_store = Path(self.run_store_root)
-        deployment_root = (
-            None if self.deployment_root is None else Path(self.deployment_root)
-        )
-        if self.deployment_configuration_fingerprint is not None and (
-            not isinstance(self.deployment_configuration_fingerprint, str)
-            or len(self.deployment_configuration_fingerprint) != 64
-            or any(
-                character not in "0123456789abcdef"
-                for character in self.deployment_configuration_fingerprint
-            )
-        ):
-            raise QueueServiceError("deployment configuration fingerprint is invalid")
-        if self.active_configuration_fingerprint is not None and (
-            not isinstance(self.active_configuration_fingerprint, str)
-            or len(self.active_configuration_fingerprint) != 64
-            or any(
-                character not in "0123456789abcdef"
-                for character in self.active_configuration_fingerprint
-            )
-        ):
-            raise QueueServiceError("active configuration fingerprint is invalid")
-        authority_factory = self.coordinator_authority_factory
-        if authority_factory is None:
-            from loom.pipeline.stores.coordinator_authority import (
-                embedded_coordinator_authority,
-            )
-
-            authority_factory = embedded_coordinator_authority
-        if not callable(authority_factory):
-            raise QueueServiceError("coordinator authority factory is invalid")
-        profile = self.resident_worker_launch_profile
-        if (agent is None) != (profile is None):
-            raise QueueServiceError(
-                "local-agent root and resident worker launch profile must agree"
-            )
-        if profile is not None and not isinstance(profile, ResidentWorkerLaunchProfile):
-            raise QueueServiceError("resident worker launch profile is invalid")
-        if profile is not None:
-            try:
-                descriptor = ResidentProfileDescriptor.from_dict(profile.descriptor)
-            except (QueueServiceError, ValueError, TypeError) as exc:
-                raise QueueServiceError(
-                    "resident worker launch profile is invalid"
-                ) from exc
-            if descriptor.to_dict() != profile.descriptor:
-                raise QueueServiceError(
-                    "resident worker launch descriptor must be exact"
-                )
-        if agent is not None and coordinator == agent:
-            raise QueueServiceError(
-                "coordinator and local-agent roots must be distinct"
-            )
-        if deployment_root is not None and (
-            coordinator != deployment_root / "coordinator"
-            or (agent is not None and agent != deployment_root / "agent")
-        ):
-            raise QueueServiceError(
-                "deployment roots must be the coordinator and agent bundle subroots"
-            )
-        if not isinstance(self.machine_id, str) or not self.machine_id:
-            raise QueueServiceError("machine_id must be non-empty")
-        if (
-            isinstance(self.cpu_capacity, bool)
-            or not isinstance(self.cpu_capacity, int)
-            or self.cpu_capacity < (1 if agent is not None else 0)
-        ):
-            raise QueueServiceError("cpu_capacity must be a positive integer")
-        if (
-            isinstance(self.memory_capacity_bytes, bool)
-            or not isinstance(self.memory_capacity_bytes, int)
-            or self.memory_capacity_bytes < 0
-        ):
-            raise QueueServiceError(
-                "memory_capacity_bytes must be a non-negative integer"
-            )
-        gpu_devices = tuple(self.gpu_devices)
-        if agent is None and (
-            self.cpu_capacity
-            or self.memory_capacity_bytes
-            or gpu_devices
-            or self.agent_resource_providers not in (None, ())
-        ):
-            raise QueueServiceError(
-                "coordinator-only configuration has local agent state"
-            )
-        if any(not isinstance(item, ConfiguredGpuDevice) for item in gpu_devices):
-            raise QueueServiceError("gpu_devices must be configured GPU devices")
-        if len({item.descriptor.device_id for item in gpu_devices}) != len(gpu_devices):
-            raise QueueServiceError("configured GPU device IDs must be unique")
-        if len({item.binding_value for item in gpu_devices}) != len(gpu_devices):
-            raise QueueServiceError("configured GPU bindings must be unique")
-        providers = self.agent_resource_providers
-        if agent is None:
-            providers = ()
-        elif providers is None:
-            # This compatibility construction belongs to trusted configuration,
-            # never to the daemon runtime.  Deployments that need a different
-            # physical provider pass the complete composition explicitly.
-            from ._managed_local import (
-                AtomResourceProvider,
-                _configured_provider_descriptor,
-            )
-
-            atoms = [
-                CapacityAtom(
-                    "cpu",
-                    f"{self.machine_id}:cpu",
-                    ExactQuantity(self.cpu_capacity),
-                    "count",
-                    ExactQuantity(1),
-                )
-            ]
-            if self.memory_capacity_bytes:
-                atoms.append(
-                    CapacityAtom(
-                        "memory",
-                        f"{self.machine_id}:memory",
-                        ExactQuantity(self.memory_capacity_bytes),
-                        "B",
-                        ExactQuantity(1),
-                    )
-                )
-            atoms.extend(
-                item.descriptor.capacity_atom(
-                    f"{self.machine_id}:{item.descriptor.device_id}"
-                )
-                for item in gpu_devices
-            )
-            planners = {
-                item.resource_kind: item for item in self.scheduling_components.planners
-            }
-            providers = (
-                AtomResourceProvider(
-                    _configured_provider_descriptor(
-                        "cpu",
-                        tuple(
-                            atom for atom in atoms if atom.owner_resource_kind == "cpu"
-                        ),
-                    ),
-                    planners["cpu"].claim_contracts,
-                    tuple(atom for atom in atoms if atom.owner_resource_kind == "cpu"),
-                ),
-                *(
-                    (
-                        AtomResourceProvider(
-                            _configured_provider_descriptor(
-                                "memory",
-                                tuple(
-                                    atom
-                                    for atom in atoms
-                                    if atom.owner_resource_kind == "memory"
-                                ),
-                            ),
-                            planners["memory"].claim_contracts,
-                            tuple(
-                                atom
-                                for atom in atoms
-                                if atom.owner_resource_kind == "memory"
-                            ),
-                        ),
-                    )
-                    if self.memory_capacity_bytes
-                    else ()
-                ),
-                *(
-                    (
-                        GpuResourceProvider(
-                            planners["gpu"].claim_contracts,
-                            tuple(
-                                atom
-                                for atom in atoms
-                                if atom.owner_resource_kind == "gpu"
-                                and any(
-                                    atom.local_capacity_key
-                                    == f"{self.machine_id}:{device.descriptor.device_id}"
-                                    and device.descriptor.healthy
-                                    for device in gpu_devices
-                                )
-                            ),
-                            bindings={
-                                f"{self.machine_id}:{device.descriptor.device_id}": device.binding_value
-                                for device in gpu_devices
-                                if device.descriptor.healthy
-                            },
-                            occupancy_monitor=(
-                                None
-                                if self.gpu_occupancy_policy is None
-                                else GpuOccupancyMonitor(
-                                    tuple(
-                                        device.binding_value
-                                        for device in gpu_devices
-                                        if device.descriptor.healthy
-                                    ),
-                                    policy=self.gpu_occupancy_policy,
-                                )
-                            ),
-                        ),
-                    )
-                    if gpu_devices
-                    else ()
-                ),
-            )
-        providers = tuple(providers)
-        if agent is not None and not providers:
-            raise QueueServiceError("agent resource provider composition is required")
-        if any(
-            not hasattr(item, "descriptor")
-            or not hasattr(item, "claim_contracts")
-            or not callable(getattr(item, "observe", None))
-            for item in providers
-        ):
-            raise QueueServiceError("agent resource providers are invalid")
-        provider_capacity: tuple[CapacityAtom, ...] = ()
-        if agent is not None:
-            from ._managed_local import (
-                ObserveRequest,
-                _compose_agent_resource_providers,
-            )
-
-            try:
-                provider_owners = _compose_agent_resource_providers(providers)
-                provider_capacity = tuple(
-                    atom
-                    for kind, provider in sorted(provider_owners.items())
-                    for atom in provider.observe(
-                        ObserveRequest(
-                            self.machine_id,
-                            "configured-local-agent",
-                            f"configured-capacity:{kind}",
-                        )
-                    ).atoms
-                )
-                # A busy/unverified device remains configured inventory. Its
-                # live provider observation alone owns current availability.
-                configured = {atom.key: atom for atom in provider_capacity}
-                for member in providers:
-                    if isinstance(member, GpuResourceProvider):
-                        configured.update(
-                            (atom.key, atom) for atom in member.configured_atoms
-                        )
-                provider_capacity = tuple(configured[key] for key in sorted(configured))
-            except Exception as exc:
-                raise QueueServiceError(
-                    "agent resource provider capacity is invalid"
-                ) from exc
-        if (
-            isinstance(self.poll_interval_seconds, bool)
-            or not isinstance(self.poll_interval_seconds, (int, float))
-            or self.poll_interval_seconds <= 0
-        ):
-            raise QueueServiceError("poll_interval_seconds must be positive")
-        if not isinstance(self.agent_policy, AgentPolicyConfig):
-            raise QueueServiceError("agent_policy must be protected agent policy")
-        if not isinstance(self.scheduling_components, LocalDaemonSchedulingComponents):
-            raise QueueServiceError(
-                "scheduling_components must be a complete trusted composition"
-            )
-        if not callable(self.admission_priority_resolver):
-            raise QueueServiceError(
-                "admission priority resolver must be protected code"
-            )
-        if (
-            isinstance(self.max_accepted_time_step_seconds, bool)
-            or not isinstance(self.max_accepted_time_step_seconds, (int, float))
-            or self.max_accepted_time_step_seconds <= 0
-        ):
-            raise QueueServiceError("maximum accepted-time step must be positive")
-        if any(rule.agent_id == self.machine_id for rule in self.agent_policy.agents):
-            raise QueueServiceError(
-                "remote agent identities must be distinct from the local machine"
-            )
-        profiles = tuple(self.remote_profiles)
-        if any(not isinstance(item, ResidentProfileDescriptor) for item in profiles):
-            raise QueueServiceError("remote resident profiles are invalid")
-        if len({item.profile_id for item in profiles}) != len(profiles):
-            raise QueueServiceError("remote resident profile IDs must be unique")
-        slurm_profiles = tuple(self.slurm_profiles)
-        if any(not isinstance(item, SlurmReadyStageProfile) for item in slurm_profiles):
-            raise QueueServiceError("protected SLURM profiles are invalid")
-        if len({item.profile_id for item in slurm_profiles}) != len(slurm_profiles):
-            raise QueueServiceError("protected SLURM profile IDs must be unique")
-        if len({item.bootstrap_principal_id for item in slurm_profiles}) != len(
-            slurm_profiles
-        ):
-            raise QueueServiceError("SLURM bootstrap principals must be unique")
-        if len({item.credential_reference for item in slurm_profiles}) != len(
-            slurm_profiles
-        ):
-            raise QueueServiceError("SLURM bootstrap credentials must be unique")
-        existing_credentials = {
-            item.credential_id
-            for item in (*self.agent_policy.agents, *self.agent_policy.principals)
-        }
-        if any(
-            item.credential_reference in existing_credentials for item in slurm_profiles
-        ):
-            raise QueueServiceError(
-                "SLURM bootstrap credentials must be role-exclusive"
-            )
-        object.__setattr__(self, "coordinator_root", coordinator)
-        object.__setattr__(self, "agent_root", agent)
-        object.__setattr__(self, "run_store_root", run_store)
-        object.__setattr__(self, "deployment_root", deployment_root)
-        object.__setattr__(self, "resident_worker_launch_profile", profile)
-        object.__setattr__(self, "remote_profiles", profiles)
-        object.__setattr__(self, "agent_resource_providers", providers)
-        object.__setattr__(self, "agent_resource_capacity", provider_capacity)
-        object.__setattr__(self, "slurm_profiles", slurm_profiles)
-        object.__setattr__(self, "coordinator_authority_factory", authority_factory)
-        object.__setattr__(
-            self,
-            "gpu_devices",
-            tuple(sorted(gpu_devices, key=lambda item: item.descriptor.device_id)),
-        )
-        object.__setattr__(
-            self, "poll_interval_seconds", float(self.poll_interval_seconds)
-        )
-        object.__setattr__(
-            self,
-            "max_accepted_time_step_seconds",
-            float(self.max_accepted_time_step_seconds),
-        )
-
-    @property
-    def endpoint(self) -> Path:
-        return self.coordinator_root / "daemon.sock"
-
-    @property
-    def control_database(self) -> Path:
-        return self.coordinator_root / "control.sqlite"
-
-    @property
-    def execution_database(self) -> Path:
-        return self.coordinator_root / "execution.sqlite"
-
-    @property
-    def agent_journal(self) -> Path:
-        if self.agent_root is None:
-            raise QueueServiceError("coordinator has no local agent journal")
-        return self.agent_root / "journal.sqlite"
-
-    @property
-    def slurm_transfer_root(self) -> Path:
-        return self.coordinator_root / "slurm-transfers"
-
-
 @dataclass(frozen=True, slots=True)
 class LocalDaemonAdmissionRequest:
     """Submit prepared work, or explicitly retry an observed failed revision.
@@ -1050,6 +530,12 @@ class LocalDaemonAdmissionRequest:
     queue_item_id: str
     run_uri: str
     retry_failed_revision: int | None = None
+
+    resume_cancelled_revision: int | None = None
+
+    @property
+    def continuation_revision(self) -> int | None:
+        return self.retry_failed_revision or self.resume_cancelled_revision
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -1065,6 +551,13 @@ class LocalDaemonAdmissionRequest:
         ):
             raise QueueServiceError("retry failed revision must be a positive integer")
 
+        if self.resume_cancelled_revision is not None and (
+            type(self.resume_cancelled_revision) is not int
+            or self.resume_cancelled_revision < 1
+            or self.retry_failed_revision is not None
+        ):
+            raise QueueServiceError("resume requires one positive cancelled revision")
+
     def to_dict(self) -> dict[str, PlainData]:
         result: dict[str, PlainData] = {
             "queue_item_id": self.queue_item_id,
@@ -1072,6 +565,8 @@ class LocalDaemonAdmissionRequest:
         }
         if self.retry_failed_revision is not None:
             result["retry_failed_revision"] = self.retry_failed_revision
+        if self.resume_cancelled_revision is not None:
+            result["resume_cancelled_revision"] = self.resume_cancelled_revision
         return result
 
     @classmethod
@@ -1079,10 +574,16 @@ class LocalDaemonAdmissionRequest:
         fields = {"queue_item_id", "run_uri"}
         if "retry_failed_revision" in data:
             fields.add("retry_failed_revision")
+        if "resume_cancelled_revision" in data:
+            fields.add("resume_cancelled_revision")
         _exact_fields(data, fields, "admission request")
         return cls(
             queue_item_id=_required_string(data, "queue_item_id"),
             run_uri=_required_string(data, "run_uri"),
+            resume_cancelled_revision=(
+                _required_int(data, "resume_cancelled_revision")
+                if "resume_cancelled_revision" in data else None
+            ),
             retry_failed_revision=(
                 _required_int(data, "retry_failed_revision")
                 if "retry_failed_revision" in data
@@ -1271,7 +772,6 @@ class DaemonStatus:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "DaemonStatus":
-        data = {"local_resource_status": [], **data}
         _exact_fields(
             data,
             {
@@ -1360,6 +860,37 @@ class AgentPage:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentOfferCapacity:
+    """Remaining CPU count and number of offered GPU devices in a current offer."""
+
+    cpu: int | None
+    gpu_devices_offered: int | None
+    observed_at: str
+
+    def to_dict(self) -> dict[str, PlainData]:
+        return {
+            "cpu": self.cpu,
+            "gpu_devices_offered": self.gpu_devices_offered,
+            "observed_at": self.observed_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> "AgentOfferCapacity":
+        _exact_fields(
+            data, {"cpu", "gpu_devices_offered", "observed_at"}, "agent offer capacity"
+        )
+
+        def count(key: str) -> int | None:
+            if data[key] is None:
+                return None
+            return _non_negative_int(_required_int(data, key), key)
+
+        observed_at = _required_string(data, "observed_at")
+        parse_timestamp(observed_at)
+        return cls(count("cpu"), count("gpu_devices_offered"), observed_at)
+
+
+@dataclass(frozen=True, slots=True)
 class AgentProjection:
     """Bounded current logical-agent state with the control freshness fences."""
 
@@ -1374,9 +905,10 @@ class AgentProjection:
     capabilities: tuple[str, ...]
     available: bool
     resource_status: tuple[ResourceAvailabilityStatus, ...] = ()
+    offered_capacity: AgentOfferCapacity | None = None
 
     def to_dict(self) -> dict[str, PlainData]:
-        return {
+        data: dict[str, PlainData] = {
             "agent_id": self.agent_id,
             "session_id": self.session_id,
             "state": self.state,
@@ -1389,12 +921,14 @@ class AgentProjection:
             "available": self.available,
             "resource_status": [item.to_dict() for item in self.resource_status],
         }
+        if self.offered_capacity is not None:
+            data["offered_capacity"] = self.offered_capacity.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "AgentProjection":
-        data = {"resource_status": [], **data}
         _exact_fields(
-            data,
+            {key: value for key, value in data.items() if key != "offered_capacity"},
             {
                 "agent_id",
                 "session_id",
@@ -1413,15 +947,20 @@ class AgentProjection:
         pools = data.get("pools")
         capabilities = data.get("capabilities")
         available = data.get("available")
+        capacity = data.get("offered_capacity")
         if (
             not isinstance(pools, list)
             or not all(isinstance(item, str) and item for item in pools)
             or not isinstance(capabilities, list)
             or not all(isinstance(item, str) and item for item in capabilities)
             or not isinstance(available, bool)
+            or ("offered_capacity" in data and (not available or not isinstance(capacity, Mapping)))
         ):
             raise QueueServiceError("agent projection is invalid")
         return cls(
+            offered_capacity=(
+                AgentOfferCapacity.from_dict(capacity) if isinstance(capacity, Mapping) else None
+            ),
             resource_status=_resource_status_from_value(data["resource_status"]),
             agent_id=_required_string(data, "agent_id"),
             session_id=_required_string(data, "session_id"),
@@ -1510,6 +1049,10 @@ class AdmissionNotFoundError(QueueServiceError):
     """The requested managed admission does not exist."""
 
 
+class _RecoveryNotAccepted(QueueConflictError):
+    """The guarded recovery request was refused before changing its intent."""
+
+
 @dataclass(frozen=True, slots=True)
 class AdmissionWaitResult:
     kind: AdmissionWaitKind
@@ -1553,12 +1096,42 @@ class LocalDaemon:
         self._epoch: str | None = None
         self._scheduling_epoch: str | None = None
         self._stop = Event()
-        self._wake = Event()
+        self._wake = _ServiceSignal()
+        self._status_changed = _KeyedWaiters()
         self._thread: Thread | None = None
         self._execution: LocalDaemonExecution | None = None
         self._cycle_lock = RLock()
+        self._job_read_slots = BoundedSemaphore(4)
+        self._scheduling_reference_revision = 0
+        self._reconcile_guard = RLock()
+        from ._context_preparation import ContextPreparations
+        from ._coordinator_gpu import CoordinatorGpuSamples
+
+        self._gpu_samples = CoordinatorGpuSamples(self._wake.set)
+        self._admission_retry_cursor: str | None = None
+        self._continuation_retries: dict[str, _RecoveryRetry] = {}
+        self._admission_scan = AdmissionScan()
+        self._retirement_after = None
+        self._contexts = ContextPreparations(self._wake.set)
+        from ._result_verification import ResultVerifications
+
+        self._result_verifications = ResultVerifications(
+            self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+            reuse_context_capacity=self._reuse_context_capacity,
+        )
+        from ._agent_poll_waiters import _PollWaiters
+
+        self._poll_waiters = _PollWaiters()
+        from ._publication_guards import PublicationGuards
+
+        self._publication_guards = PublicationGuards()
         self._service_error: str | None = None
-        self._cancelled_admission_repairs: deque[str] | None = None
+        self._admission_retries: dict[str, _RecoveryRetry] = {}
+        self._context_invalidations: set[str] = set()
+        self._legacy_repair_after: tuple[int, str] | None = (0, "")
+        self._legacy_repair_retries: deque[tuple[float, str]] = deque()
+        self._recovery_cursor: str | None = None
+        self._recovery_retries: dict[str, _RecoveryRetry] = {}
         self._agent_policy = config.agent_policy
         self._verified_local_owner_subject: str | None = None
         from ._preparation_operations import CoordinatorPreparations
@@ -1568,6 +1141,11 @@ class LocalDaemon:
 
         self._lifetime = CoordinatorLifetime(self)
 
+    def _state_guard(self):
+        from ._phase_timing import state_lock
+
+        return state_lock(self._cycle_lock)
+
     @property
     def preparation_available(self) -> bool:
         return self._preparations.available
@@ -1576,6 +1154,8 @@ class LocalDaemon:
     def initialize_deployment(cls, config: LocalDaemonConfig) -> None:
         """Publish one complete coordinator/embedded-agent bundle atomically."""
 
+        if config.storage is not None:
+            config.storage.require_owner()
         target = config.deployment_root
         if target is None:
             raise QueueServiceError("coordinator deployment root is required")
@@ -1591,7 +1171,7 @@ class LocalDaemon:
         )
         try:
             staging.mkdir(mode=0o700)
-            cls.initialize(staged)
+            cls.initialize(staged, _final_agent_root=config.agent_root)
             coordinator_id = _open_root(staged.coordinator_root, role="coordinator")
             agent_id = (
                 None
@@ -1609,14 +1189,14 @@ class LocalDaemon:
             if agent_id is not None:
                 binding["agent_id"] = agent_id
             binding_path = staging / _DEPLOYMENT_BINDING_FILE
-            binding_path.write_text(
-                json.dumps(
+            atomic_write_text(
+                binding_path, json.dumps(
                     binding,
                     sort_keys=True,
                     separators=(",", ":"),
                     allow_nan=False,
                 ),
-                encoding="utf-8",
+                encoding="utf-8", durability=config.durable_files,
             )
             binding_path.chmod(0o600)
             from .local_daemon_execution import local_daemon_owner_stores_available
@@ -1630,12 +1210,16 @@ class LocalDaemon:
             if target.exists():
                 raise QueueServiceError("coordinator deployment requires a fresh root")
             staging.rename(target)
+            if config.durable_files == "strict":
+                _fsync_path_strict(target.parent)
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
 
     @classmethod
-    def initialize(cls, config: LocalDaemonConfig) -> None:
+    def initialize(
+        cls, config: LocalDaemonConfig, *, _final_agent_root: Path | None = None,
+    ) -> None:
         """Create fresh owner-private roots; existing/legacy roots are rejected."""
 
         if config.coordinator_root.exists() or (
@@ -1645,9 +1229,11 @@ class LocalDaemon:
                 "local daemon requires fresh roots; migration and compatibility "
                 "with existing managed-local state are unsupported"
             )
-        _initialize_root(config.coordinator_root, role="coordinator")
+        if config.storage is not None:
+            config.storage.require_owner()
+        _initialize_root(config.coordinator_root, role="coordinator", sqlite_policy=config.sqlite_policy)
         try:
-            with sqlite3.connect(config.control_database) as conn:
+            with config.connect_database(config.control_database) as conn:
                 conn.execute(
                     "INSERT INTO daemon_metadata(key, value) "
                     "VALUES ('scheduling_epoch', ?)",
@@ -1665,7 +1251,7 @@ class LocalDaemon:
                 conn.commit()
             agent_id: str | None = None
             if config.agent_root is not None:
-                cls.initialize_agent_root(config.agent_root)
+                cls.initialize_agent_root(config.agent_root, storage=config.storage)
                 from ._agent_process_supervisor import (
                     AgentProcessSupervisorService,
                     SupervisorLaunchConfiguration,
@@ -1677,7 +1263,8 @@ class LocalDaemon:
                     raise QueueServiceError("local agent profile is unavailable")
                 AgentProcessSupervisorService.initialize_process_free(
                     config.agent_root,
-                    configuration=SupervisorLaunchConfiguration(agent_id, (profile,)),
+                    configuration=SupervisorLaunchConfiguration(agent_id, (profile,), storage=config.storage),
+                    final_agent_root=_final_agent_root,
                 )
             from .local_daemon_execution import initialize_local_daemon_owner_stores
 
@@ -1689,37 +1276,47 @@ class LocalDaemon:
         except Exception:
             raise
 
-    @classmethod
-    def upgrade_coordinator_root(cls, config: LocalDaemonConfig) -> tuple[str, int]:
-        """Upgrade a stopped, protected deployment's coordinator from 12 to the current version.
-
-        The native owner checks the role lock, deployment binding and database
-        structure, retains a private SQLite backup and commits the schema change
-        atomically. Worker roots and journals are opened read-only for identity
-        validation and retain their existing version and contents.
-        """
-        from ._coordinator_upgrade import upgrade_coordinator_root
-
-        return upgrade_coordinator_root(config)
 
     @classmethod
-    def initialize_agent_root(cls, root: Path) -> None:
+    def initialize_agent_root(cls, root: Path, *, storage: StoragePolicy | None = None) -> None:
         """Create one fresh protected agent root for an outbound agent owner."""
         path = Path(root)
         if path.exists():
             raise QueueServiceError("remote agent requires a fresh root")
-        _initialize_root(path, role="local-agent")
+        if storage is not None:
+            storage.require_owner()
+        sqlite_policy = None if storage is None else storage.sqlite
+        _initialize_root(path, role="local-agent", sqlite_policy=sqlite_policy)
         from loom.queue._managed_local import SQLiteAgentJournal
 
-        SQLiteAgentJournal(path / "journal.sqlite")._initialize()
+        SQLiteAgentJournal(path / "journal.sqlite", sqlite_policy=sqlite_policy)._initialize()
         (path / "journal.sqlite").chmod(0o600)
 
-    def start(self) -> DaemonStatus:
+    def start(self, *, start_held: bool = False) -> DaemonStatus:
+        from ._storage_upgrade_state import require_storage_upgrade_ready
+        require_storage_upgrade_ready(self.config.coordinator_root)
+        if self.config.storage is not None:
+            self.config.storage.require_owner()
         if self._coordinator_lock is not None:
             raise QueueServiceError("local daemon is already started")
+        if self._result_verifications.running():
+            raise QueueServiceError("result verification is still stopping")
+        if self._contexts.running():
+            raise QueueServiceError("retained-input preparation is still stopping")
         if self.config.deployment_root is not None:
             _validate_deployment_binding(self.config)
         _validate_distinct_roots(self.config)
+        coordinator_id = _open_root(self.config.coordinator_root, role="coordinator")
+        agent_id = (
+            None
+            if self.config.agent_root is None
+            else _open_root(self.config.agent_root, role="local-agent")
+        )
+        from .local_daemon_execution import _require_local_daemon_owner_stores
+
+        _require_local_daemon_owner_stores(
+            self.config, coordinator_id=coordinator_id, agent_id=agent_id
+        )
         coordinator_lock = _acquire_lock(self.config.coordinator_root)
         agent_lock = None
         if self.config.agent_root is not None:
@@ -1734,6 +1331,31 @@ class LocalDaemon:
             coordinator_id = _open_root(
                 self.config.coordinator_root, role="coordinator"
             )
+            from .retirement import require_unretired
+            require_unretired(self.config.coordinator_root)
+            require_storage_upgrade_ready(self.config.coordinator_root, entering=True)
+            from .local_daemon_execution import ensure_child_release_indexes
+            from .slurm_ready_stage import ensure_slurm_page_index, ensure_slurm_validation_index
+            with self.config.connect_database(self.config.execution_database) as execution_conn:
+                ensure_slurm_page_index(execution_conn)
+                ensure_slurm_validation_index(execution_conn, self.config.slurm_schema_version)
+                ensure_child_release_indexes(execution_conn)
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                ensure_agent_lookup_indexes(conn)
+                ensure_attempt_lookup_indexes(conn)
+                ensure_scan_index(conn)
+                ensure_retry_index(conn)
+                _ensure_recovery_assignment_index(conn)
+                _ensure_preparation_child_index(conn)
+                retained = conn.execute("SELECT value FROM root_metadata WHERE key = 'assignment_payload_root_id'").fetchone()
+                selected = self.config.assignment_payload_root_id
+                if retained is not None and retained[0] != selected:
+                    raise QueueConflictError("assignment payload root conflicts with durable deployment binding")
+                if selected is not None and retained is None:
+                    conn.execute("INSERT INTO root_metadata(key, value) VALUES ('assignment_payload_root_id', ?)", (selected,))
+                conn.commit()
+
             agent_id = (
                 None
                 if self.config.agent_root is None
@@ -1775,6 +1397,12 @@ class LocalDaemon:
                 raise QueueStorageError(
                     "active scheduling configuration is unavailable"
                 )
+            if start_held:
+                from ._maintenance import hold_for_startup
+                with self._connection() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    hold_for_startup(conn, coordinator_id, applied_at=self._clock())
+                    conn.commit()
             self._event_observers.start()
             # This is the same cross-owner proof used by normal shutdown.  It
             # rejects unavailable owner state before process creation and
@@ -1794,7 +1422,7 @@ class LocalDaemon:
                     raise QueueServiceError("local agent profile is unavailable")
                 supervisor_configuration = SupervisorLaunchConfiguration(
                     agent_id, (profile,)
-                )
+                , storage=self.config.storage)
                 try:
                     AgentProcessSupervisorClient(
                         self.config.agent_root, supervisor_configuration
@@ -1812,6 +1440,7 @@ class LocalDaemon:
             self._agent_id = agent_id
             epoch = f"coordinator-epoch-{uuid4()}"
             with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 try:
                     started_at = self._accepted_time(conn)
                 except QueueServiceError:
@@ -1899,12 +1528,52 @@ class LocalDaemon:
         self._epoch = epoch
         self._scheduling_epoch = scheduling_epoch
         self._service_error = None
-        self._cancelled_admission_repairs = None
+        self._admission_retries.clear()
+        self._legacy_repair_after = (0, "")
+        self._legacy_repair_retries.clear()
         self._verified_local_owner_subject = verified_local_owner_subject
+        self._contexts.close()
+        self._gpu_samples.close()
+        self._result_verifications.close()
+        from ._context_preparation import ContextPreparations
+        from ._coordinator_gpu import CoordinatorGpuSamples
+
+        self._gpu_samples = CoordinatorGpuSamples(self._wake.set)
+        self._admission_retry_cursor = None
+        self._continuation_retries.clear()
+        self._admission_scan = AdmissionScan()
+        self._retirement_after = None
+        self._contexts = ContextPreparations(self._wake.set)
+        from ._result_verification import ResultVerifications
+
+        self._result_verifications = ResultVerifications(
+            self._wake.set, report_capacity=lambda: self._preparations.report_capacity(),
+            reuse_context_capacity=self._reuse_context_capacity,
+        )
+        self._preparations._verification_reports.clear()
+        self._preparations._reports.clear()
+        self._preparations._authority_jobs.clear()
+        self._resuming_runs: dict[str, None] = {}
+        self._preparations._publications.clear()
+        self._preparations._ready_publications.clear()
+        self._preparations._children.clear()
+        self._preparations._child_release_checks.clear()
+        self._preparations._captures.clear()
+        self._preparations._images.clear()
+        self._preparations._candidates.clear()
+        self._preparations._target_retries.clear()
         self._stop.clear()
+        from ._agent_poll_waiters import _PollWaiters
+
+        self._poll_waiters = _PollWaiters()
+        self._status_changed = _KeyedWaiters()
+        from ._publication_guards import PublicationGuards
+
+        self._publication_guards = PublicationGuards()
         self._wake.set()
         self._execution = execution
         self._thread = thread
+        self._event_observers.enable_delivery(self._wake.set)
         try:
             thread.start()
         except Exception:
@@ -1936,12 +1605,23 @@ class LocalDaemon:
             pass
 
     def stop(self) -> None:
-        self._stop.set()
-        self._wake.set()
+        with self._state_guard():
+            self._stop.set()
+            self._poll_waiters.close()
+            self._publication_guards.close()
+            self._wake.set()
+            self._status_changed.close()
+        self._poll_waiters.drain()
+        self._status_changed.drain()
+        self._publication_guards.drain()
         thread = self._thread
         self._thread = None
         if thread is not None:
             thread.join()
+        self._event_observers.close_delivery()
+        self._contexts.close()
+        self._gpu_samples.close()
+        self._result_verifications.close()
         if self._execution is not None:
             self._execution.close()
             try:
@@ -2000,7 +1680,9 @@ class LocalDaemon:
             raise QueueServiceError(
                 "SLURM bootstrap credentials must remain role-exclusive"
             )
-        self._agent_policy = policy
+        with self._state_guard():
+            self._agent_policy = policy
+            self._poll_waiters.notify_all()
 
     def _require_view_role(
         self, principal: LocalDaemonPrincipal, role: LocalDaemonRole
@@ -2054,10 +1736,7 @@ class LocalDaemon:
                         "WHERE state NOT IN ('RELEASED', 'FAILED', 'CANCELLED')"
                     ).fetchone()[0]
                 )
-            with sqlite3.connect(
-                f"{self.config.execution_database.resolve().as_uri()}?mode=rw",
-                uri=True,
-            ) as execution:
+            with inspect_sqlite_database(self.config.execution_database) as execution:
                 running += int(
                     execution.execute(
                         "SELECT COUNT(*) FROM slurm_stage_assignments "
@@ -2065,9 +1744,7 @@ class LocalDaemon:
                     ).fetchone()[0]
                 )
             if self.config.agent_root is not None:
-                with sqlite3.connect(
-                    f"{self.config.agent_journal.resolve().as_uri()}?mode=rw", uri=True
-                ) as journal:
+                with inspect_sqlite_database(self.config.agent_journal) as journal:
                     running += int(
                         journal.execute(
                             "SELECT COUNT(*) FROM assignments "
@@ -2149,6 +1826,14 @@ class LocalDaemon:
             ),
         )
 
+    def _waiting_reasons(self, rows: Sequence[tuple[str, str, str | None]]) -> dict[str, str]:
+        """Enrich generic WAITING rows while preserving specific durable diagnostics."""
+        eligible = {identity for identity, state, reason in rows if state == "WAITING"
+                    and reason in (None, "awaiting scheduling decision",
+                                   "no dependency-ready stage currently has managed capacity")}
+        observed = self._execution._scheduling_waits.waiting_reasons(eligible) if self._execution and eligible else {}
+        return {identity: observed.get(identity, "awaiting scheduling decision") for identity in eligible}
+
     def admissions(
         self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None
     ) -> AdmissionPage:
@@ -2168,6 +1853,9 @@ class LocalDaemon:
         with self._connection() as conn:
             rows = tuple(conn.execute(query, (*values, limit + 1)))
         page = tuple(_admission_from_row(row) for row in rows[:limit])
+        reasons = self._waiting_reasons([(item.admission_id, item.state.value, item.blocked_reason) for item in page])
+        page = tuple(replace(item, blocked_reason=reasons[item.admission_id])
+                     if item.admission_id in reasons else item for item in page)
         next_cursor = (
             _encode_admission_cursor(page[-1].enqueue_sequence, page[-1].admission_id)
             if len(rows) > limit and page
@@ -2187,10 +1875,76 @@ class LocalDaemon:
             agent_id=self._agent_id,
             clock=self._clock,
             admission_revision=admission.revision,
+            observe_storage=self._slurm_storage_observer(),
         )
-        if len(views) != 1 or not isinstance(views[0].get("authority"), Mapping):
+        return self._admission_detail(admission, views[0])
+
+    def _slurm_storage_observer(self) -> StorageObserver | None:
+        from ._owner_journals import StorageObserver
+
+        execution = self._execution
+        if execution is None:
+            return None
+
+        def project(records: Sequence[SlurmStorageFacts]) -> dict[str, PlainData]:
+            with self._cycle_lock:
+                return execution.slurm_storage_observations(records)
+
+        return StorageObserver(execution.slurm_assignments.path, execution.slurm_assignments.schema_version, project)
+
+    def _admission_detail(
+        self, admission: LocalDaemonAdmission, view: Mapping[str, PlainData],
+    ) -> LocalDaemonAdmissionDetail:
+        if not isinstance(view.get("authority"), Mapping):
             raise QueueStorageError("targeted admission owner detail is unavailable")
-        owners = views[0]
+        if admission.state is LocalDaemonAdmissionState.WAITING:
+            reasons = self._waiting_reasons([(admission.admission_id, admission.state.value, admission.blocked_reason)])
+            if admission.admission_id in reasons:
+                admission = replace(admission, blocked_reason=reasons[admission.admission_id])
+        owners = dict(view)
+        if self._execution is not None:
+            owners["scheduling_waits"] = self._execution._scheduling_waits.observed(admission.run_uri)
+            owners["scheduling_summaries"] = self._execution._scheduling_waits.summaries(admission.run_uri)
+            owners["input_validation"] = self._execution._input_validations.observations(admission.run_uri)
+        # Extend the existing loose owner detail, not the strict inspection wire.
+        assignment = owners.get("assignment")
+        if isinstance(assignment, Mapping):
+            from ._service_lifetime import remote_release_pending
+            from .operations import _agent_observation
+
+            rows = assignment.get("assignments", ())
+            remote_rows = [
+                row for row in rows if isinstance(row, Mapping)
+                and isinstance(row.get("agent_id"), str) and row["agent_id"] != self._agent_id
+            ] if isinstance(rows, (list, tuple)) else []
+            if remote_rows:
+                with self._connection() as conn:
+                    owners["remote_release_pending"] = remote_release_pending(
+                        conn, admission.run_uri,
+                        tuple(cast(str, row["assignment_id"]) for row in remote_rows),
+                    )
+            agent_ids = sorted({cast(str, row["agent_id"]) for row in remote_rows})
+            sessions: list[PlainData] = []
+            for agent_id in agent_ids[:_MAX_ADMISSION_PAGE_SIZE]:
+                try:
+                    observed = _agent_observation(self, agent_id)
+                except Exception:
+                    sessions.append({
+                        "owner": f"agent-session:{agent_id}", "availability": "unavailable",
+                        "state": "unavailable", "freshness": "unavailable",
+                        "diagnostic": "owner_unavailable",
+                    })
+                else:
+                    drained, connected = observed.value["drained"], observed.value["connected"]
+                    sessions.append({
+                        "owner": f"agent-session:{agent_id}", "availability": observed.availability,
+                        "state": "drained" if drained else "connected" if connected else "disconnected",
+                        "revision": observed.revision, "observed_at": observed.observed_at,
+                        "freshness": observed.freshness,
+                        "diagnostic": "agent_disconnected_or_drained" if drained or not connected else None,
+                    })
+            owners["agent_sessions"] = sessions
+            owners["agent_sessions_truncated"] = len(agent_ids) > len(sessions)
         authority = cast(Mapping[str, PlainData], owners["authority"])
         return LocalDaemonAdmissionDetail(
             admission=admission,
@@ -2215,7 +1969,8 @@ class LocalDaemon:
         return _admission_from_row(row)
 
     def agents(
-        self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None
+        self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None,
+        include_capacity: bool = False,
     ) -> AgentPage:
         """Return a keyset-bounded session view with control fences intact."""
 
@@ -2247,10 +2002,13 @@ class LocalDaemon:
             values = (agent_id,)
         query += " ORDER BY current.agent_id LIMIT ?"
         with self._connection() as conn:
+            conn.execute("BEGIN")
             rows = tuple(conn.execute(query, (*values, limit + 1)))
+            as_of = self._clock()
             values_out = tuple(
                 _agent_projection(
-                    conn, row, coordinator_epoch=self._epoch, as_of=self._clock()
+                    conn, row, coordinator_epoch=self._epoch, as_of=as_of,
+                    include_capacity=include_capacity,
                 )
                 for row in rows[:limit]
             )
@@ -2261,9 +2019,10 @@ class LocalDaemon:
         )
         return AgentPage(values_out, next_cursor)
 
-    def agent(self, agent_id: str) -> AgentProjection:
+    def agent(self, agent_id: str, *, include_capacity: bool = False) -> AgentProjection:
         _required_string({"agent_id": agent_id}, "agent_id")
         with self._connection() as conn:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT * FROM agent_sessions WHERE agent_id = ? ORDER BY "
                 "CASE WHEN state IN ('RETIRED_CLEAN', 'REPLACED') THEN 1 ELSE 0 END, "
@@ -2273,7 +2032,8 @@ class LocalDaemon:
             if row is None:
                 raise QueueServiceError("managed agent was not found")
             return _agent_projection(
-                conn, row, coordinator_epoch=self._epoch, as_of=self._clock()
+                conn, row, coordinator_epoch=self._epoch, as_of=self._clock(),
+                include_capacity=include_capacity,
             )
 
     def operation(self, operation_id: str) -> LocalDaemonOperation:
@@ -2343,28 +2103,31 @@ class LocalDaemon:
         ):
             raise QueueServiceError("operation wait timeout is invalid")
         deadline = None if timeout is None else time.monotonic() + float(timeout)
-        while True:
-            operation = self.operation(operation_id)
-            state = operation.state
-            if operation.kind == "slurm_stage_assignment":
-                if state in {"released", "conflict"}:
+        with self._status_changed.subscribe("operation:" + operation_id) as signal:
+            while True:
+                observed = signal.snapshot()
+                self._require_wait_running()
+                operation = self.operation(operation_id)
+                state = operation.state
+                if operation.kind == "slurm_stage_assignment":
+                    if state in {"released", "conflict"}:
+                        return OperationWaitResult(OperationWaitKind.TERMINAL, operation)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return OperationWaitResult(OperationWaitKind.TIMEOUT, operation)
+                    self._wait_for_status_change(signal, observed, deadline)
+                    continue
+                if state not in {
+                    "pending_delivery",
+                    "applying",
+                    "pending",
+                    "evidence_confirmed",
+                    "decision",
+                    "bound",
+                }:
                     return OperationWaitResult(OperationWaitKind.TERMINAL, operation)
                 if deadline is not None and time.monotonic() >= deadline:
                     return OperationWaitResult(OperationWaitKind.TIMEOUT, operation)
-                time.sleep(min(self.config.poll_interval_seconds, 0.05))
-                continue
-            if state not in {
-                "pending_delivery",
-                "applying",
-                "pending",
-                "evidence_confirmed",
-                "decision",
-                "bound",
-            }:
-                return OperationWaitResult(OperationWaitKind.TERMINAL, operation)
-            if deadline is not None and time.monotonic() >= deadline:
-                return OperationWaitResult(OperationWaitKind.TIMEOUT, operation)
-            time.sleep(min(self.config.poll_interval_seconds, 0.05))
+                self._wait_for_status_change(signal, observed, deadline)
 
     def wait_admission(
         self, admission_id: str, *, expected_revision: int, timeout: float | None
@@ -2388,33 +2151,46 @@ class LocalDaemon:
             LocalDaemonAdmissionState.CANCELLED,
             LocalDaemonAdmissionState.BLOCKED,
         }
-        while True:
-            with self._connection() as conn:
-                row = conn.execute(
-                    "SELECT * FROM managed_admissions WHERE admission_id = ?",
-                    (admission_id,),
-                ).fetchone()
-            if row is None:
-                raise AdmissionNotFoundError("managed admission was not found")
-            current = _positive_revision(int(row["revision"]))
-            if expected_revision > current:
-                raise QueueConflictError(
-                    "expected admission revision is ahead of current revision"
-                )
-            admission = _admission_from_row(row)
-            if admission.state in terminal:
-                return AdmissionWaitResult(
-                    AdmissionWaitKind.TERMINAL, admission, current
-                )
-            if current != expected_revision:
-                return AdmissionWaitResult(
-                    AdmissionWaitKind.CHANGED, admission, current
-                )
-            if deadline is not None and time.monotonic() >= deadline:
-                return AdmissionWaitResult(
-                    AdmissionWaitKind.TIMEOUT, admission, current
-                )
-            time.sleep(min(self.config.poll_interval_seconds, 0.05))
+        with self._status_changed.subscribe("admission:" + admission_id) as signal:
+            while True:
+                observed = signal.snapshot()
+                self._require_wait_running()
+                with self._connection() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM managed_admissions WHERE admission_id = ?",
+                        (admission_id,),
+                    ).fetchone()
+                if row is None:
+                    raise AdmissionNotFoundError("managed admission was not found")
+                current = _positive_revision(int(row["revision"]))
+                if expected_revision > current:
+                    raise QueueConflictError(
+                        "expected admission revision is ahead of current revision"
+                    )
+                admission = _admission_from_row(row)
+                if admission.state in terminal:
+                    return AdmissionWaitResult(
+                        AdmissionWaitKind.TERMINAL, admission, current
+                    )
+                if current != expected_revision:
+                    return AdmissionWaitResult(
+                        AdmissionWaitKind.CHANGED, admission, current
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    return AdmissionWaitResult(
+                        AdmissionWaitKind.TIMEOUT, admission, current
+                    )
+                self._wait_for_status_change(signal, observed, deadline)
+
+    def _require_wait_running(self) -> None:
+        if self._stop.is_set():
+            raise QueueServiceError("coordinator is stopping")
+
+    def _wait_for_status_change(self, signal: _ChangeSignal, observed: int, deadline: float | None) -> None:
+        # Other owner databases and external processes can change without this
+        # process observing their commit. Re-read at the bounded safety deadline.
+        remaining = 1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        signal.wait_for_change(observed, min(1.0, remaining))
 
     def _local_resource_providers(self) -> tuple[AgentResourceProvider, ...]:
         """Read the installed execution owners, including owners retained by reload."""
@@ -2432,93 +2208,212 @@ class LocalDaemon:
         )
 
     def reconcile_once(self) -> tuple[LocalDaemonAdmission, ...]:
-        """Project every admission, then schedule one global bounded window."""
+        """Advance a finite batch and sample bounded cycle/dispatch timings."""
+        from ._phase_timing import reported_phases
 
-        self._require_started()
-        self._preparations.reconcile()
-        for provider in self._local_resource_providers():
-            if isinstance(provider, GpuResourceProvider):
-                provider.refresh_occupancy()
-        with self._cycle_lock:
-            self._event_observers.flush_prepared()
-            # A reload may replace providers while the bounded query runs.
-            # Its new provider starts unknown and is refreshed next cycle.
-            time_healthy = self._sample_clock_health()
-            execution = self._execution
-            if execution is None:
-                raise QueueServiceError("local daemon execution is absent")
-            execution.open_owner_stores()
-            self._resume_pending_admission_retries(execution)
-            self._resume_pending_recoveries(execution)
-            execution.begin_cycle()
-            self._repair_cancelled_admissions(execution)
-            with self._connection() as conn:
-                admissions = tuple(
-                    _admission_from_row(row)
-                    for row in conn.execute(
-                        "SELECT * FROM managed_admissions "
-                        "WHERE state NOT IN (?, ?, ?, ?) "
-                        "ORDER BY run_priority DESC, enqueue_sequence, admission_id",
-                        (
-                            LocalDaemonAdmissionState.SUCCEEDED.value,
-                            LocalDaemonAdmissionState.FAILED.value,
-                            LocalDaemonAdmissionState.CANCELLED.value,
-                            LocalDaemonAdmissionState.BLOCKED.value,
-                        ),
-                    )
-                )
-            schedulable: dict[str, LocalDaemonAdmission] = {}
-            waiting_outcomes: dict[str, LocalDaemonExecutionOutcome] = {}
-            for admission in admissions:
+        with reported_phases("coordinator.reconcile_cycle"):
+            checked = None
+            if current_thread() is not self._thread:
+                # An explicit caller observes owner loss synchronously. Its
+                # filesystem wait need not own the background scheduling turn.
+                with self._state_guard():
+                    self._require_started()
+                    owner = self._execution
+                    epochs = (self._epoch, self._scheduling_epoch)
+                if owner is None:
+                    raise QueueServiceError("local daemon execution is absent")
+                owner.open_owner_stores()
+                checked = (owner, epochs)
+            with self._reconcile_guard:
                 try:
-                    outcome = execution.reconcile_admission(admission)
-                except QueueConflictError:
-                    self._record_admission_health(admission.admission_id, "failed")
+                    return self._reconcile_once(checked)
+                finally:
+                    self._contexts.finish_handoffs()
+
+
+    def _reconcile_once(self, checked=None) -> tuple[LocalDaemonAdmission, ...]:
+        self._require_started()
+        bulk = self._result_verifications.bulk
+        scopes = bulk.ready_scopes()
+
+        priorities = tuple(scope for scope in scopes if scope[0] in {"preparation", "cancel"})
+        with bulk.preparation_turn(priorities) as preparation_priorities:
+            if preparation_priorities:
+                self._preparations.reconcile(preparation_priorities)
+            else:
+                self._preparations.reconcile()
+        with self._state_guard():
+            self._gpu_samples.advance(self._local_resource_providers())
+        time_healthy = self._sample_clock_health(wait_for_writer=False)
+        with self._state_guard():
+            execution = self._execution
+        if execution is None:
+            raise QueueServiceError("local daemon execution is absent")
+        completed_local = execution._completed_local_runs.take()
+        completed_runs = (*[scope[1] for scope in scopes if scope[0] == "run"], *completed_local)
+        for uri in completed_runs:
+            if len(self._resuming_runs) < 256:
+                self._resuming_runs.setdefault(uri, None)
+        for scope in scopes:
+            if scope[0] == "dispatch":
+                execution._ready_continuations.offer(scope[2])
+        self._event_observers.offer_audit(excluded=execution.run_observations.pending_runs())
+        epochs = (self._epoch, self._scheduling_epoch)
+        if checked != (execution, epochs) and not execution.owner_stores_ready(epochs):
+            return ()
+        self._resume_pending_admission_retries(execution)
+        self._resume_pending_recoveries(execution, background=True)
+        execution.begin_cycle()
+        self._repair_cancelled_admissions(execution)
+        with self._connection() as conn:
+            enqueue_through = int(conn.execute(
+                "SELECT COALESCE(MAX(enqueue_sequence), 0) FROM managed_admissions"
+            ).fetchone()[0])
+            admissions = tuple(_admission_from_row(row) for row in self._admission_scan.page(conn, enqueue_through))
+        self._retire_inactive_scheduling_owners(execution)
+        with self._state_guard():
+            epochs = (self._epoch, self._scheduling_epoch)
+            invalidated = set(self._context_invalidations)
+            self._context_invalidations.clear()
+        execution.run_observations.invalidate(invalidated, bulk)
+        schedulable = SchedulingAdmissions(enqueue_through, self._lookup_schedulable_admissions)
+        schedulable.include(execution.dispatch_observations.requested_admissions())
+        execution.dispatch_observations.begin_cycle(
+            invalidated.union(completed_local), epochs, self.config.poll_interval_seconds,
+            {key: row.revision for key, row in schedulable.items()},
+            execution.stage_work_store.ready_ids, execution._ready_continuations.offer,
+        )
+        execution.retain_dispatch_contexts(invalidated, epochs, bulk.active_runs() | self._resuming_runs.keys())
+        self._contexts.begin_cycle(minimum_interval=self.config.poll_interval_seconds, invalidated=invalidated)
+        prepared: dict[str, PendingContext | RunObservation] = {
+            item.admission.admission_id: item for item in self._contexts.completed()
+        }
+        for observation in execution.run_observations.completed():
+            identity = observation.admission.admission_id
+            other = prepared.get(identity)
+            if isinstance(other, PendingContext):
+                other.discard("run_observation_preferred")
+                if other.epochs == observation.epochs and other.admission.revision == observation.admission.revision:
+                    observation.dispatch_work_id = observation.dispatch_work_id or other.dispatch_work_id
+            prepared[identity] = observation
+        # The physical slot was released by completed(). Let its next owner
+        # load concurrently with the scheduler applying the drained results.
+        from ._coordinator_run_progress import retry_dispatch_context
+        retry_dispatch_context(execution, epochs)
+        waiting_outcomes: dict[str, LocalDaemonExecutionOutcome] = {}
+        for preparation in sorted(prepared.values(), key=lambda item: AdmissionScan.key(item.admission)):
+            admission = preparation.admission
+            with self._state_guard():
+                try:
+                    current = self._admission(admission.admission_id)
+                except AdmissionNotFoundError:
+                    if isinstance(preparation, PendingContext):
+                        preparation.discard("admission_missing")
+                    execution.run_observations.discard(admission.admission_id, bulk)
+                    continue
+                epochs = (self._epoch, self._scheduling_epoch)
+            if preparation.epochs != epochs or preparation.admission.revision != current.revision:
+                if isinstance(preparation, RunObservation):
+                    execution.run_observations.discard(admission.admission_id, bulk)
+                else:
+                    preparation.discard("epoch_changed" if preparation.epochs != epochs else "admission_revision_changed")
+                self._wake.set()
+                continue
+            admission = current
+            schedulable.invalidate(admission.admission_id)
+            progress = (admission.revision, self._scheduling_epoch)
+            retry = self._admission_retries.get(admission.run_uri)
+            if retry is not None and not retry.ready(progress):
+                if isinstance(preparation, PendingContext):
+                    preparation.discard("retry_backoff")
+                continue
+            try:
+                context = preparation.result()
+                execution._cycle_context_epochs[admission.admission_id] = preparation.epochs
+                work_id, preparation.dispatch_work_id = preparation.dispatch_work_id, None
+                outcome = execution.reconcile_admission(admission, prepared_context=context, dispatch_work_id=work_id)
+            except RunObservationPending:
+                continue
+            except QueueConflictError:
+                bulk.discard(("run", admission.run_uri))
+                bulk.discard(("dispatch", admission.run_uri))
+                if preparation.epochs != (self._epoch, self._scheduling_epoch):
+                    self._wake.set()
+                    continue
+                with self._state_guard():
+                    self._admission_retries.pop(admission.run_uri, None)
+                execution._scheduling_waits.retain(admission.run_uri, set())
+                self._record_admission_health(admission.admission_id, "failed")
+                self._set_state(
+                    admission.admission_id,
+                    LocalDaemonAdmissionState.BLOCKED,
+                    reason="authority_or_intent_conflict", observed=admission,
+                )
+            except Exception as error:  # one unhealthy run cannot stop other admissions
+                bulk.discard(("run", admission.run_uri))
+                bulk.discard(("dispatch", admission.run_uri))
+                self._record_admission_health(admission.admission_id, "unavailable")
+                with self._state_guard():
+                    retry = self._admission_retries.setdefault(admission.run_uri, _RecoveryRetry())
+                retry.failed(
+                    error, admission_id=admission.admission_id,
+                    operation_id=admission.authority_operation_id, state=progress,
+                )
+            else:
+                with self._state_guard():
+                    self._admission_retries.pop(admission.run_uri, None)
+                if outcome.state in {
+                    LocalDaemonAdmissionState.SUCCEEDED,
+                    LocalDaemonAdmissionState.FAILED,
+                    LocalDaemonAdmissionState.CANCELLED,
+                }:
+                    bulk.discard(("run", admission.run_uri))
+                    bulk.discard(("dispatch", admission.run_uri))
+                    self._event_observers.offer_audit(admission.run_uri)
+                self._record_admission_health(
+                    admission.admission_id,
+                    (
+                        "unavailable"
+                        if execution.local_assignment_reconciliation_pending(
+                            admission.run_uri
+                        )
+                        else "healthy"
+                    ),
+                )
+                if outcome.state is LocalDaemonAdmissionState.WAITING:
+                    waiting_outcomes[admission.admission_id] = outcome
+                else:
                     self._set_state(
                         admission.admission_id,
-                        LocalDaemonAdmissionState.BLOCKED,
-                        reason="authority_or_intent_conflict",
+                        outcome.state,
+                        reason=outcome.reason, observed=admission,
                     )
-                except Exception:  # one unhealthy run cannot stop other admissions
-                    self._record_admission_health(admission.admission_id, "unavailable")
-                else:
-                    if outcome.state in {
-                        LocalDaemonAdmissionState.SUCCEEDED,
-                        LocalDaemonAdmissionState.FAILED,
-                        LocalDaemonAdmissionState.CANCELLED,
-                    }:
-                        self._event_observers.flush_prepared(admission.run_uri)
-                    self._record_admission_health(
-                        admission.admission_id,
-                        (
-                            "unavailable"
-                            if execution.local_assignment_reconciliation_pending(
-                                admission.run_uri
-                            )
-                            else "healthy"
-                        ),
-                    )
-                    if outcome.state is LocalDaemonAdmissionState.WAITING:
-                        waiting_outcomes[admission.admission_id] = outcome
-                    else:
-                        self._set_state(
-                            admission.admission_id,
-                            outcome.state,
-                            reason=outcome.reason,
-                        )
-                    if outcome.state in {
-                        LocalDaemonAdmissionState.ACTIVE,
-                        LocalDaemonAdmissionState.WAITING,
-                    }:
-                        schedulable[admission.admission_id] = admission
+                if preparation.epochs == (self._epoch, self._scheduling_epoch) and outcome.state in {
+                    LocalDaemonAdmissionState.ACTIVE,
+                    LocalDaemonAdmissionState.WAITING,
+                }:
+                    schedulable[admission.admission_id] = admission
 
-            # The durable ready query owns the 256-item window.  A cycle may
-            # launch at most that many assignments, but a larger pipeline is
-            # never rejected merely for having more stages.
-            started_admissions: set[str] = set()
+        # The durable ready query owns the 256-item window.  A cycle may
+        # launch at most that many assignments, but a larger pipeline is
+        # never rejected merely for having more stages.
+        from ._coordinator_run_progress import resume_ready_inputs
+        from ._ready_window import ScanYield
+        resume_ready_inputs(execution, execution._ready_continuations.take(), schedulable, epochs)
+        started_admissions: set[str] = set()
+        with bulk.visiting(schedulable.visited_dispatch):
             if time_healthy:
-                for _ in range(256):
-                    scheduled = execution.schedule_once(schedulable)
+                dispatch_deadline = time.monotonic() + 0.1
+                for turn in range(256):
+                    if turn and time.monotonic() >= dispatch_deadline:
+                        self._wake.set()
+                        break
+                    if epochs != (self._epoch, self._scheduling_epoch):
+                        self._wake.set()
+                        break
+                    scheduled = execution.schedule_once(schedulable, waiting_outcomes=waiting_outcomes, deadline=dispatch_deadline)
+                    if scheduled is ScanYield.MORE:
+                        break  # The ready cursor already owns the next wake.
                     if scheduled is None:
                         break
                     admission_id, outcome = scheduled
@@ -2534,290 +2429,220 @@ class LocalDaemon:
                             else "healthy"
                         ),
                     )
-                    self._set_state(admission_id, outcome.state, reason=outcome.reason)
-            for admission_id, outcome in waiting_outcomes.items():
-                if admission_id in started_admissions:
-                    continue
-                self._set_state(
-                    admission_id,
-                    LocalDaemonAdmissionState.WAITING,
-                    reason=outcome.reason,
-                )
-            # Reconciliation is an internal operation; retain its bounded
-            # nonterminal work result without rebuilding public detail/status.
-            return tuple(
-                self._admission(admission.admission_id) for admission in admissions
+                    # An exempt shared producer may start while its graph cancellation settles.
+                    if admission.cancellation_operation_id is None:
+                        self._set_state(admission_id, outcome.state, reason=outcome.reason, observed=admission)
+                else:
+                    # A full batch may leave runnable work. Yield the cycle lock
+                    # but do not impose the safety interval on the next batch.
+                    self._wake.set()
+        for admission_id, outcome in waiting_outcomes.items():
+            if admission_id in started_admissions:
+                continue
+            self._set_state(
+                admission_id,
+                LocalDaemonAdmissionState.WAITING,
+                reason=outcome.reason, observed=(
+                    prepared[admission_id].admission if admission_id in prepared
+                    else schedulable[admission_id]
+                ),
             )
 
+        def visit(admission: LocalDaemonAdmission, *, resume: bool = False) -> bool:
+            retry = self._admission_retries.get(admission.run_uri)
+            if retry is not None and not retry.ready((admission.revision, epochs[1])):
+                return True
+            if execution.run_observations.awaiting_read(admission, epochs, bulk):
+                return not resume
+            if not execution.run_observations.can_start(admission.admission_id):
+                return False
+            if admission.state is LocalDaemonAdmissionState.PENDING_AUTHORITY:
+                execution._scheduling_waits.record(admission.run_uri, None, "preparation")
+            return self._contexts.try_submit(
+                admission, epochs, execution.prepare_admission_context, resume=resume,
+                continuation=execution.continuation_context(admission, epochs) if resume else None,
+            )
+
+        # Reconstruct the oldest waiting operation from current durable ownership
+        # even when discovery is visiting a different admission page.
+        if self._resuming_runs:
+            from itertools import islice
+            uris = tuple(islice(self._resuming_runs, 32))
+            placeholders = ",".join("?" for _ in uris)
+            with self._connection() as conn:
+                active = {row["run_uri"]: _admission_from_row(row) for row in conn.execute(
+                    f"SELECT * FROM managed_admissions WHERE run_uri IN ({placeholders}) "
+                    "AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED','BLOCKED')", uris,
+                )}
+            for uri in uris:
+                del self._resuming_runs[uri]
+                if uri in active and not visit(active[uri], resume=True):
+                    self._resuming_runs[uri] = None
+                elif uri not in active:
+                    bulk.discard(("run", uri))
+
+        visited = self._admission_scan.take(admissions, visit)
+        if self._admission_scan.high_water is not None and self._contexts.has_capacity() and execution.run_observations.has_capacity():
+            self._wake.set()
+        # Reconciliation is an internal operation; retain its bounded
+        # nonterminal work result without rebuilding public detail/status.
+        return tuple(
+            self._admission(admission.admission_id) for admission in visited
+        )
+
+    def _reuse_context_capacity(self) -> bool:
+        execution = self._execution
+        return (execution is not None and execution._action_resolution is not None
+                and execution._action_resolution.reuse_context_capacity())
+
+    def _lookup_schedulable_admissions(self, identities: set[str]) -> dict[str, LocalDaemonAdmission]:
+        placeholders = ",".join("?" for _ in identities)
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM managed_admissions WHERE admission_id IN ({placeholders}) "
+                "AND state IN ('ACTIVE','WAITING','CANCELLATION_REQUESTED','CANCELLING')", tuple(identities),
+            ).fetchall()
+        with self._state_guard():
+            return {row["admission_id"]: _admission_from_row(row) for row in rows
+                    if row["run_uri"] not in self._admission_retries}
+
+    def _retire_inactive_scheduling_owners(self, execution: LocalDaemonExecution) -> None:
+        """Retire bounded, positively checked owners independently of discovery pages."""
+        from heapq import nsmallest
+
+        bulk = self._result_verifications.bulk
+        scopes = bulk.scopes(("run",)) | bulk.scopes(("dispatch",))
+        with self._state_guard():
+            scopes.update(("retry", run_uri) for run_uri in self._admission_retries)
+        after = self._retirement_after
+        page = nsmallest(33, (scope for scope in scopes if after is None or scope > after))
+        self._retirement_after = page[31] if len(page) > 32 else None
+        if not page:
+            return
+        page = page[:32]
+        uris = {scope[1] for scope in page}
+        placeholders = ",".join("?" for _ in uris)
+        with self._connection() as conn:
+            active = {row[0]: row[1] for row in conn.execute(
+                f"SELECT run_uri, revision FROM managed_admissions WHERE coordinator_id=? AND run_uri IN ({placeholders}) "
+                "AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED','BLOCKED')",
+                (self._coordinator_id, *uris),
+            )}
+        dispatch_ids = {scope[2] for scope in page if scope[0] == "dispatch" and scope[1] in active}
+        ready = execution.stage_work_store.ready_ids(dispatch_ids)
+        for scope in page:
+            uri = scope[1]
+            if scope[0] == "retry":
+                with self._state_guard():
+                    if uri not in active:
+                        self._admission_retries.pop(uri, None)
+                    elif (retry := self._admission_retries.get(uri)) is not None:
+                        # A due retry can be on a different page from ordinary discovery.
+                        if len(self._resuming_runs) < 256 and retry.ready((active[uri], self._scheduling_epoch)):
+                            self._resuming_runs.setdefault(uri, None)
+            elif uri not in active or (scope[0] == "dispatch" and scope[2] not in ready):
+                bulk.discard(scope)
+
     def _serve(self) -> None:
+        from ._phase_timing import reported_phases
+
         while not self._stop.is_set():
-            self._wake.clear()
+            observed = self._wake.snapshot()
             try:
-                self.reconcile_once()
+                with reported_phases("reconciliation"):
+                    self.reconcile_once()
             except Exception:  # keep the durable owner alive and diagnosable
                 self._service_error = "reconciliation_unavailable"
             else:
                 self._service_error = None
-            self._wake.wait(self.config.poll_interval_seconds)
+            if not self._stop.is_set():
+                now = time.monotonic()
+                with self._state_guard():
+                    delay = min(
+                        (retry.retry_at - now for retry in self._admission_retries.values()
+                         if retry.retry_at > now),
+                        default=self.config.poll_interval_seconds,
+                    )
+                    if self._execution is not None:
+                        local_retry = self._execution.next_local_retry_at(now)
+                        if local_retry is not None:
+                            delay = min(delay, local_retry - now)
+                target_delay = self._preparations.next_target_delay()
+                if target_delay is not None:
+                    delay = min(delay, target_delay)
+                context_delay = self._contexts.next_delay()
+                if context_delay is not None:
+                    delay = min(delay, context_delay)
+                self._wake.wait_for_change(observed, min(delay, self.config.poll_interval_seconds))
+
+    def _wake_admission(self, run_uri: str) -> None:
+        """Retry this run after committed owner progress, not another run's heartbeat."""
+        with self._state_guard():
+            self._admission_retries.pop(run_uri, None)
+            self._context_invalidations.add(run_uri)
+        self._wake.set()
 
     def _submit(
         self,
         request: LocalDaemonAdmissionRequest,
         *,
+        direct_principal: str | None = None,
         preparation_operation_id: str | None = None,
         run_operation_id: str | None = None,
+        preparation_claim: tuple[object, ...] | None = None,
     ) -> LocalDaemonAdmission:
-        coordinator_id = self._require_started()
-        from .local_daemon_execution import load_managed_local_intent
+        from ._coordinator_admission import _submit
 
-        with self._cycle_lock:
-            self._lifetime.require_accepting()
-            from ._preparation_operations import (
-                PREPARATION_RUN_PREFIX,
-                PreparationChildReserved,
-            )
-            from loom.pipeline.stores import run_uri_to_path
-
-            if preparation_operation_id is None:
-                try:
-                    run_name = run_uri_to_path(request.run_uri).name
-                except ValueError:
-                    run_name = ""
-                if run_name.startswith(PREPARATION_RUN_PREFIX):
-                    raise PreparationChildReserved(
-                        "preparation child run identity is reserved"
-                    )
-
-            with self._connection() as conn:
-                reserved = conn.execute(
-                    "SELECT operation_id, child_name, selected_json FROM preparation_operations WHERE child_name = ?",
-                    (request.queue_item_id,),
-                ).fetchone()
-                if preparation_operation_id is not None:
-                    if (
-                        reserved is None
-                        or reserved["operation_id"] != preparation_operation_id
-                    ):
-                        raise QueueConflictError(
-                            "preparation child admission ownership conflicts"
-                        )
-                    selected = json.loads(str(reserved["selected_json"]))
-                    from loom.pipeline.stores import path_to_run_uri
-
-                    if request.run_uri != path_to_run_uri(
-                        Path(selected["run_store_root"]) / str(reserved["child_name"])
-                    ):
-                        raise QueueConflictError(
-                            "preparation child run identity conflicts"
-                        )
-                elif (
-                    request.queue_item_id.startswith(PREPARATION_RUN_PREFIX)
-                    or reserved is not None
-                ):
-                    raise PreparationChildReserved(
-                        "preparation child queue identity is reserved"
-                    )
-            self._preparations.check_target_submission(request, run_operation_id)
-            execution = self._execution
-            if execution is None:
-                raise QueueServiceError("coordinator execution is unavailable")
-            with self._connection() as conn:
-                row = conn.execute(
-                    "SELECT * FROM managed_admissions "
-                    "WHERE coordinator_id = ? AND run_uri = ?",
-                    (coordinator_id, request.run_uri),
-                ).fetchone()
-                other = conn.execute(
-                    "SELECT run_uri FROM managed_admissions WHERE queue_item_id = ?",
-                    (request.queue_item_id,),
-                ).fetchone()
-            if row is not None:
-                existing = _admission_from_row(row)
-                intent = load_managed_local_intent(
-                    self.config,
-                    request.run_uri,
-                    slurm_profiles=execution.slurm_profiles,
-                )
-                if (
-                    existing.intent_digest == intent.digest
-                    and existing.queue_item_id == request.queue_item_id
-                ):
-                    if request.retry_failed_revision is not None:
-                        return self._retry_failed_admission(
-                            existing, request, execution
-                        )
-                    return existing
-                raise QueueConflictError("managed run admission intent conflicts")
-            if other is not None:
-                raise QueueConflictError(
-                    "queue item identity already admits another run"
-                )
-            if request.retry_failed_revision is not None:
-                raise QueueConflictError("retry requires an existing failed admission")
-
-            intent = load_managed_local_intent(self.config, request.run_uri)
-            execution.validate_fresh_intent(intent)
-            run_priority = self._resolve_admission_priority(request.run_uri)
-            admission_id = f"admission-{uuid4()}"
-            operation_id = f"authority-bind-{uuid4()}"
-            with self._connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                accepted_at = self._accepted_time(conn)
-                conn.execute(
-                    """
-                    INSERT INTO managed_admissions (
-                        admission_id, queue_item_id, coordinator_id, run_uri,
-                        intent_digest, execution_owner, state, accepted_at,
-                        authority_operation_id, run_priority, enqueue_sequence,
-                        revision, cancellation_operation_id,
-                        blocked_reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL)
-                    """,
-                    (
-                        admission_id,
-                        request.queue_item_id,
-                        coordinator_id,
-                        request.run_uri,
-                        intent.digest,
-                        "managed-stage",
-                        LocalDaemonAdmissionState.PENDING_AUTHORITY.value,
-                        accepted_at,
-                        operation_id,
-                        run_priority,
-                        self._next_enqueue_sequence(conn),
-                    ),
-                )
-                if run_operation_id is not None:
-                    admitted = conn.execute(
-                        "SELECT * FROM managed_admissions WHERE admission_id = ?",
-                        (admission_id,),
-                    ).fetchone()
-                    assert admitted is not None
-                    self._preparations.retain_admission(
-                        conn, run_operation_id, _admission_from_row(admitted)
-                    )
-                conn.commit()
-        self._wake.set()
-        return self._admission(admission_id)
-
-    def _retry_failed_admission(
-        self,
-        admission: LocalDaemonAdmission,
-        request: LocalDaemonAdmissionRequest,
-        execution: LocalDaemonExecution,
-    ) -> LocalDaemonAdmission:
-        # The coordinator journal bridges its local admission update and the
-        # authority's atomic, replayable lifecycle continuation across restart.
-        key = (
-            f"admission-retry:{admission.admission_id}:{request.retry_failed_revision}"
+        return _submit(
+            self, request, direct_principal=direct_principal, preparation_operation_id=preparation_operation_id,
+            run_operation_id=run_operation_id, preparation_claim=preparation_claim,
         )
-        with self._connection() as conn:
-            row = conn.execute(
-                "SELECT value FROM daemon_metadata WHERE key = ?", (key,)
-            ).fetchone()
-        if row is None:
-            if (
-                admission.state is not LocalDaemonAdmissionState.FAILED
-                or admission.revision != request.retry_failed_revision
-                or admission.cancellation_operation_id is not None
-            ):
-                raise QueueConflictError("retry failed admission revision is stale")
-            snapshot = execution.validate_admission_retry(admission)
-            record = {
-                "admission_id": admission.admission_id,
-                "failed_revision": admission.revision,
-                "authority_revision": snapshot.revision.to_dict(),
-                "state": "pending",
-            }
-            with self._connection() as conn:
-                conn.execute(
-                    "INSERT INTO daemon_metadata(key, value) VALUES (?, ?)",
-                    (key, json.dumps(record)),
-                )
-                conn.commit()
-        else:
-            record = json.loads(str(row["value"]))
-        if record["state"] == "pending":
-            self._apply_admission_retry(key, record, execution)
-        self._wake.set()
-        return self._admission(admission.admission_id)
 
-    def _apply_admission_retry(
-        self, key: str, record: dict[str, Any], execution: LocalDaemonExecution
-    ) -> None:
-        from loom.pipeline.stores.read_models import BackendRevision
-
-        admission = self._admission(record["admission_id"])
-        if (
-            admission.state is not LocalDaemonAdmissionState.FAILED
-            or admission.revision != record["failed_revision"]
-            or admission.cancellation_operation_id is not None
-        ):
-            raise QueueConflictError("pending admission retry conflicts")
-        execution.resume_failed_admission(
-            admission,
-            operation_id=key,
-            expected_revision=BackendRevision.from_dict(record["authority_revision"]),
-        )
-        record["state"] = "applied"
-        with self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE managed_admissions SET state = ?, blocked_reason = NULL, "
-                "revision = revision + 1 WHERE admission_id = ?",
-                (
-                    LocalDaemonAdmissionState.PENDING_AUTHORITY.value,
-                    admission.admission_id,
-                ),
-            )
-            conn.execute(
-                "UPDATE daemon_metadata SET value = ? WHERE key = ?",
-                (json.dumps(record), key),
-            )
-            conn.commit()
 
     def _resume_pending_admission_retries(
         self, execution: LocalDaemonExecution
     ) -> None:
-        with self._connection() as conn:
-            pending = tuple(
-                conn.execute(
-                    "SELECT key, value FROM daemon_metadata "
-                    "WHERE key LIKE 'admission-retry:%' AND json_extract(value, '$.state') = 'pending'"
-                )
-            )
-        for row in pending:
-            try:
-                self._apply_admission_retry(
-                    str(row["key"]), json.loads(str(row["value"])), execution
-                )
-            except Exception:
-                self._record_admission_health(
-                    json.loads(str(row["value"]))["admission_id"], "unavailable"
-                )
+        from ._coordinator_admission import _resume_pending_admission_retries
+
+        _resume_pending_admission_retries(self, execution)
 
     def _repair_cancelled_admissions(self, execution: LocalDaemonExecution) -> None:
-        if self._cancelled_admission_repairs is None:
-            with self._connection() as conn:
-                self._cancelled_admission_repairs = deque(
-                    str(row["admission_id"])
-                    for row in conn.execute(
-                        "SELECT admission_id FROM managed_admissions "
-                        "WHERE state = ? AND cancellation_operation_id IS NULL "
-                        "ORDER BY enqueue_sequence, admission_id",
-                        (LocalDaemonAdmissionState.CANCELLED.value,),
-                    )
-                )
-        pending = self._cancelled_admission_repairs
-        for _ in range(min(16, len(pending))):
-            admission_id = pending.popleft()
+        from functools import partial
+
+        workers = execution.cancelled_repair_workers
+        now = time.monotonic()
+        epochs = (self._epoch, self._scheduling_epoch)
+        for identity, _, _, result in workers.completed(0):
             try:
-                execution.repair_cancelled_admission(self._admission(admission_id))
+                result.result()
             except Exception:
-                self._record_admission_health(admission_id, "unavailable")
-                pending.append(admission_id)
+                self._record_admission_health(identity, "unavailable")
+                self._legacy_repair_retries.append((now + self.config.poll_interval_seconds, identity))
             else:
-                self._record_admission_health(admission_id, "healthy")
+                self._record_admission_health(identity, "healthy")
+
+        def offer(identity: str) -> None:
+            workers.submit(identity, identity, epochs, partial(execution.repair_cancelled_admission, identity, epochs))
+
+        if self._legacy_repair_retries and self._legacy_repair_retries[0][0] <= now and not workers.full():
+            _, identity = self._legacy_repair_retries.popleft()
+            offer(identity)
+        if self._legacy_repair_after is None or workers.full():
+            return
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT enqueue_sequence, admission_id FROM managed_admissions WHERE {LEGACY_CANCELLED} "
+                "AND (enqueue_sequence, admission_id) > (?, ?) ORDER BY enqueue_sequence, admission_id LIMIT 2",
+                self._legacy_repair_after,
+            ).fetchall()
+        for row in rows:
+            if workers.full():
+                return
+            identity = str(row["admission_id"])
+            offer(identity)
+            self._legacy_repair_after = int(row["enqueue_sequence"]), identity
+        if len(rows) < 2:
+            self._legacy_repair_after = None
 
     def _cancel(
         self,
@@ -2831,58 +2656,30 @@ class LocalDaemon:
             raise QueueServiceError("cancellation principal is required")
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM managed_admissions WHERE queue_item_id = ?",
-                (queue_item_id,),
-            ).fetchone()
-            if row is None:
-                raise AdmissionNotFoundError("managed admission was not found")
-            admission = _admission_from_row(row)
-            repairing_cancelled = (
-                admission.state is LocalDaemonAdmissionState.CANCELLED
-                and repair_revision == admission.revision
-                and admission.cancellation_operation_id is None
-            )
-            if not repairing_cancelled and admission.state in {
-                LocalDaemonAdmissionState.SUCCEEDED,
-                LocalDaemonAdmissionState.FAILED,
-                LocalDaemonAdmissionState.CANCELLED,
-            }:
-                conn.commit()
-                return admission
-            operation_id = admission.cancellation_operation_id or (
-                f"authority-cancel-{uuid4()}"
-            )
-            conn.execute(
-                "UPDATE managed_admissions SET state = ?, "
-                "cancellation_operation_id = ?, "
-                "cancellation_principal_id = COALESCE("
-                "cancellation_principal_id, ?), blocked_reason = NULL, "
-                "revision = revision + 1 WHERE admission_id = ? AND "
-                "(state != ? OR cancellation_operation_id IS NULL OR "
-                "cancellation_principal_id IS NULL OR blocked_reason IS NOT NULL)",
-                (
-                    LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
-                    operation_id,
-                    principal_id,
-                    admission.admission_id,
-                    LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
-                ),
-            )
+            admission = _request_admission_cancellation(conn, queue_item_id, principal_id=principal_id, repair_revision=repair_revision)
             conn.commit()
         self._wake.set()
-        return self._admission(admission.admission_id)
+        return admission
 
     def _control_agent(
-        self, principal: LocalDaemonPrincipal, control: AgentControl
+        self, principal: LocalDaemonPrincipal, control: AgentControl,
+        *, condition: Mapping[str, PlainData] | None = None,
     ) -> Mapping[str, PlainData]:
         """Commit one scoped control before the outbound agent may observe it."""
 
         _public_operation_id(control.operation_id)
+        if condition is not None:
+            if set(condition) != {"expected_control_id"}:
+                raise QueueServiceError("invalid conditional control")
+            expected = condition["expected_control_id"]
+            if expected is not None:
+                if not isinstance(expected, str):
+                    raise QueueServiceError("invalid conditional predecessor")
+                _public_operation_id(expected)
         authorizer = self._authorizer()
         authorizer.require_operator(
             principal,
-            control.kind.value,
+            "maintenance" if control.promotion is not None else control.kind.value,
             agent_id=control.agent_id,
             pool=control.pool,
         )
@@ -2901,7 +2698,13 @@ class LocalDaemon:
                 "WHERE operation_id = ?",
                 (control.operation_id,),
             ).fetchone()
+            condition_key = "agent-control-condition:" + control.operation_id
+            retained_condition = conn.execute(
+                "SELECT value FROM daemon_metadata WHERE key = ?", (condition_key,)
+            ).fetchone()
             if prior is not None:
+                if (None if retained_condition is None else json.loads(retained_condition[0])) != condition:
+                    raise QueueConflictError("agent control predecessor intent conflicts")
                 if (
                     str(prior["principal_id"]) != principal.subject
                     or str(prior["request_json"]) != encoded
@@ -2935,6 +2738,15 @@ class LocalDaemon:
                 raise QueueServiceError(
                     "pool-scoped control requires an independently controllable agent"
                 )
+            if condition is not None:
+                current = conn.execute(
+                    "SELECT operation_id FROM agent_controls WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (control.expected_session_id,),
+                ).fetchone()
+                if (None if current is None else current[0]) != condition["expected_control_id"]:
+                    raise QueueConflictError("agent control predecessor conflicts")
+                conn.execute("INSERT INTO daemon_metadata(key,value) VALUES (?,?)",
+                             (condition_key, json.dumps(dict(condition), sort_keys=True)))
             active = conn.execute(
                 "SELECT operation_id FROM agent_controls WHERE session_id = ? "
                 "AND state IN ('pending_delivery', 'applying') LIMIT 1",
@@ -2942,7 +2754,11 @@ class LocalDaemon:
             ).fetchone()
             if active is not None:
                 raise QueueConflictError("another agent control is still in progress")
-            conn.execute(
+            if control.promotion is not None:
+                from ._profile_promotion import authorize
+                authorize(self, conn, control)
+            write_status(
+                conn, "operation",
                 "INSERT INTO agent_controls(operation_id, principal_id, session_id, agent_id, request_json, state, result_code, acknowledged) VALUES (?, ?, ?, ?, ?, 'pending_delivery', NULL, 0)",
                 (
                     control.operation_id,
@@ -2954,16 +2770,23 @@ class LocalDaemon:
             )
             # Withdrawal is coordinator-owned and happens before delivery.  It
             # changes only future offers; it never releases a durable claim.
-            if control.kind.value in {"drain", "reload"}:
-                conn.execute(
-                    "UPDATE agent_offers SET current = 0 WHERE session_id = ?",
-                    (control.expected_session_id,),
-                )
+            if control.kind.value in {"drain", "reload", "promote"}:
+                invalidate_current_offers(conn, control.expected_session_id)
                 conn.execute(
                     "UPDATE agent_poll_state SET active = 0 WHERE session_id = ?",
                     (control.expected_session_id,),
                 )
             if control.cancel_active:
+                from ._action_results import cancel_action_producer
+
+                # Administrative containment stops these exact physical attempts,
+                # even when another graph still depends on their results.
+                for assignment in conn.execute(
+                    "SELECT run_uri, attempt_id FROM remote_assignments "
+                    "WHERE session_id = ? AND state != 'RELEASED'",
+                    (control.expected_session_id,),
+                ).fetchall():
+                    cancel_action_producer(conn, str(assignment[0]), str(assignment[1]))
                 run_rows = tuple(
                     conn.execute(
                         "SELECT DISTINCT run_uri FROM remote_assignments "
@@ -2979,28 +2802,11 @@ class LocalDaemon:
                             f"{control.operation_id}\0{run_uri}".encode()
                         ).hexdigest()
                     )
-                    conn.execute(
-                        "UPDATE managed_admissions SET state = ?, "
-                        "cancellation_operation_id = COALESCE("
-                        "cancellation_operation_id, ?), "
-                        "cancellation_principal_id = COALESCE("
-                        "cancellation_principal_id, ?), blocked_reason = NULL, "
-                        "revision = revision + 1 WHERE run_uri = ? AND "
-                        "state NOT IN (?, ?, ?) AND (state != ? OR "
-                        "cancellation_operation_id IS NULL OR "
-                        "cancellation_principal_id IS NULL OR blocked_reason IS NOT NULL)",
-                        (
-                            LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
-                            cancellation_operation_id,
-                            principal.subject,
-                            run_uri,
-                            LocalDaemonAdmissionState.SUCCEEDED.value,
-                            LocalDaemonAdmissionState.FAILED.value,
-                            LocalDaemonAdmissionState.CANCELLED.value,
-                            LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
-                        ),
-                    )
+                    admission_row = conn.execute("SELECT queue_item_id FROM managed_admissions WHERE run_uri = ?", (run_uri,)).fetchone()
+                    if admission_row is not None:
+                        _request_admission_cancellation(conn, str(admission_row[0]), principal_id=principal.subject, request_operation_id=cancellation_operation_id)
             conn.commit()
+        self._poll_waiters.notify(control.expected_session_id)
         self._wake.set()
         return freeze_plain_data(
             {
@@ -3021,7 +2827,10 @@ class LocalDaemon:
         _public_operation_id(request.operation_id)
         self._authorizer().require_operator(principal, "scheduling_reload")
         encoded = json.dumps(request.to_dict(), sort_keys=True, separators=(",", ":"))
-        with self._cycle_lock:
+        execution = self._execution
+        if execution is None:
+            raise QueueServiceError("coordinator execution is unavailable")
+        with self._publication_guards.hold("scheduling-reload"):
             replacement_fingerprint: str | None = None
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -3059,7 +2868,11 @@ class LocalDaemon:
                         "trusted scheduling configuration loader is unavailable"
                     )
                 replacement = loader()
-                self._validate_scheduling_replacement(replacement)
+                self._validate_scheduling_replacement(replacement, retirement=request.retirement,
+                                                      container_policy_addition=request.container_policy_addition,
+                                                      publication_budget_increase=request.publication_budget_increase,
+                                                      gpu_policy_contraction=request.gpu_policy_contraction,
+                                                      gpu_policy_expansion=request.gpu_policy_expansion)
                 candidate_fingerprint = _scheduling_fingerprint(replacement)
                 if (
                     replacement_fingerprint is not None
@@ -3094,7 +2907,9 @@ class LocalDaemon:
                     principal_id=principal.subject,
                     request_json=encoded,
                 )
-            with execution.scheduling_reload_guard():
+            for _attempt in range(3):
+                with self._state_guard():
+                    reference_revision = self._scheduling_reference_revision
                 try:
                     reload_plan = execution.prepare_scheduling_reload(
                         replacement, next_epoch
@@ -3108,57 +2923,74 @@ class LocalDaemon:
                         principal_id=principal.subject,
                         request_json=encoded,
                     )
-                if replacement_fingerprint is None:
-                    self._record_scheduling_reload_intent(
-                        operation_id=request.operation_id,
-                        principal_id=principal.subject,
-                        request_json=encoded,
-                        replacement_fingerprint=candidate_fingerprint,
-                    )
-                with self._connection() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    revision_row = conn.execute(
-                        "SELECT value FROM daemon_metadata "
-                        "WHERE key = 'active_configuration_revision'"
-                    ).fetchone()
-                    if (
-                        revision_row is None
-                        or not str(revision_row["value"]).isdecimal()
-                    ):
-                        raise QueueStorageError(
-                            "active scheduling configuration is unavailable"
+                with execution.scheduling_reload_guard(), self._state_guard():
+                    if reference_revision != self._scheduling_reference_revision:
+                        continue
+                    if self._execution is not execution or request.expected_scheduling_epoch != self._scheduling_epoch:
+                        raise QueueConflictError("scheduling reload epoch changed during preparation")
+                    if request.gpu_policy_expansion is not None:
+                        from ._agent_gpu_policy import validate_coordinator
+                        validate_coordinator(self, replacement, request.gpu_policy_expansion, expansion=True)
+                    if request.gpu_policy_contraction is not None:
+                        from ._agent_gpu_policy import validate_coordinator
+                        validate_coordinator(self, replacement, request.gpu_policy_contraction)
+                    if replacement_fingerprint is None:
+                        self._record_scheduling_reload_intent(
+                            operation_id=request.operation_id,
+                            principal_id=principal.subject,
+                            request_json=encoded,
+                            replacement_fingerprint=candidate_fingerprint,
+                            assignment_payload_root_id=replacement.assignment_payload_root_id,
                         )
-                    next_revision = int(str(revision_row["value"])) + 1
-                    conn.execute(
-                        "INSERT OR REPLACE INTO daemon_metadata(key, value) "
-                        "VALUES ('scheduling_epoch', ?)",
-                        (next_epoch,),
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO daemon_metadata(key, value) "
-                        "VALUES ('scheduling_fingerprint', ?)",
-                        (candidate_fingerprint,),
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO daemon_metadata(key, value) "
-                        "VALUES ('active_configuration_revision', ?)",
-                        (str(next_revision),),
-                    )
-                    conn.execute(
-                        "UPDATE scheduling_reloads SET state = 'applied', "
-                        "result_code = 'applied', scheduling_epoch = ?, "
-                        "configuration_revision = ? "
-                        "WHERE operation_id = ?",
-                        (next_epoch, next_revision, request.operation_id),
-                    )
-                    conn.commit()
-                execution.apply_scheduling_reload(replacement, reload_plan)
-                # The trusted preparer performs every fallible action before
-                # persistence and returns an assignment-only installer.
-                apply_role_reload()
-                self.config = replacement
-                self._agent_policy = replacement.agent_policy
-                self._scheduling_epoch = next_epoch
+                    with self._connection() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        revision_row = conn.execute(
+                            "SELECT value FROM daemon_metadata "
+                            "WHERE key = 'active_configuration_revision'"
+                        ).fetchone()
+                        if (
+                            revision_row is None
+                            or not str(revision_row["value"]).isdecimal()
+                        ):
+                            raise QueueStorageError(
+                                "active scheduling configuration is unavailable"
+                            )
+                        next_revision = int(str(revision_row["value"])) + 1
+                        conn.execute(
+                            "INSERT OR REPLACE INTO daemon_metadata(key, value) "
+                            "VALUES ('scheduling_epoch', ?)",
+                            (next_epoch,),
+                        )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO daemon_metadata(key, value) "
+                            "VALUES ('scheduling_fingerprint', ?)",
+                            (candidate_fingerprint,),
+                        )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO daemon_metadata(key, value) "
+                            "VALUES ('active_configuration_revision', ?)",
+                            (str(next_revision),),
+                        )
+                        write_status(
+                            conn, "operation",
+                            "UPDATE scheduling_reloads SET state = 'applied', "
+                            "result_code = 'applied', scheduling_epoch = ?, "
+                            "configuration_revision = ? "
+                            "WHERE operation_id = ?",
+                            (next_epoch, next_revision, request.operation_id),
+                        )
+                        conn.commit()
+                    execution.apply_scheduling_reload(replacement, reload_plan)
+                    # The trusted preparer performs every fallible action before
+                    # persistence and returns an assignment-only installer.
+                    apply_role_reload()
+                    self.config = replacement
+                    self._agent_policy = replacement.agent_policy
+                    self._scheduling_epoch = next_epoch
+                    self._poll_waiters.notify_all()
+                break
+            else:
+                raise QueueConflictError("scheduling references kept changing during reload preparation")
         self._wake.set()
         return freeze_plain_data(
             {
@@ -3176,15 +3008,48 @@ class LocalDaemon:
     ) -> Mapping[str, PlainData]:
         """Persist and advance one immutable guarded-recovery saga."""
 
+        from ._slurm_retry import PROVIDER_RECOVERY_PREFIX
+
         _public_operation_id(request.recovery_id)
-        authorizer = self._authorizer()
-        authorizer.require_operator(principal, "recover_unknown")
+        self._authorizer().require_operator(principal, "recover_unknown")
+        if request.recovery_id.startswith(PROVIDER_RECOVERY_PREFIX):
+            raise QueueConflictError("provider recovery operation namespace is reserved")
+        return self._admit_guarded_recovery(request, principal.subject)
+
+    def _scheduled_recovery(
+        self, request: RecoverUnknownAssignment, principal_id: str, admission: LocalDaemonAdmission,
+        *, preparation_current: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> Callable[[], Mapping[str, PlainData]]:
+        """Capture scheduling ownership before a worker validates the recovery."""
+        from functools import partial
+
+        epochs = self._epoch, self._scheduling_epoch
+
+        def current(conn: sqlite3.Connection) -> bool:
+            if epochs != (self._epoch, self._scheduling_epoch):
+                return False
+            owner = conn.execute(
+                "SELECT 1 FROM managed_admissions WHERE admission_id=? AND run_uri=? "
+                "AND revision=? AND cancellation_operation_id IS ? "
+                "AND (SELECT value FROM daemon_metadata WHERE key='scheduling_epoch') = ?",
+                (admission.admission_id, request.run_uri, admission.revision,
+                 admission.cancellation_operation_id, epochs[1]),
+            ).fetchone()
+            return owner is not None and (preparation_current is None or preparation_current(conn))
+
+        return partial(self._admit_guarded_recovery, request, principal_id, current=current)
+
+    def _admit_guarded_recovery(
+        self, request: RecoverUnknownAssignment, principal_id: str,
+        *, current: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> Mapping[str, PlainData]:
+        """Use the same intent, containment evidence and close journal for both owners."""
         encoded = json.dumps(request.to_dict(), sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
         execution = self._execution
         if execution is None:
             raise QueueServiceError("recovery coordinator execution is unavailable")
-        with self._cycle_lock:
+        with self._publication_guards.hold("recovery:" + request.recovery_id):
             with self._connection() as conn:
                 prior = conn.execute(
                     "SELECT principal_id, request_json, request_digest, recorded_at, "
@@ -3194,11 +3059,11 @@ class LocalDaemon:
                 ).fetchone()
                 if prior is not None:
                     if (
-                        str(prior["principal_id"]) != principal.subject
+                        str(prior["principal_id"]) != principal_id
                         or str(prior["request_json"]) != encoded
                         or str(prior["request_digest"]) != digest
                     ):
-                        raise QueueConflictError("recovery operation conflicts")
+                        raise _RecoveryNotAccepted("recovery operation conflicts")
                     if str(prior["state"]) not in {"pending", "evidence_confirmed"}:
                         return freeze_plain_data(
                             json.loads(str(prior["result_json"])),
@@ -3206,24 +3071,31 @@ class LocalDaemon:
                         )
                     recorded_at = str(prior["recorded_at"])
                 else:
-                    execution.validate_recovery_admission(request)
+                    try:
+                        execution.validate_recovery_admission(request)
+                    except QueueConflictError as exc:
+                        raise _RecoveryNotAccepted(str(exc)) from exc
                     conn.execute("BEGIN IMMEDIATE")
+                    if current is not None and not current(conn):
+                        raise _RecoveryNotAccepted("scheduled recovery owner changed during validation")
                     raced = conn.execute(
                         "SELECT recovery_id FROM recovery_operations "
-                        "WHERE recovery_id = ?",
-                        (request.recovery_id,),
+                        "WHERE recovery_id = ? OR (state IN ('pending', 'evidence_confirmed', 'closed') "
+                        "AND json_extract(request_json, '$.assignment_id') = ?)",
+                        (request.recovery_id, request.assignment_id),
                     ).fetchone()
                     if raced is not None:
-                        raise QueueConflictError("recovery operation conflicts")
+                        raise _RecoveryNotAccepted("recovery operation conflicts")
                     recorded_at = self._accepted_time(conn)
-                    conn.execute(
+                    write_status(
+                        conn, "recovery",
                         "INSERT INTO recovery_operations("
                         "recovery_id, principal_id, request_json, request_digest, "
                         "recorded_at, state, evidence_json, result_json) "
                         "VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)",
                         (
                             request.recovery_id,
-                            principal.subject,
+                            principal_id,
                             encoded,
                             digest,
                             recorded_at,
@@ -3239,7 +3111,12 @@ class LocalDaemon:
                         ),
                     )
                     conn.commit()
-            result = self._advance_recovery(execution, request, recorded_at)
+            if current is None:
+                result = self._advance_recovery(execution, request, recorded_at)
+            else:
+                # From this commit the existing recovery workers own containment,
+                # ordinary-winner checks and close, including after restart.
+                result = {"recovery_id": request.recovery_id, "state": "pending", "evidence": "PENDING"}
         self._wake.set()
         return freeze_plain_data(result, path="recovery receipt")
 
@@ -3252,9 +3129,8 @@ class LocalDaemon:
         execution = self._execution
         if execution is None:
             raise QueueServiceError("replacement coordinator execution is unavailable")
-        with self._cycle_lock:
-            with execution.scheduling_reload_guard():
-                result = replace_agent_session(self, principal, request)
+        with self._publication_guards.hold("replacement:" + request.agent_id):
+            result = replace_agent_session(self, principal, request)
         self._wake.set()
         return result
 
@@ -3333,7 +3209,8 @@ class LocalDaemon:
             )
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                updated = conn.execute(
+                updated = write_status(
+                    conn, "recovery",
                     "UPDATE recovery_operations SET state = 'evidence_confirmed', "
                     "evidence_json = ? WHERE recovery_id = ? AND state = 'pending'",
                     (encoded_evidence, request.recovery_id),
@@ -3369,7 +3246,8 @@ class LocalDaemon:
         )
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            write_status(
+                conn, "recovery",
                 "UPDATE recovery_operations SET state = ?, result_json = ? "
                 "WHERE recovery_id = ?",
                 (state, encoded, recovery_id),
@@ -3377,71 +3255,112 @@ class LocalDaemon:
             conn.commit()
         return result
 
-    def _resume_pending_recoveries(self, execution: "LocalDaemonExecution") -> None:
+    def _resume_pending_recoveries(self, execution: LocalDaemonExecution, *, background: bool = False) -> None:
+        from functools import partial
+
+        workers = execution.recovery_workers if background else None
+        if workers is not None:
+            for identity, assignment_id, state, future in workers.completed(self.config.poll_interval_seconds):
+                try:
+                    applied = future.result()
+                except Exception as error:
+                    self._pace_recovery_failure(identity, assignment_id, state, error)
+                else:
+                    if applied:
+                        self._recovery_retries.pop(identity, None)
+            if workers.full():
+                return
         with self._connection() as conn:
             rows = tuple(
                 conn.execute(
-                    "SELECT request_json, recorded_at FROM recovery_operations "
-                    "WHERE state IN ('pending', 'evidence_confirmed') "
-                    "ORDER BY recorded_at, recovery_id"
+                    "SELECT recovery_id, request_json, recorded_at, state, evidence_json FROM recovery_operations "
+                    "WHERE (state IN ('pending', 'evidence_confirmed') OR "
+                    "(state = 'closed' AND json_extract(request_json, '$.target.kind') = 'slurm')) "
+                    "AND (? IS NULL OR recovery_id > ?) ORDER BY recovery_id LIMIT 32",
+                    (self._recovery_cursor, self._recovery_cursor),
                 )
             )
+        deadline = time.monotonic() + 0.25
+        scanned = 0
         for row in rows:
+            if (workers is not None and workers.full()) or (scanned and time.monotonic() >= deadline):
+                break
+            scanned += 1
+            self._recovery_cursor = str(row["recovery_id"])
             request = RecoverUnknownAssignment.from_dict(
                 json.loads(str(row["request_json"]))
             )
-            self._advance_recovery(execution, request, str(row["recorded_at"]))
+            progress = (row["state"], row["evidence_json"])
+            retry = self._recovery_retries.get(request.recovery_id)
+            if retry is not None and not retry.ready(progress):
+                continue
+            apply = partial(self._resume_recovery, execution, request, row)
+            if workers is not None:
+                workers.submit(request.recovery_id, request.assignment_id, progress, apply)
+            else:
+                try:
+                    if apply():
+                        self._recovery_retries.pop(request.recovery_id, None)
+                except Exception as error:
+                    self._pace_recovery_failure(request.recovery_id, request.assignment_id, progress, error)
+        if scanned == len(rows) and len(rows) < 32:
+            self._recovery_cursor = None
+        elif rows and (workers is None or not workers.full()):
+            self._wake.set()
+
+    def _resume_recovery(self, execution: LocalDaemonExecution, request: RecoverUnknownAssignment, row: sqlite3.Row) -> bool:
+        with self._publication_guards.try_hold("recovery:" + request.recovery_id) as acquired:
+            if not acquired:
+                return False
+            if row["state"] == "closed":
+                execution.reconcile_closed_slurm_recovery(request, json.loads(str(row["evidence_json"])))
+            else:
+                self._advance_recovery(execution, request, str(row["recorded_at"]))
+            return True
+
+    def _pace_recovery_failure(self, identity: str, assignment_id: str, state: object, error: Exception) -> None:
+        if identity not in self._recovery_retries and len(self._recovery_retries) >= 256:
+            self._recovery_retries.pop(next(iter(self._recovery_retries)))
+        retry = self._recovery_retries.setdefault(identity, _RecoveryRetry())
+        retry.failed(error, operation_id=identity, assignment_id=assignment_id, state=state)
 
     def _recovery_fences_ordinary_terminal(self, assignment_id: str) -> bool:
-        """Whether recovery has permanently fenced ordinary terminal mutation."""
+        """A provider-driven retry lets an arriving worker result race the close."""
+        from ._slurm_retry import PROVIDER_RECOVERY_PREFIX
 
         with self._connection() as conn:
-            rows = tuple(
-                conn.execute(
-                    "SELECT request_json FROM recovery_operations "
-                    "WHERE state IN ('pending', 'evidence_confirmed', 'closed')"
-                )
+            rows = conn.execute(
+                "SELECT recovery_id, state, principal_id FROM recovery_operations "
+                "WHERE state IN ('pending', 'evidence_confirmed', 'closed') "
+                "AND json_extract(request_json, '$.assignment_id') = ?", (assignment_id,),
             )
-        for row in rows:
-            value = json.loads(str(row["request_json"]))
-            if (
-                isinstance(value, Mapping)
-                and value.get("assignment_id") == assignment_id
-            ):
-                return True
-        return False
+            return any(
+                row["state"] == "closed" or (
+                    not row["recovery_id"].startswith(PROVIDER_RECOVERY_PREFIX)
+                    and not (row["state"] == "pending" and row["principal_id"] == "loom:terminal-recovery")
+                )
+                for row in rows
+            )
 
     def _recovery_is_settling(self, assignment_id: str) -> bool:
         """Whether close and its existing-policy retry decision are incomplete."""
 
         with self._connection() as conn:
-            rows = tuple(
-                conn.execute(
-                    "SELECT request_json FROM recovery_operations "
-                    "WHERE state IN ('pending', 'evidence_confirmed')"
-                )
-            )
-        return any(
-            isinstance(value := json.loads(str(row["request_json"])), Mapping)
-            and value.get("assignment_id") == assignment_id
-            for row in rows
-        )
+            return conn.execute(
+                "SELECT 1 FROM recovery_operations WHERE state IN ('pending', 'evidence_confirmed') "
+                "AND json_extract(request_json, '$.assignment_id') = ? LIMIT 1", (assignment_id,),
+            ).fetchone() is not None
 
     def _recovery_retains_assignment(self, assignment_id: str) -> bool:
         """Whether recovery intentionally keeps this physical owner retained."""
 
         with self._connection() as conn:
-            rows = tuple(
-                conn.execute(
-                    "SELECT request_json FROM recovery_operations "
-                    "WHERE state IN ('pending', 'evidence_confirmed', 'closed')"
-                )
-            )
-        return any(
-            isinstance(value := json.loads(str(row["request_json"])), Mapping)
-            and value.get("assignment_id") == assignment_id
-            for row in rows
-        )
+            return conn.execute(
+                "SELECT 1 FROM recovery_operations WHERE state IN ('pending', 'evidence_confirmed', 'closed') "
+                "AND json_extract(request_json, '$.assignment_id') = ? "
+                "AND NOT (state = 'closed' AND json_extract(request_json, '$.target.kind') = 'slurm') LIMIT 1",
+                (assignment_id,),
+            ).fetchone() is not None
 
     def _record_scheduling_reload_intent(
         self,
@@ -3450,12 +3369,19 @@ class LocalDaemon:
         principal_id: str,
         request_json: str,
         replacement_fingerprint: str,
+        assignment_payload_root_id: str | None,
     ) -> None:
         """Persist the exact fully prepared replacement before activation."""
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            if assignment_payload_root_id is not None:
+                retained = conn.execute("SELECT value FROM root_metadata WHERE key = 'assignment_payload_root_id'").fetchone()
+                if retained is not None and retained[0] != assignment_payload_root_id:
+                    raise QueueConflictError("assignment payload root conflicts with durable deployment binding")
+                conn.execute("INSERT OR IGNORE INTO root_metadata(key, value) VALUES ('assignment_payload_root_id', ?)", (assignment_payload_root_id,))
+            write_status(
+                conn, "operation",
                 "INSERT INTO scheduling_reloads(operation_id, principal_id, "
                 "request_json, state, result_code, scheduling_epoch, "
                 "configuration_revision, replacement_fingerprint) "
@@ -3489,7 +3415,8 @@ class LocalDaemon:
         request_json: str,
     ) -> Mapping[str, PlainData]:
         with self._connection() as conn:
-            conn.execute(
+            write_status(
+                conn, "operation",
                 "INSERT INTO scheduling_reloads(operation_id, principal_id, "
                 "request_json, state, result_code, scheduling_epoch, "
                 "configuration_revision, replacement_fingerprint) "
@@ -3588,7 +3515,8 @@ class LocalDaemon:
                 "VALUES ('active_configuration_revision', ?)",
                 (str(next_revision),),
             )
-            conn.execute(
+            write_status(
+                conn, "operation",
                 "UPDATE scheduling_reloads SET state = 'applied', "
                 "result_code = 'applied', scheduling_epoch = ?, "
                 "configuration_revision = ? WHERE operation_id = ?",
@@ -3602,7 +3530,7 @@ class LocalDaemon:
             "active_configuration_revision": str(next_revision),
         }
 
-    def _validate_scheduling_replacement(self, replacement: LocalDaemonConfig) -> None:
+    def _validate_scheduling_replacement(self, replacement: LocalDaemonConfig, *, retirement=None, container_policy_addition=None, publication_budget_increase=None, gpu_policy_contraction=None, gpu_policy_expansion=None) -> None:
         if not isinstance(replacement, LocalDaemonConfig):
             raise QueueServiceError("trusted scheduling configuration is invalid")
         if (
@@ -3627,15 +3555,121 @@ class LocalDaemon:
             raise QueueConflictError(
                 "scheduling reload cannot replace process or agent-owned configuration"
             )
+        if self.config.assignment_payload_root_id is not None and replacement.assignment_payload_root_id != self.config.assignment_payload_root_id:
+            raise QueueConflictError("scheduling reload cannot replace assignment payload root")
+        current_roots = self.config.coordinator_shared_roots
+        replacement_roots = replacement.coordinator_shared_roots
+        from .shared_execution import _readonly_root_relocations
+
+        if gpu_policy_expansion is not None:
+            from ._agent_gpu_policy import validate_coordinator
+            validate_coordinator(self, replacement, gpu_policy_expansion, expansion=True)
+            return
+        if gpu_policy_contraction is not None:
+            from ._agent_gpu_policy import validate_coordinator
+            validate_coordinator(self, replacement, gpu_policy_contraction)
+            return
+        if publication_budget_increase is not None:
+            self._validate_coordinator_retirement(replacement, publication_budget_increase, budget_increase=True)
+            return
+        if container_policy_addition is not None:
+            self._validate_coordinator_retirement(replacement, container_policy_addition, addition=True)
+            return
+        if retirement is not None:
+            self._validate_coordinator_retirement(replacement, retirement)
+            return
+        relocations = _readonly_root_relocations(current_roots, replacement_roots)
+        if relocations:
+            # Reload already holds the cycle lock shared with admission and
+            # maintenance. Same logical read-only storage may move only at a
+            # settled, closed gate; mutable output mappings remain fixed.
+            from ._maintenance import observe
+
+            gate = observe(self)
+            if gate["state"] != "closed" or not gate["settled"] or gate["checks"]:
+                raise QueueConflictError("read-only root relocation requires settled maintenance")
         if replacement.agent_policy != self._agent_policy:
             with self._connection() as conn:
                 active = conn.execute(
                     "SELECT 1 FROM agent_sessions WHERE state = 'ACTIVE' LIMIT 1"
                 ).fetchone()
             if active is not None:
-                raise QueueConflictError(
-                    "scheduling reload cannot replace credentials for a live agent session"
+                current = self._agent_policy
+                candidate = replacement.agent_policy
+                current_agents = {rule.agent_id for rule in current.agents}
+                removed = [rule for rule in current.agents if rule not in candidate.agents]
+                retired = set()
+                with self._connection() as conn:
+                    for rule in removed:
+                        states = [row[0] for row in conn.execute(
+                            "SELECT state FROM agent_sessions WHERE agent_id=?", (rule.agent_id,)
+                        )]
+                        if states and "RETIRED_CLEAN" in states and all(state in {"RETIRED_CLEAN", "REPLACED"} for state in states):
+                            retired.add(rule.agent_id)
+                # Policy revisions fence sessions and retained proofs. Enrollment
+                # may add a distinct worker or revoke a cleanly retired one,
+                # without changing that generation or any live worker's rule.
+                additive = (
+                    candidate.revision == current.revision
+                    and all(rule in candidate.agents or rule.agent_id in retired for rule in current.agents)
+                    and all(
+                        rule in current.agents or rule.agent_id not in current_agents
+                        for rule in candidate.agents
+                    )
                 )
+                capability_addition = (
+                    replace(candidate, agents=current.agents) == current
+                    and len(candidate.agents) == len(current.agents)
+                    and all(
+                        any(
+                            replace(new, capabilities=old.capabilities) == old
+                            and set(old.capabilities).issubset(new.capabilities)
+                            for new in candidate.agents
+                        )
+                        for old in current.agents
+                    )
+                )
+                if capability_addition:
+                    from ._maintenance import observe
+
+                    gate = observe(self)
+                    capability_addition = (
+                        gate["state"] == "closed"
+                        and gate["settled"]
+                        and not gate["checks"]
+                    )
+                # Expanding the protected allow-list does not grant capabilities
+                # to retained sessions. Native promotion owns that later change.
+                if not (additive or capability_addition):
+                    raise QueueConflictError(
+                        "scheduling reload cannot replace credentials for a live agent session"
+                    )
+
+    def _validate_coordinator_retirement(self, replacement, binding, *, addition=False, budget_increase=False):
+        from ._maintenance import observe
+
+        gate = observe(self)
+        if (gate["state"] != "closed" or not gate["settled"] or gate["checks"]
+            or gate["maintenance_id"] != binding["maintenance_id"]
+            or gate["intent_digest"] != binding["maintenance_intent_digest"]
+            or gate["revision"] != binding["expected_gate_revision"]):
+            raise QueueConflictError("coordinator retirement requires exact settled maintenance")
+        if addition:
+            from ._container_policy_addition import validate_coordinator
+            validate_coordinator(self.config, replacement)
+            return
+        if budget_increase:
+            from ._publication_budget_increase import validate_coordinator
+            validate_coordinator(self.config, replacement)
+            return
+        mutable = {"shared_roots", "preparation_policy", "remote_profiles",
+                   "container_capabilities", "active_configuration_fingerprint"}
+        if self.config.agent_root is not None or any(
+            getattr(self.config, item.name) != getattr(replacement, item.name)
+            for item in fields(LocalDaemonConfig) if item.name not in mutable
+        ):
+            raise QueueConflictError("coordinator retirement cannot change unrelated role configuration")
+        _validate_retired_coordinator_execution(self.config, replacement)
 
     def _wait(
         self, queue_item_id: str, *, timeout_seconds: float | None
@@ -3651,15 +3685,18 @@ class LocalDaemon:
             LocalDaemonAdmissionState.CANCELLED,
             LocalDaemonAdmissionState.BLOCKED,
         }
-        while True:
-            admission = self._admission_for_queue_item(queue_item_id)
-            if admission.state in terminal:
-                return admission
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    "managed local admission did not reach terminal state"
-                )
-            time.sleep(min(self.config.poll_interval_seconds, 0.05))
+        with self._status_changed.subscribe("queue_item:" + queue_item_id) as signal:
+            while True:
+                observed = signal.snapshot()
+                self._require_wait_running()
+                admission = self._admission_for_queue_item(queue_item_id)
+                if admission.state in terminal:
+                    return admission
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "managed local admission did not reach terminal state"
+                    )
+                self._wait_for_status_change(signal, observed, deadline)
 
     def _cancellation_operation_id(self, admission_id: str) -> str | None:
         return self._admission(admission_id).cancellation_operation_id
@@ -3694,9 +3731,10 @@ class LocalDaemon:
         )
         return sequence
 
-    def _activate_admission(self, admission_id: str) -> None:
+    def _activate_admission(self, admission_id: str) -> bool:
         with self._connection() as conn:
-            conn.execute(
+            changed = write_status(
+                conn, "admission",
                 "UPDATE managed_admissions SET state = ?, blocked_reason = NULL, "
                 "revision = revision + 1 "
                 "WHERE admission_id = ? AND cancellation_operation_id IS NULL "
@@ -3711,6 +3749,7 @@ class LocalDaemon:
                 ),
             )
             conn.commit()
+            return changed.rowcount > 0
 
     def _admission_for_queue_item(self, queue_item_id: str) -> LocalDaemonAdmission:
         with self._connection() as conn:
@@ -3738,20 +3777,40 @@ class LocalDaemon:
         state: LocalDaemonAdmissionState,
         *,
         reason: str | None,
+        observed: LocalDaemonAdmission | None = None,
     ) -> None:
         with self._connection() as conn:
-            conn.execute(
+            changed = write_status(
+                conn, "admission",
                 "UPDATE managed_admissions SET state = ?, blocked_reason = ?, "
                 "revision = revision + 1 WHERE admission_id = ? AND "
-                "(state != ? OR blocked_reason IS NOT ?)",
-                (state.value, reason, admission_id, state.value, reason),
+                "(state != ? OR blocked_reason IS NOT ?) "
+                "AND (? OR cancellation_operation_id IS ?)",
+                (state.value, reason, admission_id, state.value, reason,
+                 observed is None, None if observed is None else observed.cancellation_operation_id),
             )
             conn.commit()
+            if state is not LocalDaemonAdmissionState.SUCCEEDED or not changed.rowcount:
+                return
+            # The admission PK and unique child name also cover a fast child
+            # whose parent has yet to record its child_admission_id.
+            parent = conn.execute(
+                "SELECT p.operation_id FROM managed_admissions a JOIN preparation_operations p "
+                "ON p.child_name=a.queue_item_id WHERE a.admission_id=? AND p.state IN ('pending','applying') "
+                "AND (p.child_admission_id IS NULL OR p.child_admission_id=a.admission_id)",
+                (admission_id,),
+            ).fetchone()
+        from ._phase_timing import milestone
+        operation_id = str(parent[0]) if parent is not None else None
+        if operation_id is not None:
+            self._result_verifications.bulk.resume(("preparation", operation_id))
+        milestone("admission_succeeded", operation_id=operation_id, admission_id=admission_id)
 
     def _record_admission_health(self, admission_id: str, health: str) -> None:
         if health not in {"healthy", "failed", "unavailable"}:
             raise QueueServiceError("admission reconciliation health is invalid")
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 observed_at = self._accepted_time(conn)
             except QueueServiceError:
@@ -3785,14 +3844,24 @@ class LocalDaemon:
             raise QueueConflictError("retained assignment admission is unavailable")
         self._record_admission_health(str(rows[0]["admission_id"]), health)
 
-    def _sample_clock_health(self) -> bool:
-        with self._connection() as conn:
-            try:
-                self._accepted_time(conn)
-            except QueueServiceError:
-                return False
-            conn.commit()
-        return True
+    def _sample_clock_health(self, *, wait_for_writer: bool = True) -> bool:
+        from ._coordinator_transactions import short_write
+
+        def sample(conn: sqlite3.Connection) -> bool:
+            self._accepted_time(conn)
+            return True
+
+        try:
+            return short_write(self, sample, wait_for_writer=wait_for_writer)
+        except QueueServiceError:
+            # An accepted-time regression commits its diagnostic before raising.
+            return False
+        except sqlite3.OperationalError as exc:
+            if wait_for_writer or (getattr(exc, "sqlite_errorcode", 0) & 255) != sqlite3.SQLITE_BUSY:
+                raise
+            # This turn cannot establish clock health. Recheck before the next
+            # dispatch instead of joining the writer or marking time degraded.
+            return False
 
     def _recover_time(
         self, principal: LocalDaemonPrincipal, request: TimeRecoveryRequest
@@ -3803,103 +3872,110 @@ class LocalDaemon:
             request.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
         )
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-        with self._cycle_lock:
-            with self._connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    "SELECT principal_id, request_digest, result_json FROM time_recoveries "
-                    "WHERE operation_id = ?",
-                    (request.operation_id,),
-                ).fetchone()
-                if existing is not None:
-                    if (
-                        str(existing["principal_id"]) != principal.subject
-                        or str(existing["request_digest"]) != digest
-                    ):
-                        raise QueueConflictError(
-                            "time recovery operation was reused with different content"
-                        )
-                    value = json.loads(str(existing["result_json"]))
-                    if not isinstance(value, Mapping):
-                        raise QueueStorageError("time recovery receipt is invalid")
-                    conn.commit()
-                    return TimeRecoveryReceipt.from_dict(value)
-                state = {
-                    str(row["key"]): str(row["value"])
-                    for row in conn.execute(
-                        "SELECT key, value FROM daemon_metadata WHERE key IN "
-                        "('accepted_time_high_water', 'accepted_time_health', "
-                        "'accepted_time_revision')"
-                    )
-                }
-                current_epoch = self._epoch or ""
-                revision = int(state.get("accepted_time_revision", "0"))
-                if state.get("accepted_time_health") != "degraded":
+        from ._coordinator_transactions import short_write
+
+        def apply(conn: sqlite3.Connection) -> tuple[TimeRecoveryReceipt, bool]:
+            self._authorizer().require_operator(principal, "recover_time")
+            existing = conn.execute(
+                "SELECT principal_id, request_digest, result_json FROM time_recoveries "
+                "WHERE operation_id = ?",
+                (request.operation_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing["principal_id"]) != principal.subject
+                    or str(existing["request_digest"]) != digest
+                ):
                     raise QueueConflictError(
-                        "coordinator accepted-time is not degraded"
+                        "time recovery operation was reused with different content"
                     )
-                if request.expected_time_revision != revision:
-                    raise QueueConflictError("time recovery revision is stale")
-                if request.expected_coordinator_epoch != current_epoch:
-                    raise QueueConflictError("time recovery coordinator epoch is stale")
-                high_water = state.get("accepted_time_high_water")
-                if high_water is None:
-                    raise QueueStorageError("accepted-time high-water is unavailable")
-                now = self._clock()
-                parse_timestamp(now)
-                if parse_timestamp(now) < parse_timestamp(high_water):
-                    raise QueueConflictError(
-                        "coordinator clock is still below accepted-time high-water"
-                    )
-                new_epoch = f"coordinator-epoch-{uuid4()}"
-                next_revision = revision + 1
-                receipt = TimeRecoveryReceipt(
-                    operation_id=request.operation_id,
-                    request_digest=digest,
-                    recovered_at=now,
-                    previous_coordinator_epoch=current_epoch,
-                    coordinator_epoch=new_epoch,
-                    time_revision=next_revision,
+                value = json.loads(str(existing["result_json"]))
+                if not isinstance(value, Mapping):
+                    raise QueueStorageError("time recovery receipt is invalid")
+                return TimeRecoveryReceipt.from_dict(value), False
+            state = {
+                str(row["key"]): str(row["value"])
+                for row in conn.execute(
+                    "SELECT key, value FROM daemon_metadata WHERE key IN "
+                    "('accepted_time_high_water', 'accepted_time_health', "
+                    "'accepted_time_revision')"
                 )
-                conn.execute(
-                    "INSERT INTO coordinator_epochs(epoch, started_at) VALUES (?, ?)",
-                    (new_epoch, now),
+            }
+            current_epoch = self._epoch or ""
+            revision = int(state.get("accepted_time_revision", "0"))
+            if state.get("accepted_time_health") != "degraded":
+                raise QueueConflictError(
+                    "coordinator accepted-time is not degraded"
                 )
-                conn.executemany(
-                    "INSERT OR REPLACE INTO daemon_metadata(key, value) VALUES (?, ?)",
-                    (
-                        ("accepted_time_high_water", now),
-                        ("accepted_time_health", "healthy"),
-                        ("accepted_time_revision", str(next_revision)),
+            if request.expected_time_revision != revision:
+                raise QueueConflictError("time recovery revision is stale")
+            if request.expected_coordinator_epoch != current_epoch:
+                raise QueueConflictError("time recovery coordinator epoch is stale")
+            high_water = state.get("accepted_time_high_water")
+            if high_water is None:
+                raise QueueStorageError("accepted-time high-water is unavailable")
+            now = self._clock()
+            parse_timestamp(now)
+            if parse_timestamp(now) < parse_timestamp(high_water):
+                raise QueueConflictError(
+                    "coordinator clock is still below accepted-time high-water"
+                )
+            new_epoch = f"coordinator-epoch-{uuid4()}"
+            next_revision = revision + 1
+            receipt = TimeRecoveryReceipt(
+                operation_id=request.operation_id,
+                request_digest=digest,
+                recovered_at=now,
+                previous_coordinator_epoch=current_epoch,
+                coordinator_epoch=new_epoch,
+                time_revision=next_revision,
+            )
+            conn.execute(
+                "INSERT INTO coordinator_epochs(epoch, started_at) VALUES (?, ?)",
+                (new_epoch, now),
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO daemon_metadata(key, value) VALUES (?, ?)",
+                (
+                    ("accepted_time_high_water", now),
+                    ("accepted_time_health", "healthy"),
+                    ("accepted_time_revision", str(next_revision)),
+                ),
+            )
+            conn.execute(
+                "DELETE FROM daemon_metadata WHERE key = 'accepted_time_diagnostic'"
+            )
+            conn.execute("UPDATE agent_offers SET current = 0 WHERE current = 1")
+            write_status(
+                conn, "operation",
+                "INSERT INTO time_recoveries(operation_id, principal_id, "
+                "request_json, request_digest, result_json) VALUES (?, ?, ?, ?, ?)",
+                (
+                    request.operation_id,
+                    principal.subject,
+                    encoded,
+                    digest,
+                    json.dumps(
+                        receipt.to_dict(),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
                     ),
-                )
-                conn.execute(
-                    "DELETE FROM daemon_metadata WHERE key = 'accepted_time_diagnostic'"
-                )
-                conn.execute("UPDATE agent_offers SET current = 0 WHERE current = 1")
-                conn.execute(
-                    "INSERT INTO time_recoveries(operation_id, principal_id, "
-                    "request_json, request_digest, result_json) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        request.operation_id,
-                        principal.subject,
-                        encoded,
-                        digest,
-                        json.dumps(
-                            receipt.to_dict(),
-                            sort_keys=True,
-                            separators=(",", ":"),
-                            allow_nan=False,
-                        ),
-                    ),
-                )
-                conn.commit()
-            self._epoch = new_epoch
-            execution = self._execution
-            if execution is not None:
-                execution.coordinator_epoch = new_epoch
-            self._wake.set()
-            return receipt
+                ),
+            )
+            return receipt, True
+
+        def committed(result: tuple[TimeRecoveryReceipt, bool]) -> None:
+            receipt, applied = result
+            if applied:
+                self._epoch = receipt.coordinator_epoch
+                if self._execution is not None:
+                    self._execution.coordinator_epoch = receipt.coordinator_epoch
+                self._poll_waiters.notify_all()
+                self._wake.set()
+
+        receipt, _ = short_write(self, apply, committed=committed)
+        return receipt
 
     def _require_started(self) -> str:
         if self._coordinator_lock is None or self._coordinator_id is None:
@@ -3914,11 +3990,14 @@ class LocalDaemon:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         try:
-            conn = sqlite3.connect(
-                f"{self.config.control_database.resolve().as_uri()}?mode=rw",
-                uri=True,
-                timeout=30,
+            conn = (
+                sqlite3.connect(
+                    f"{self.config.control_database.resolve().as_uri()}?mode=rw",
+                    uri=True, timeout=30, factory=_ChangeConnection,
+                ) if self.config.storage is None else
+                self.config.connect_database(self.config.control_database, factory=_ChangeConnection)
             )
+            cast(_ChangeConnection, conn).on_commit = self._status_changed.notify
             conn.row_factory = sqlite3.Row
             expected = self._coordinator_id
             if expected is not None:
@@ -3950,10 +4029,12 @@ class LocalDaemon:
         if agent_root is None:
             raise QueueStorageError("coordinator has no local agent control state")
         try:
-            conn = sqlite3.connect(
-                f"{agent_root.joinpath('control.sqlite').resolve().as_uri()}?mode=rw",
-                uri=True,
-                timeout=30,
+            conn = (
+                sqlite3.connect(
+                    f"{agent_root.joinpath('control.sqlite').resolve().as_uri()}?mode=rw",
+                    uri=True, timeout=30,
+                ) if self.config.storage is None else
+                self.config.connect_database(agent_root / "control.sqlite")
             )
             conn.row_factory = sqlite3.Row
             expected = self._agent_id
@@ -3971,6 +4052,12 @@ class LocalDaemon:
             conn.close()
 
     def _accepted_time(self, conn: sqlite3.Connection) -> str:
+        """Advance accepted time inside the caller's immediate write transaction.
+
+        Acquire the writer reservation before sampling the clock and retain it
+        through commit or rollback. A genuine clock fault commits degraded health
+        before raising, so caller rollback cannot erase the safety guard.
+        """
         now = self._clock()
         parse_timestamp(now)
         state = {
@@ -3978,19 +4065,26 @@ class LocalDaemon:
             for row in conn.execute(
                 "SELECT key, value FROM daemon_metadata WHERE key IN "
                 "('accepted_time_high_water', 'accepted_time_health', "
-                "'accepted_time_diagnostic')"
+                "'accepted_time_diagnostic', 'accepted_time_revision')"
             )
         }
         if state.get("accepted_time_health") == "degraded":
-            raise QueueServiceError(
-                "coordinator accepted-time is degraded; operator recovery is required"
+            raise _AcceptedTimeError(
+                state.get("accepted_time_diagnostic", "clock_regressed"),
+                int(state.get("accepted_time_revision", "0")),
             )
         previous = state.get("accepted_time_high_water")
         if previous is not None and parse_timestamp(now) < parse_timestamp(previous):
             self._degrade_time(conn, "clock_regressed")
             conn.commit()
-            raise QueueServiceError(
-                "coordinator accepted-time regressed; scheduling is degraded"
+            self._poll_waiters.notify_all()
+            _LOGGER.warning("coordinator clock guard: %s", json.dumps({
+                "diagnostic": "clock_regressed", "sampled_at": now,
+                "previous_high_water": previous,
+                "time_revision": int(state.get("accepted_time_revision", "0")) + 1,
+            }, sort_keys=True))
+            raise _AcceptedTimeError(
+                "clock_regressed", int(state.get("accepted_time_revision", "0")) + 1,
             )
         if (
             previous is not None
@@ -3999,8 +4093,14 @@ class LocalDaemon:
         ):
             self._degrade_time(conn, "clock_step_exceeds_policy")
             conn.commit()
-            raise QueueServiceError(
-                "coordinator accepted-time step exceeds protected policy; scheduling is degraded"
+            self._poll_waiters.notify_all()
+            _LOGGER.warning("coordinator clock guard: %s", json.dumps({
+                "diagnostic": "clock_step_exceeds_policy", "sampled_at": now,
+                "previous_high_water": previous,
+                "time_revision": int(state.get("accepted_time_revision", "0")) + 1,
+            }, sort_keys=True))
+            raise _AcceptedTimeError(
+                "clock_step_exceeds_policy", int(state.get("accepted_time_revision", "0")) + 1,
             )
         accepted = now
         conn.execute(
@@ -4036,6 +4136,7 @@ class LocalDaemon:
         """Return one monotonic accepted timestamp and whole-second snapshot time."""
 
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             accepted = self._accepted_time(conn)
             conn.commit()
         return accepted, int(parse_timestamp(accepted).timestamp())
@@ -4048,11 +4149,23 @@ class LocalDaemonClientView:
 
     def submit(self, request: LocalDaemonAdmissionRequest) -> LocalDaemonAdmission:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
-        return self._daemon._submit(request)
+        return self._daemon._submit(request, direct_principal=self._principal.subject)
 
     def status(self) -> DaemonStatus:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
         return self._daemon.status()
+
+    def list_queue(self, selection: QueueSelection, limit: int, cursor: str | None) -> dict[str, PlainData]:
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
+        coordinator_id = self._daemon._require_started()
+        with self._daemon._connection() as conn:
+            page = queue_page(conn, coordinator_id, self._daemon._clock(), selection, limit, cursor)
+        rows = cast(list[dict[str, PlainData]], page["admissions"])
+        reasons = self._daemon._waiting_reasons([(str(row["admission_id"]), str(row["state"]), cast(str | None, row.get("blocked_reason"))) for row in rows])
+        for row in rows:
+            if row["admission_id"] in reasons:
+                row["blocked_reason"] = reasons[str(row["admission_id"])]
+        return page
 
     def admissions(
         self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None
@@ -4069,14 +4182,15 @@ class LocalDaemonClientView:
         return self._daemon.admission_for_queue_item(queue_item_id)
 
     def agents(
-        self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None
+        self, *, limit: int = _MAX_ADMISSION_PAGE_SIZE, cursor: str | None = None,
+        include_capacity: bool = False,
     ) -> AgentPage:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
-        return self._daemon.agents(limit=limit, cursor=cursor)
+        return self._daemon.agents(limit=limit, cursor=cursor, include_capacity=include_capacity)
 
-    def agent(self, agent_id: str) -> AgentProjection:
+    def agent(self, agent_id: str, *, include_capacity: bool = False) -> AgentProjection:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
-        return self._daemon.agent(agent_id)
+        return self._daemon.agent(agent_id, include_capacity=include_capacity)
 
     def operation(self, operation_id: str) -> LocalDaemonOperation:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.CLIENT)
@@ -4136,13 +4250,97 @@ class LocalDaemonOperatorView:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
         return self._daemon.status()
 
+    def observe_status(self) -> "OperatorObservation":
+        """Read accepted coordinator configuration with owner-local freshness."""
+        from .operations import _coordinator_observation
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        return _coordinator_observation(self._daemon)
+
+    def observe_agent(self, agent_id: str) -> "OperatorObservation":
+        """Read one session, its retained offer and independent drain state."""
+        from .operations import _agent_observation
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        return _agent_observation(self._daemon, agent_id)
+
+    def observe_assignment(self, assignment_id: str) -> "OperatorObservation":
+        """Read one assignment's coordinator acknowledgement and release proof."""
+        from .operations import _assignment_observation
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        return _assignment_observation(self._daemon, assignment_id)
+
+    def observe_maintenance(self) -> Mapping[str, PlainData]:
+        """Read the durable gate, owner/revision and finite authorized checks."""
+        from ._maintenance import observe
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        return observe(self._daemon)
+
+    def maintenance(self, control: Mapping[str, object], *, expected_coordinator_id: str) -> Mapping[str, PlainData]:
+        """Apply/replay an exact revision-guarded maintenance owner control."""
+        from ._maintenance import mutate
+        return mutate(self._daemon, self._principal, control, expected_coordinator_id)
+
+    def maintenance_operation(self, operation_id: str) -> Mapping[str, PlainData]:
+        """Resolve one exact control after a lost reply, without another mutation."""
+        from ._maintenance import operation
+        self._daemon._authorizer().require_operator(self._principal, "maintenance")
+        return operation(self._daemon, operation_id)
+
+    def observe_control(self, operation_id: str) -> Mapping[str, PlainData]:
+        """Read one authorized exact agent control, including its intent digest."""
+        import hashlib
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        with self._daemon._connection() as conn:
+            row = conn.execute("SELECT request_json, state, result_code, acknowledged FROM agent_controls WHERE operation_id = ?", (operation_id,)).fetchone()
+        if row is None:
+            raise QueueServiceError("managed operation was not found")
+        control = AgentControl.from_value(json.loads(row["request_json"]))
+        self._daemon._authorizer().require_operator(self._principal, "maintenance" if control.promotion is not None else control.kind.value, agent_id=control.agent_id, pool=control.pool)
+        from .operations import control_intent_digest
+        with self._daemon._connection() as conn:
+            retained = conn.execute("SELECT value FROM daemon_metadata WHERE key = ?", ("agent-control-condition:" + operation_id,)).fetchone()
+        condition = None if retained is None else json.loads(retained[0])
+        intent_digest = hashlib.sha256(row["request_json"].encode()).hexdigest() if condition is None else control_intent_digest({"control": control.value(), "condition": condition})
+        return {"operation_id": operation_id, "intent_digest": intent_digest, "condition": condition, "state": row["state"], "code": row["result_code"], "acknowledged": bool(row["acknowledged"]), "mutation_outcome": "applied"}
+
+    def retire(
+        self, operation_id: str, expected_coordinator_id: str
+    ) -> Mapping[str, PlainData]:
+        """Permanently fence an idle pure coordinator for operator removal."""
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        self._daemon._authorizer().require_operator(
+            self._principal, "scheduling_reload"
+        )
+        return self._daemon._lifetime.retire_explicit(
+            operation_id, expected_coordinator_id
+        )
+
+    def agent_retirement_ready(self, agent_id: str, session_id: str) -> bool:
+        """Observe coordinator-owned references; local owners still need proof."""
+        from .agent_sessions import _coordinator_references_empty
+
+        self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
+        self._daemon._authorizer().require_operator(
+            self._principal, "drain", agent_id=agent_id
+        )
+        with self._daemon._cycle_lock:
+            if self._daemon.agent(agent_id).session_id != session_id:
+                raise QueueConflictError("agent retirement session changed")
+            with self._daemon._connection() as conn:
+                return _coordinator_references_empty(conn, session_id)
+
     def reconcile_once(self) -> tuple[LocalDaemonAdmission, ...]:
         self._daemon._require_view_role(self._principal, LocalDaemonRole.OPERATOR)
         return self._daemon.reconcile_once()
 
-    def control_agent(self, control: AgentControl) -> Mapping[str, PlainData]:
+    def control_agent(self, control: AgentControl, *, condition: Mapping[str, PlainData] | None = None) -> Mapping[str, PlainData]:
+        """Accept a control, optionally only after the exact expected predecessor.
+
+        ``condition={"expected_control_id": None}`` expects no prior control;
+        omission preserves unconditional operator behavior. Exact replay retains
+        its original condition and never reapplies policy over a later control.
+        """
         with self._daemon._cycle_lock:
-            return self._daemon._control_agent(self._principal, control)
+            return self._daemon._control_agent(self._principal, control, condition=condition)
 
     def reload_scheduling(
         self, request: CoordinatorSchedulingReload
@@ -4181,13 +4379,18 @@ class LocalDaemonSlurmBootstrapView:
 
     def handshake(self) -> Mapping[str, PlainData]:
         execution = self._execution()
+        from ._slurm_start import SLURM_REPLAYABLE_START_CAPABILITY
+        from .shared_execution import STAGING_CONTINUATION_CAPABILITY
         profile = execution._slurm_profile_for_principal(
             self._principal.subject, self._principal.credential_id
         )
         return freeze_plain_data(
             {
                 "protocol_version": "1",
-                "capabilities": ["slurm-ready-stage-bootstrap-v1"],
+                "capabilities": ["slurm-ready-stage-bootstrap-v1", STAGING_CONTINUATION_CAPABILITY, *(
+                    [SLURM_REPLAYABLE_START_CAPABILITY]
+                    if execution.slurm_assignments.schema_version >= 6 else []
+                )],
                 "coordinator_id": self._daemon._require_started(),
                 "coordinator_epoch": self._daemon._epoch or "",
                 "role": LocalDaemonRole.SLURM_BOOTSTRAP.value,
@@ -4218,6 +4421,10 @@ class LocalDaemonSlurmBootstrapView:
             incarnation=incarnation,
             capability=capability,
         )
+        profile = self._execution()._slurm_profile(
+            record.assignment.profile_id,
+            record.assignment.profile_configuration_fingerprint,
+        )
         return freeze_plain_data(
             {
                 "assignment_id": record.assignment.assignment_id,
@@ -4228,15 +4435,11 @@ class LocalDaemonSlurmBootstrapView:
                 "incarnation": record.bootstrap_incarnation,
                 "delivery": record.delivery.to_dict(),
                 "result_identity": self._execution().slurm_result_identity(record),
-                "result_storage": dict(
-                    self._execution()
-                    ._slurm_profile(
-                        record.assignment.profile_id,
-                        record.assignment.profile_configuration_fingerprint,
-                    )
-                    .result_storage
-                    or {}
-                ),
+                "result_storage": dict(profile.result_storage or {}),
+                **({"allocation_storage_target": profile.allocation_storage["target"]}
+                   if profile.allocation_storage is not None else {}),
+                **({"submitted_container_policy": thaw_plain_data(profile.submitted_container_policy)}
+                   if record.delivery.submitted_execution is not None else {}),
             },
             path="SLURM bootstrap registration",
         )
@@ -4275,13 +4478,17 @@ class LocalDaemonSlurmBootstrapView:
             incarnation=incarnation,
         )
 
-    def start_permit(self, assignment_id: str, incarnation: str, fence: str) -> bool:
+    def start_permit(
+        self, assignment_id: str, incarnation: str, fence: str, *,
+        request_id: str | None = None,
+    ) -> bool:
         return self._execution().slurm_start_permit(
             principal_id=self._principal.subject,
             credential_id=self._principal.credential_id,
             assignment_id=assignment_id,
             incarnation=incarnation,
             fence=fence,
+            request_id=request_id,
         )
 
     def started(
@@ -4367,11 +4574,11 @@ def _require_role(principal: LocalDaemonPrincipal, role: LocalDaemonRole) -> Non
         raise QueueServiceError("daemon principal is not authorized for this operation")
 
 
-def _initialize_root(path: Path, *, role: str) -> None:
+def _initialize_root(path: Path, *, role: str, sqlite_policy: SQLitePolicy | None = None) -> None:
     path.mkdir(parents=True, mode=0o700)
     path.chmod(0o700)
     database = path / "control.sqlite"
-    with sqlite3.connect(database) as conn:
+    with (sqlite3.connect(database) if sqlite_policy is None else initialize_database(database, policy=sqlite_policy, isolation_level="")) as conn:
         conn.execute(
             "CREATE TABLE root_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
@@ -4392,8 +4599,15 @@ def _initialize_root(path: Path, *, role: str) -> None:
     database.chmod(0o600)
 
 
+def _ensure_recovery_assignment_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS recovery_by_assignment "
+        "ON recovery_operations(json_extract(request_json, '$.assignment_id'))"
+    )
+
+
 def _initialize_coordinator_schema(
-    conn: sqlite3.Connection, *, preparation: bool = True
+    conn: sqlite3.Connection, *, version: int = _COORDINATOR_SCHEMA_VERSION,
 ) -> None:
     conn.execute(
         "CREATE TABLE daemon_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -4409,8 +4623,9 @@ def _initialize_coordinator_schema(
         "CREATE TABLE coordinator_epochs "
         "(epoch TEXT PRIMARY KEY, started_at TEXT NOT NULL)"
     )
+    creator_column = "admitted_by TEXT," if version >= 20 else ""
     conn.execute(
-        """
+        f"""
         CREATE TABLE managed_admissions (
             admission_id TEXT PRIMARY KEY,
             queue_item_id TEXT NOT NULL UNIQUE,
@@ -4427,6 +4642,7 @@ def _initialize_coordinator_schema(
             cancellation_operation_id TEXT,
             cancellation_principal_id TEXT,
             blocked_reason TEXT,
+            {creator_column}
             UNIQUE(coordinator_id, run_uri)
         )
         """
@@ -4454,49 +4670,53 @@ def _initialize_coordinator_schema(
         "recorded_at TEXT NOT NULL, state TEXT NOT NULL, "
         "evidence_json TEXT, result_json TEXT NOT NULL)"
     )
+    ensure_scan_index(conn)
+    ensure_retry_index(conn)
+    _ensure_recovery_assignment_index(conn)
     conn.execute(
         "CREATE TABLE time_recoveries ("
         "operation_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, "
         "request_json TEXT NOT NULL, request_digest TEXT NOT NULL, "
         "result_json TEXT NOT NULL)"
     )
-    if preparation:
-        _initialize_preparation_schema(conn)
+    from ._maintenance import initialize as initialize_maintenance
+    initialize_maintenance(conn)
+    _initialize_preparation_schema(conn)
+    from ._action_results import initialize_action_results
+
+    initialize_action_results(conn)
+    ensure_attempt_lookup_indexes(conn)
 
 
-def _initialize_preparation_schema(
-    conn: sqlite3.Connection, *, legacy: bool = False
-) -> None:
+def _ensure_preparation_child_index(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS preparation_target_children "
+                 "ON preparation_operations(target_name, principal_id, child_admission_id)")
+
+
+def _initialize_preparation_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE preparation_operations ("
         "operation_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, "
-        + (
-            "kind TEXT NOT NULL, queue_item_id TEXT UNIQUE, "
-            if legacy
-            else "kind TEXT NOT NULL, queue_item_id TEXT, "
-        )
-        + "intent_digest TEXT NOT NULL, request_json TEXT NOT NULL, "
-        + (
-            "selected_json TEXT NOT NULL, target_name TEXT NOT NULL UNIQUE, "
-            if legacy
-            else "selected_json TEXT NOT NULL, target_name TEXT, "
-        )
-        + "child_name TEXT NOT NULL UNIQUE, child_admission_id TEXT, "
+        "kind TEXT NOT NULL, queue_item_id TEXT, "
+        "intent_digest TEXT NOT NULL, request_json TEXT NOT NULL, "
+        "selected_json TEXT NOT NULL, target_name TEXT, "
+        "child_name TEXT NOT NULL UNIQUE, child_admission_id TEXT, "
         "dispatch_claimed INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_claimed IN (0, 1)), "
         "state TEXT NOT NULL, result_code TEXT, result_json TEXT NOT NULL, "
-        "cancellation_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancellation_requested IN (0, 1)))"
+        "cancellation_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancellation_requested IN (0, 1)), "
+        "accepted_at TEXT)"
     )
-
     conn.execute(
         "CREATE TABLE preparation_cancellations ("
         "operation_id TEXT PRIMARY KEY, target_operation_id TEXT NOT NULL UNIQUE "
         "REFERENCES preparation_operations(operation_id), state TEXT NOT NULL, "
         "result_code TEXT, result_json TEXT NOT NULL)"
     )
+    _ensure_preparation_child_index(conn)
 
 
 def _validate_coordinator_schema(
-    conn: sqlite3.Connection, *, preparation: bool, legacy_preparation: bool = False
+    conn: sqlite3.Connection, *, version: int = _COORDINATOR_SCHEMA_VERSION,
 ) -> None:
     """Validate durable table/identity constraints against the initialization owner."""
 
@@ -4522,11 +4742,7 @@ def _validate_coordinator_schema(
 
     try:
         with sqlite3.connect(":memory:") as expected:
-            _initialize_coordinator_schema(
-                expected, preparation=preparation and not legacy_preparation
-            )
-            if legacy_preparation:
-                _initialize_preparation_schema(expected, legacy=True)
+            _initialize_coordinator_schema(expected, version=version)
             tables = tuple(
                 row[0]
                 for row in expected.execute(
@@ -4537,21 +4753,11 @@ def _validate_coordinator_schema(
                 raise QueueStorageError(
                     "coordinator control schema is incomplete or incompatible"
                 )
-        if (
-            not preparation
-            and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('preparation_operations', 'preparation_cancellations')"
-            ).fetchone()
-            is not None
-        ):
-            raise QueueStorageError(
-                "coordinator predecessor contains partial preparation state"
-            )
     except sqlite3.Error as exc:
         raise QueueStorageError("coordinator control schema is invalid") from exc
 
 
-def _open_root(path: Path, *, role: str, schema_version: int | None = None) -> str:
+def _open_root(path: Path, *, role: str, for_storage_upgrade: bool = False) -> str:
     _validate_private_directory(path)
     database = path / "control.sqlite"
     if not database.is_file():
@@ -4559,32 +4765,23 @@ def _open_root(path: Path, *, role: str, schema_version: int | None = None) -> s
     mode = stat.S_IMODE(database.stat().st_mode)
     if mode & 0o077:
         raise QueueStorageError(f"{role} root must be owner-permissioned")
-    with sqlite3.connect(database) as conn:
+    with inspect_sqlite_database(database) as conn:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         expected_version = (
-            schema_version
-            if schema_version is not None
-            else (
-                _COORDINATOR_SCHEMA_VERSION
-                if role == "coordinator"
-                else _AGENT_SCHEMA_VERSION
-            )
+            _COORDINATOR_SCHEMA_VERSION if role == "coordinator" else _AGENT_SCHEMA_VERSION
         )
-        if version != expected_version:
-            if role == "coordinator" and version in (12, 15):
-                raise QueueStorageError(
-                    f"coordinator schema {version} requires an offline upgrade with loom queue daemon-upgrade"
-                )
+        if role == "coordinator" and version == 19 and not for_storage_upgrade:
+            raise QueueStorageError(
+                "coordinator control schema 19 requires a stopped upgrade; "
+                "use loom queue storage-upgrade admissions --help"
+            )
+        if version != expected_version and not (for_storage_upgrade and role == "coordinator" and version == 19):
             raise QueueStorageError(
                 f"{role} daemon schema is unsupported; fresh roots are required"
             )
         validate_agent_session_schema(conn, coordinator=role == "coordinator")
         if role == "coordinator":
-            _validate_coordinator_schema(
-                conn,
-                preparation=version in (15, _COORDINATOR_SCHEMA_VERSION),
-                legacy_preparation=version == 15,
-            )
+            _validate_coordinator_schema(conn, version=version)
         values = {
             str(row[0]): str(row[1])
             for row in conn.execute("SELECT key, value FROM root_metadata")
@@ -4662,7 +4859,65 @@ def _acquire_lock(root: Path):  # type: ignore[no-untyped-def]
     return lock
 
 
-def _admission_from_row(row: sqlite3.Row) -> LocalDaemonAdmission:
+def _request_admission_cancellation(
+    conn: sqlite3.Connection, queue_item_id: str, *, principal_id: str,
+    repair_revision: int | None = None, request_operation_id: str | None = None,
+) -> LocalDaemonAdmission:
+    """One transaction owner for cancellation intent and shared-action demands."""
+    from ._action_results import detach_action_graph
+
+    row = conn.execute(
+        "SELECT * FROM managed_admissions WHERE queue_item_id = ?",
+        (queue_item_id,),
+    ).fetchone()
+    if row is None:
+        raise AdmissionNotFoundError("managed admission was not found")
+    admission = _admission_from_row(row)
+    repairing_cancelled = (
+        admission.state is LocalDaemonAdmissionState.CANCELLED
+        and repair_revision == admission.revision
+        and admission.cancellation_operation_id is None
+    )
+    if repair_revision is not None and not repairing_cancelled:
+        return admission
+    if not repairing_cancelled and admission.state in {
+        LocalDaemonAdmissionState.SUCCEEDED,
+        LocalDaemonAdmissionState.FAILED,
+        LocalDaemonAdmissionState.CANCELLED,
+    }:
+        return admission
+    if (
+        admission.cancellation_operation_id and admission.cancellation_principal_id
+        and admission.state in {LocalDaemonAdmissionState.CANCELLATION_REQUESTED, LocalDaemonAdmissionState.CANCELLING}
+    ):
+        # The intent and graph detachment committed together. Re-observing
+        # that intent preserves progress and its original principal/revision.
+        return admission
+    operation_id = admission.cancellation_operation_id or (
+        request_operation_id or f"authority-cancel-{uuid4()}"
+    )
+    write_status(
+        conn, "admission",
+        "UPDATE managed_admissions SET state = ?, "
+        "cancellation_operation_id = ?, "
+        "cancellation_principal_id = COALESCE("
+        "cancellation_principal_id, ?), blocked_reason = NULL, "
+        "revision = revision + 1 WHERE admission_id = ? AND "
+        "(state != ? OR cancellation_operation_id IS NULL OR "
+        "cancellation_principal_id IS NULL OR blocked_reason IS NOT NULL)",
+        (
+            LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
+            operation_id,
+            principal_id,
+            admission.admission_id,
+            LocalDaemonAdmissionState.CANCELLATION_REQUESTED.value,
+        ),
+    )
+    detach_action_graph(conn, admission.run_uri, operation_id)
+    return _admission_from_row(conn.execute("SELECT * FROM managed_admissions WHERE admission_id = ?", (admission.admission_id,)).fetchone())
+
+
+def _admission_from_row(row: sqlite3.Row | Mapping[str, Any]) -> LocalDaemonAdmission:
     return LocalDaemonAdmission(
         admission_id=str(row["admission_id"]),
         queue_item_id=str(row["queue_item_id"]),
@@ -4760,6 +5015,7 @@ def _agent_projection(
     *,
     coordinator_epoch: str | None,
     as_of: str,
+    include_capacity: bool,
 ) -> AgentProjection:
     pools = json.loads(str(row["pools_json"]))
     capabilities = json.loads(str(row["capabilities_json"]))
@@ -4768,39 +5024,38 @@ def _agent_projection(
     accepted = conn.execute(
         "SELECT value FROM daemon_metadata WHERE key = 'accepted_time_high_water'"
     ).fetchone()
-    parse_timestamp(as_of)
-    accepted_at = as_of if accepted is None else max(as_of, str(accepted["value"]))
-    offered = None
-    if (
-        accepted_at is not None
-        and coordinator_epoch is not None
-        and str(row["state"]) == "ACTIVE"
-        and str(row["coordinator_epoch"]) == coordinator_epoch
-    ):
-        offered = conn.execute(
-            "SELECT 1 FROM agent_offers WHERE session_id = ? "
-            "AND availability_revision = ? AND coordinator_epoch = ? "
-            "AND current = 1 AND expires_at >= ? LIMIT 1",
-            (
-                str(row["session_id"]),
-                str(row["availability_revision"]),
-                coordinator_epoch,
-                accepted_at,
-            ),
-        ).fetchone()
+    accepted_at = parse_timestamp(as_of)
+    if accepted is not None:
+        accepted_at = max(accepted_at, parse_timestamp(accepted["value"]))
     if not all(isinstance(item, str) and item for item in pools) or not all(
         isinstance(item, str) and item for item in capabilities
     ):
         raise QueueStorageError("agent session projection is invalid")
     latest = conn.execute(
-        "SELECT offer_id, offer_json, availability_revision FROM agent_offers WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
+        "SELECT offer_id, offer_json, accepted_at, expires_at, current FROM agent_offers "
+        "WHERE session_id = ? ORDER BY rowid DESC LIMIT 1",
         (str(row["session_id"]),),
     ).fetchone()
     statuses: tuple[ResourceAvailabilityStatus, ...] = ()
+    current = False
+    capacity = None
     if latest is not None:
-        statuses = AgentOffer.from_value(
-            json.loads(str(latest["offer_json"]))
-        ).resource_status
+        offer = AgentOffer.from_value(json.loads(latest["offer_json"]))
+        current = (
+            bool(latest["current"])
+            and row["state"] == "ACTIVE"
+            and offer.coordinator_epoch == row["coordinator_epoch"] == coordinator_epoch
+            and offer.availability_revision == row["availability_revision"]
+            and parse_timestamp(latest["expires_at"]) >= accepted_at
+        )
+        if current and include_capacity:
+            has_cpu = any(provider.descriptor.kind == "cpu" for provider in offer.provider_composition)
+            capacity = AgentOfferCapacity(
+                offer.cpu if has_cpu else None,
+                len(offer.gpu_atoms) if offer.gpu_devices else None,
+                latest["accepted_at"],
+            )
+        statuses = offer.resource_status
         renewal = conn.execute(
             "SELECT result_json FROM agent_offer_renewals WHERE session_id = ?",
             (str(row["session_id"]),),
@@ -4812,12 +5067,13 @@ def _agent_projection(
                 and "resource_status" in receipt
             ):
                 statuses = _resource_status_from_value(receipt["resource_status"])
-        if offered is None:
+        if not current:
             statuses = tuple(
                 replace(item, available=False, reason_code="observation_stale")
                 for item in statuses
             )
     return AgentProjection(
+        offered_capacity=capacity,
         resource_status=statuses,
         agent_id=str(row["agent_id"]),
         session_id=str(row["session_id"]),
@@ -4828,7 +5084,7 @@ def _agent_projection(
         coordinator_epoch=str(row["coordinator_epoch"]),
         pools=tuple(pools),
         capabilities=tuple(capabilities),
-        available=offered is not None,
+        available=current,
     )
 
 
@@ -4964,6 +5220,10 @@ def _scheduling_fingerprint(config: LocalDaemonConfig) -> str:
     if config.active_configuration_fingerprint is not None:
         return config.active_configuration_fingerprint
     payload = {
+        **({"slurm_admission": config.slurm_admission.to_dict()} if config.slurm_admission is not None else {}),
+        **({"slurm_terminal_recovery": config.slurm_terminal_recovery.to_dict()} if config.slurm_terminal_recovery is not None else {}),
+        **({"shared_roots": thaw_plain_data(config.shared_roots)} if config.shared_roots else {}),
+        **({"assignment_payload_root_id": config.assignment_payload_root_id} if config.assignment_payload_root_id is not None else {}),
         **(
             {"resident_preparation_staged_ready": True}
             if config.resident_preparation_staged_ready
@@ -4999,6 +5259,8 @@ def _scheduling_fingerprint(config: LocalDaemonConfig) -> str:
             }
         ),
         "remote_profiles": [item.to_dict() for item in config.remote_profiles],
+        **({"container_capabilities": [item.to_dict() for item in config.container_capabilities]}
+           if config.container_capabilities else {}),
         "slurm_profiles": [
             {
                 "profile_id": item.profile_id,
@@ -5068,3 +5330,48 @@ __all__ = [
     "TimeRecoveryReceipt",
     "TimeRecoveryRequest",
 ]
+
+
+def _validate_retired_coordinator_execution(previous, replacement):
+    """Share retirement execution constraints across live and stopped owners."""
+    if not set(replacement.coordinator_shared_roots) <= set(previous.coordinator_shared_roots):
+        raise QueueConflictError("coordinator retirement cannot add shared roots")
+    for name in ("remote_profiles",):
+        if any(value not in getattr(previous, name) for value in getattr(replacement, name)):
+            raise QueueConflictError("coordinator retirement cannot add or change execution identities")
+    from .submitted_execution import _validate_retired_capabilities
+    _validate_retired_capabilities(previous.container_capabilities, replacement.container_capabilities)
+    from .shared_execution import _readonly_root_relocations
+
+    _readonly_root_relocations(
+        {key: previous.coordinator_shared_roots[key] for key in replacement.coordinator_shared_roots},
+        replacement.coordinator_shared_roots,
+    )
+    old, new = previous.preparation_policy, replacement.preparation_policy
+    if new is None:
+        return
+    if old is None or any(old.source_roots.get(key) != value for key, value in new.source_roots.items()):
+        raise QueueConflictError("coordinator retirement cannot add or rebind preparation roots")
+    for key, profile in new.profiles.items():
+        previous = old.profiles.get(key)
+        comparable = profile
+        from ._preparation_policy import SubmittedPreparationProfile
+        if isinstance(profile, SubmittedPreparationProfile) and isinstance(previous, SubmittedPreparationProfile):
+            if profile.capability.policy_id != previous.capability.policy_id:
+                raise QueueConflictError("coordinator retirement cannot rebind preparation policy")
+            _validate_retired_capabilities((previous.capability,), (profile.capability,))
+            old_scope, new_scope = previous.shared_scope, profile.shared_scope
+            old_roots = cast(Mapping[str, PlainData], old_scope["roots"])
+            new_roots = cast(Mapping[str, PlainData], new_scope["roots"])
+            if (any(old_roots.get(alias) != value for alias, value in new_roots.items())
+                or {**new_scope, "roots": old_scope["roots"]} != old_scope):
+                raise QueueConflictError("coordinator retirement cannot expand preparation shared scope")
+            if not set(profile.image_roots) <= set(previous.image_roots):
+                raise QueueConflictError("coordinator retirement cannot add preparation image roots")
+            _readonly_root_relocations(
+                {alias: previous.image_roots[alias] for alias in profile.image_roots}, profile.image_roots)
+            comparable = replace(profile, capability=previous.capability,
+                                 shared_scope=previous.shared_scope, image_roots=previous.image_roots)
+        if (previous is None or not set(profile.allowed_source_roots) <= set(previous.allowed_source_roots)
+            or replace(comparable, allowed_source_roots=previous.allowed_source_roots) != previous):
+            raise QueueConflictError("coordinator retirement cannot add or change preparation execution")

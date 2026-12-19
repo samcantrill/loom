@@ -117,11 +117,9 @@ def build_inspect_run_result(
                 RunInspectionHttpClient(config.client).inspect_run(run_uri)
             )
         assert endpoint is not None
-        from loom.queue import LocalDaemonSocketClient
+        from loom.coordinator import CoordinatorClient
 
-        return decode_run_inspection_response(
-            LocalDaemonSocketClient(Path(endpoint)).inspect_run(run_uri)
-        )
+        return CoordinatorClient.from_unix_socket(Path(endpoint)).inspect_run(run_uri)
     except Exception as exc:
         raise CliError(
             "run inspection failed",
@@ -151,19 +149,9 @@ def _read_only_queue_repository(config_path: str | Path) -> object:
 
 
 def format_inspect_run_text(result: "RunInspectionResponse") -> str:
-    from loom.diagnostics.run_inspection import RunInspectionFailure
+    from loom.diagnostics.run_explanation import explain_run
 
-    if isinstance(result, RunInspectionFailure):
-        return f"inspection: {result.code.value}"
-    lines = [f"run: {result.run_uri}", f"summary: {result.summary}"]
-    if result.admission_id is not None:
-        lines.append(f"admission: {result.admission_id}")
-    if result.queue_item_id is not None:
-        lines.append(f"queue item: {result.queue_item_id}")
-    lines.extend(
-        f"{axis.name.value}: {axis.state} ({axis.availability})" for axis in result.axes
-    )
-    return "\n".join(lines)
+    return explain_run(result).format_text()
 
 
 __all__ = [

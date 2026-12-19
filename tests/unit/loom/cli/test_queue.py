@@ -135,6 +135,100 @@ def test_queue_role_check_uses_only_its_explicit_environment(
     assert not (tmp_path / "deployment").exists()
 
 
+def test_agent_init_failed_post_init_report_preserves_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.cli.errors import ExitCode
+    from loom.diagnostics.models import PreflightCheckStatus, PreflightGroup, PreflightResult
+    from loom.queue.resident_readiness import readiness_check
+
+    failure = readiness_check(
+        "filesystem.role_roots", PreflightGroup.FILESYSTEM, PreflightCheckStatus.FAIL,
+        "Execution root became unavailable after initialization.",
+        owner="role/workspace stores", consequence="Do not start.", repair="Repair access.",
+    )
+    monkeypatch.setattr("loom.queue.preflight.check_loaded_agent", lambda _service: PreflightResult((failure,), (PreflightGroup.FILESYSTEM,)))
+    config = _outbound_agent_service_config(tmp_path)
+    stdout = io.StringIO()
+    assert main(
+        ["queue", "agent-init", str(config), "--check-report", "--format", "json"],
+        stdout=stdout, stderr=io.StringIO(),
+    ) == ExitCode.CONFIG
+    result = json.loads(stdout.getvalue())
+    assert result["ok"] is False and result["result"]["check_report"]["status"] == "FAIL"
+    assert (tmp_path / "remote-agent/control.sqlite").is_file()
+    assert main(
+        ["queue", "agent-init", str(config), "--check-report", "--format", "json"],
+        stdout=io.StringIO(), stderr=io.StringIO(),
+    ) != 0  # No retry silently recreates the failed candidate.
+
+
+@pytest.mark.parametrize("retained_resident", [False, True])
+def test_slurm_only_preflight_distinguishes_absent_and_retained_supervisor(
+    tmp_path: Path, retained_resident: bool,
+) -> None:
+    config = _outbound_agent_service_config(tmp_path)
+    if retained_resident:
+        assert main(
+            ["queue", "agent-init", str(config), "--format", "json"],
+            stdout=io.StringIO(), stderr=io.StringIO(),
+        ) == 0
+        assert (tmp_path / "remote-agent/supervisor").is_dir()
+    payload = json.loads(config.read_text())
+    payload["resident_profiles"] = []
+    payload["registration"]["capabilities"] = ["slurm-agent-jobs-v1"]
+    payload["slurm_profiles"] = [{
+        "profile_id": "batch",
+        "partition": "cpu",
+        "max_outstanding": 2,
+        "runner": {"_target_": "loom.pipeline.executors.slurm.FakeSlurmCommandRunner"},
+        "command_adapter_fingerprint": "fake-slurm-v1",
+        "bootstrap_principal_id": "batch-principal",
+        "credential_reference": "batch-credential",
+        "coordinator_endpoint": "https://localhost:8443",
+        "project_fingerprint": "project-1",
+        "environment_fingerprint": "environment-1",
+        "executor_fingerprint": "executor-1",
+        "job_private_file_provider": {
+            "_target_": "loom.pipeline.executors.slurm.trusted_user.SlurmUserPrivateFileProvider",
+            "root": str(tmp_path / "credentials"),
+            "descriptor": "trusted-test-v1",
+        },
+    }]
+    config.write_text(json.dumps(payload))
+    stdout, stderr = io.StringIO(), io.StringIO()
+    if retained_resident:
+        assert main(
+            ["queue", "agent-check", str(config), "--format", "json"],
+            stdout=stdout, stderr=stderr,
+        ) == 3
+        report = json.loads(stdout.getvalue())
+        binding = next(
+            check for check in report["result"]["checks"]
+            if check["check_id"] == "execution.retained_binding"
+        )
+        assert binding["status"] == "FAIL"
+        return
+    result = main(
+        ["queue", "agent-init", str(config), "--check-report", "--format", "json"],
+        stdout=stdout, stderr=stderr,
+    )
+    assert result == 0, (stdout.getvalue(), stderr.getvalue())
+    report = json.loads(stdout.getvalue())
+    assert report["ok"] is True
+    assert report["result"]["check_report"]["status"] != "FAIL"
+    root = tmp_path / "remote-agent"
+    assert (root / "slurm.sqlite").is_file()
+    assert not (root / "supervisor").exists()
+    retained_binding = (root / "role-binding.json").read_bytes()
+    stdout, stderr = io.StringIO(), io.StringIO()
+    assert main(
+        ["queue", "agent-check", str(config), "--format", "json"],
+        stdout=stdout, stderr=stderr,
+    ) == 0, (stdout.getvalue(), stderr.getvalue())
+    assert json.loads(stdout.getvalue())["ok"] is True
+    assert (root / "role-binding.json").read_bytes() == retained_binding
+    assert not (root / "supervisor").exists()
+
+
 def test_queue_daemon_profile_flags_are_a_complete_hard_cut(tmp_path: Path) -> None:
     result = main(
         [
@@ -154,18 +248,39 @@ def test_queue_daemon_profile_flags_are_a_complete_hard_cut(tmp_path: Path) -> N
     assert result == 2
 
 
-def test_queue_agent_init_uses_one_protected_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("check_report", [False, True])
+def test_queue_agent_init_uses_one_protected_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check_report: bool) -> None:
+    from loom.queue import deployment
+
+    original = deployment.qualified_resident_profile
+    qualifications = []
+
+    def qualify(*args, **kwargs):
+        qualifications.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(deployment, "qualified_resident_profile", qualify)
     config = _outbound_agent_service_config(tmp_path)
     stdout = io.StringIO()
 
     result = main(
-        ["queue", "agent-init", str(config), "--format", "json"],
+        ["queue", "agent-init", str(config), "--format", "json", *(["--check-report"] if check_report else [])],
         stdout=stdout,
         stderr=io.StringIO(),
     )
 
     assert result == 0
-    assert json.loads(stdout.getvalue())["result"]["operation"] == "agent-initialize"
+    result_payload = json.loads(stdout.getvalue())["result"]
+    assert result_payload["operation"] == "agent-initialize"
+    assert qualifications == [True]
+    if check_report:
+        checks = {item["check_id"]: item for item in result_payload["check_report"]["checks"]}
+        assert checks["execution.retained_binding"]["status"] == "PASS"
+        assert checks["resources.gpu_compute"]["status"] == "SKIP"
+        assert checks["filesystem.io"]["status"] == "SKIP"
+        assert result_payload["check_report"]["status"] != "FAIL"
+    else:
+        assert "check_report" not in result_payload
     assert (tmp_path / "remote-agent/control.sqlite").is_file()
     assert (tmp_path / "remote-agent/role-binding.json").is_file()
     from loom.queue.agent_session_transport import LocalDaemonAgentHttpClient
@@ -450,7 +565,8 @@ def test_queue_agent_reload_waits_for_rejected_receipt_and_exits_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from loom.cli import queue as queue_cli
-    from loom.queue import AgentControl, LocalDaemonSocketClient
+    from loom.queue import AgentControl
+    from loom.coordinator import CoordinatorOperatorClient
 
     responses: Iterator[Mapping[str, object]] = iter(
         (
@@ -469,12 +585,12 @@ def test_queue_agent_reload_waits_for_rejected_receipt_and_exits_nonzero(
     seen: list[AgentControl] = []
 
     def control_agent(
-        _client: LocalDaemonSocketClient, control: AgentControl
+        _client: CoordinatorOperatorClient, control: AgentControl
     ) -> Mapping[str, object]:
         seen.append(control)
         return next(responses)
 
-    monkeypatch.setattr(LocalDaemonSocketClient, "control_agent", control_agent)
+    monkeypatch.setattr(CoordinatorOperatorClient, "control_agent", control_agent)
     monkeypatch.setattr(queue_cli, "_AGENT_RELOAD_RECEIPT_POLL_SECONDS", 0.0)
     stdout = io.StringIO()
 
@@ -509,10 +625,10 @@ def test_queue_agent_reload_timeout_while_applying_exits_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from loom.cli import queue as queue_cli
-    from loom.queue import LocalDaemonSocketClient
+    from loom.coordinator import CoordinatorOperatorClient
 
     monkeypatch.setattr(
-        LocalDaemonSocketClient,
+        CoordinatorOperatorClient,
         "control_agent",
         lambda *_args, **_kwargs: {
             "operation_id": "reload-agent-applying",
@@ -547,12 +663,13 @@ def test_queue_agent_reload_timeout_while_applying_exits_nonzero(
 def test_queue_scheduling_reload_rejection_exits_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loom.queue import CoordinatorSchedulingReload, LocalDaemonSocketClient
+    from loom.queue import CoordinatorSchedulingReload
+    from loom.coordinator import CoordinatorOperatorClient
 
     seen: list[CoordinatorSchedulingReload] = []
 
     def reload_scheduling(
-        _client: LocalDaemonSocketClient,
+        _client: CoordinatorOperatorClient,
         request: CoordinatorSchedulingReload,
     ) -> Mapping[str, object]:
         seen.append(request)
@@ -563,7 +680,7 @@ def test_queue_scheduling_reload_rejection_exits_nonzero(
             "scheduling_epoch": request.expected_scheduling_epoch,
         }
 
-    monkeypatch.setattr(LocalDaemonSocketClient, "reload_scheduling", reload_scheduling)
+    monkeypatch.setattr(CoordinatorOperatorClient, "reload_scheduling", reload_scheduling)
     stdout = io.StringIO()
 
     exit_code = main(
@@ -591,10 +708,10 @@ def test_queue_scheduling_reload_rejection_exits_nonzero(
 def test_queue_scheduling_reload_applying_exits_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loom.queue import LocalDaemonSocketClient
+    from loom.coordinator import CoordinatorOperatorClient
 
     monkeypatch.setattr(
-        LocalDaemonSocketClient,
+        CoordinatorOperatorClient,
         "reload_scheduling",
         lambda *_args, **_kwargs: {
             "operation_id": "reload-scheduling-applying",
@@ -926,3 +1043,39 @@ def test_native_run_cli_keeps_request_ids_and_returns_cancel_control(
         assert json.loads(stdout.getvalue())["result"]["operation_id"] == expected
         assert stderr.getvalue() == ""
     assert calls == [request, "run-original"]
+
+
+def test_queue_agent_recover_reboot_is_local_idempotent_and_does_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loom.queue._agent_process_supervisor import _endpoint_for_root
+
+    observed = {"host": "enrolled-host", "boot": "before"}
+    monkeypatch.setattr(
+        "loom.queue._agent_process_supervisor._host_boot_evidence",
+        lambda: dict(observed),
+    )
+    config = _outbound_agent_service_config(tmp_path)
+    assert main(["queue", "agent-init", str(config)], stdout=io.StringIO(), stderr=io.StringIO()) == 0
+    root = tmp_path / "remote-agent"
+    endpoint = _endpoint_for_root(root / "supervisor")
+    assert not endpoint.exists()
+
+    def recover(operation: str):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = main(
+            ["queue", "agent-recover-reboot", str(config), "--operation-id", operation, "--format", "json"],
+            stdout=stdout, stderr=stderr,
+        )
+        assert code == 0, stderr.getvalue()
+        return json.loads(stdout.getvalue())["result"]
+
+    blocked = recover("same-boot")
+    assert blocked["state"] == "blocked"
+    assert blocked["reason"] == "kernel_boot_unchanged"
+    observed["boot"] = "after"
+    contained = recover("after-reboot")
+    assert contained["state"] == "contained"
+    assert recover("after-reboot") == contained
+    assert not endpoint.exists()
+    assert (root / "journal.sqlite").is_file()

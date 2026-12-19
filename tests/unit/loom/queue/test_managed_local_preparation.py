@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from loom.serialization.configuration import read_configuration_json
 import multiprocessing
 from multiprocessing.connection import Connection
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 from unittest.mock import patch
+from typing import Any, cast
 
 import pytest
 
@@ -228,7 +230,7 @@ def test_checked_stateful_recipe_is_published_and_replayed_without_recomposition
     }
     snapshot = store.read_config_snapshot(receipt.run_uri, "resolved")
     assert snapshot is not None
-    resolved = json.loads(snapshot)
+    resolved = cast(dict[str, Any], read_configuration_json(snapshot))
     assert resolved["pipeline"]["stages"][0]["config"] == {"value": 41}
     run_dir = store.local_run_dir(receipt.run_uri)
     before = {
@@ -452,7 +454,7 @@ def test_composed_preparation_uses_trusted_inputs_without_a_local_agent(
     }
     resolved_snapshot = store.read_config_snapshot(receipt.run_uri, "resolved")
     assert resolved_snapshot is not None
-    assert json.loads(resolved_snapshot)["pipeline"]["stages"][0]["config"]["value"] == 42
+    assert cast(dict[str, Any], read_configuration_json(resolved_snapshot))["pipeline"]["stages"][0]["config"]["value"] == 42
     assert (
         prepare_managed_run(
             service,
@@ -751,3 +753,275 @@ class ReplayCpuPlanner(CpuResourcePlanner):
 
 class ProduceStage:
     pass
+
+
+def test_separate_embedded_authority_replay_never_recreates_lost_database(tmp_path: Path) -> None:
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    root = tmp_path / "local-authority"
+    root.mkdir(mode=0o700)
+    payload = json.loads(coordinator.read_text())
+    payload["authority"]["state_root"] = str(root)
+    coordinator.write_text(json.dumps(payload))
+    prepared = prepare_managed_local_run(coordinator, pipeline, "separate")
+    assert prepare_managed_local_run(coordinator, pipeline, "separate") == prepared
+    assert not list((tmp_path / "runs").rglob("authority.sqlite*"))
+    database = next(root.rglob("authority.sqlite3"))
+    database.unlink()
+    with pytest.raises(QueueConflictError, match="partial, corrupt, or changed"):
+        prepare_managed_local_run(coordinator, pipeline, "separate")
+    assert not database.exists()
+
+
+def test_configuration_reference_replay_preserves_all_files_and_authorship(
+    tmp_path: Path,
+) -> None:
+    from loom.queue.local_daemon_runtime import load_managed_local_runtime_record
+
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    composed = compose_config(pipeline)
+    receipt = prepare_managed_local_run(coordinator, pipeline, "configuration")
+    store = LocalRunStore(tmp_path / "runs")
+    root = store.local_run_dir(receipt.run_uri)
+    raw = json.loads((root / "run.json").read_text())["metadata"]["config_provenance"]
+    assert "metadata" not in raw
+    assert "metadata_ref" in raw
+    record = load_managed_local_runtime_record(store, receipt.run_uri)
+    assert record["schema_version"] == 7
+    assert record["composition_manifest_ref"] == raw["metadata_ref"]
+    before = _run_files(root)
+    assert prepare_managed_local_run(coordinator, pipeline, "configuration") == receipt
+    assert store.read_composition_manifest(receipt.run_uri) == composed.manifest.to_dict()
+    assert store.read_run_user_metadata(receipt.run_uri)["config_provenance"] == composed.provenance.to_dict()
+    assert _run_files(root) == before
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6, True, 7.0, "7", 9])
+def test_retired_runtime_intent_refuses_without_repair(tmp_path: Path, version) -> None:
+    from loom.queue.local_daemon_runtime import load_managed_local_runtime_record
+
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    receipt = prepare_managed_local_run(coordinator, pipeline, "retired-intent")
+    store = LocalRunStore(tmp_path / "runs")
+    root = store.local_run_dir(receipt.run_uri)
+    path = root / "config/managed_local_runtime.json"
+    record = json.loads(path.read_text())
+    record["schema_version"] = version
+    path.write_text(json.dumps(record))
+    before = _run_files(root)
+    with pytest.raises(QueueServiceError, match="runtime record schema is unsupported"):
+        load_managed_local_runtime_record(store, receipt.run_uri)
+    with pytest.raises(QueueConflictError, match="partial, corrupt, or changed"):
+        prepare_managed_local_run(coordinator, pipeline, "retired-intent")
+    assert _run_files(root) == before
+
+
+@pytest.mark.parametrize("damage", ["missing", "altered", "rebound"])
+def test_protected_intent_rejects_changed_composition_before_admission(
+    tmp_path: Path, damage: str,
+) -> None:
+    import hashlib
+    from loom.queue.local_daemon_runtime import load_managed_local_runtime_record
+
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    receipt = prepare_managed_local_run(coordinator, pipeline, "configuration")
+    store = LocalRunStore(tmp_path / "runs")
+    root = store.local_run_dir(receipt.run_uri)
+    target = root / "config/composition_manifest.json"
+    if damage == "missing":
+        target.unlink()
+    else:
+        target.write_text(target.read_text().replace('"source_load"', '"changed"'))
+        if damage == "rebound":
+            path = root / "run.json"
+            document = json.loads(path.read_text())
+            document["metadata"]["config_provenance"]["metadata_ref"]["checksum"] = (
+                "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+            )
+            path.write_text(json.dumps(document))
+            assert store.read_composition_manifest(receipt.run_uri) is not None
+    before = _run_files(root)
+    with pytest.raises(QueueServiceError, match="composition reference"):
+        load_managed_local_runtime_record(store, receipt.run_uri)
+    with pytest.raises(QueueConflictError, match="conflicts"):
+        prepare_managed_local_run(coordinator, pipeline, "configuration")
+    assert _run_files(root) == before
+
+
+def test_referenced_authorship_keeps_secrets_out_of_display_and_offline_evidence(tmp_path: Path) -> None:
+    from loom.pipeline.offline_evidence import collect_offline_evidence_manifest
+
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    config = json.loads(pipeline.read_text())
+    config["api_token"] = "private-fixture-value"
+    pipeline.write_text(json.dumps(config))
+    receipt = prepare_managed_local_run(coordinator, pipeline, "redacted")
+    store = LocalRunStore(tmp_path / "runs")
+    root = store.local_run_dir(receipt.run_uri)
+    assert (root / "config/managed_local_runtime.json").stat().st_mode & 0o777 == 0o600
+    assert "private-fixture-value" in (store.read_config_snapshot(receipt.run_uri, "resolved") or "")
+    safe = {
+        "metadata": store.read_run_user_metadata(receipt.run_uri),
+        "composition": store.read_composition_manifest(receipt.run_uri),
+        "runtime": store.read_runtime_metadata(receipt.run_uri),
+        "offline": collect_offline_evidence_manifest(store, receipt.run_uri).to_dict(),
+    }
+    assert "private-fixture-value" not in json.dumps(safe)
+    assert "***REDACTED***" in json.dumps(safe)
+    assert "composition_manifest_ref" not in (store.read_runtime_metadata(receipt.run_uri) or {})
+
+
+def test_unlimited_runtime_intent_is_versioned_and_replayed_exactly(tmp_path: Path) -> None:
+    from loom.queue.local_daemon_runtime import load_managed_local_runtime_record
+
+    coordinator = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    config = json.loads(pipeline.read_text())
+    config["runtime"]["execution"] = {"settings": {"max_parallel_stages": None}}
+    pipeline.write_text(json.dumps(config))
+    receipt = prepare_managed_local_run(coordinator, pipeline, "unlimited")
+    store = LocalRunStore(tmp_path / "runs")
+    record = load_managed_local_runtime_record(store, receipt.run_uri)
+    assert record["schema_version"] == 8
+    assert record["max_parallel_stages"] is None
+    before = _run_files(store.local_run_dir(receipt.run_uri))
+    assert prepare_managed_local_run(coordinator, pipeline, "unlimited") == receipt
+    assert _run_files(store.local_run_dir(receipt.run_uri)) == before
+
+
+@pytest.mark.parametrize('document', [
+    'run.json', 'plan.json', 'prepared_run.json', 'config/resolved.yaml',
+    'config/managed_local_runtime.json', 'config/composition_manifest.json',
+])
+def test_cached_intent_checks_document_bytes_not_timestamps(tmp_path, monkeypatch, document):
+    import os
+    from loom.queue import local_daemon_execution as execution
+    from loom.queue._intent_cache import ManagedIntentCache
+
+    path = _coordinator_config(tmp_path)
+    receipt = prepare_managed_local_run(path, _pipeline_config(tmp_path), 'cached')
+    config = load_coordinator_service_config(path).daemon
+    cache = ManagedIntentCache()
+    original = execution.load_managed_local_intent
+    calls = []
+
+    def load(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(execution, 'load_managed_local_intent', load)
+    first = cache.load(config, receipt.run_uri, None)
+    assert cache.load(config, receipt.run_uri, None) is first
+    assert len(calls) == 1
+    target = LocalRunStore(config.run_store_root).local_run_dir(receipt.run_uri) / document
+    existed = target.exists()
+    if existed:
+        previous, stat = target.read_bytes(), target.stat()
+        assert b'\n' in previous
+        # Same length and restored mtime: only content can detect this change.
+        target.write_bytes(previous.replace(b'\n', b' ', 1))
+        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    else:
+        target.write_bytes(b'{}')
+    if not existed:
+        from loom.pipeline.stores.errors import CorruptStoreDocumentError
+
+        with pytest.raises(CorruptStoreDocumentError, match='Malformed prepared-run document'):
+            cache.load(config, receipt.run_uri, None)
+    elif document in {'config/resolved.yaml', 'config/composition_manifest.json'}:
+        with pytest.raises(QueueServiceError, match='snapshot|composition reference'):
+            cache.load(config, receipt.run_uri, None)
+    else:
+        cache.load(config, receipt.run_uri, None)
+    assert len(calls) == 2
+
+
+def test_cached_intent_rechecks_current_local_binding(tmp_path):
+    from loom.queue._intent_cache import ManagedIntentCache
+
+    path = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    data = json.loads(pipeline.read_text())
+    data['pipeline']['stages'][0]['placement'] = {'target': 'local-machine'}
+    pipeline.write_text(json.dumps(data))
+    receipt = prepare_managed_local_run(path, pipeline, 'cached')
+    config = load_coordinator_service_config(path).daemon
+    cache = ManagedIntentCache()
+    cache.load(config, receipt.run_uri, None)
+    with pytest.raises(QueueServiceError):
+        cache.load(replace(config, machine_id='different-machine'), receipt.run_uri, None)
+
+
+def test_cached_intent_eviction_revalidates_and_restart_has_no_cached_authority(tmp_path, monkeypatch):
+    from loom.queue import local_daemon_execution as execution
+    from loom.queue._intent_cache import ManagedIntentCache
+
+    path = _coordinator_config(tmp_path)
+    pipeline = _pipeline_config(tmp_path)
+    a = prepare_managed_local_run(path, pipeline, 'cached-a')
+    b = prepare_managed_local_run(path, pipeline, 'cached-b')
+    config = load_coordinator_service_config(path).daemon
+    original = execution.load_managed_local_intent
+    calls = []
+
+    def load(*args, **kwargs):
+        calls.append(args[1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(execution, 'load_managed_local_intent', load)
+    cache = ManagedIntentCache(max_entries=1)
+    for uri in (a.run_uri, b.run_uri, a.run_uri):
+        cache.load(config, uri, None)
+    ManagedIntentCache().load(config, a.run_uri, None)
+    assert calls == [a.run_uri, b.run_uri, a.run_uri, a.run_uri]
+
+
+def test_cached_intent_rejects_change_during_initial_load(tmp_path, monkeypatch):
+    from loom.queue import local_daemon_execution as execution
+    from loom.queue._intent_cache import ManagedIntentCache
+
+    path = _coordinator_config(tmp_path)
+    receipt = prepare_managed_local_run(path, _pipeline_config(tmp_path), 'cached')
+    config = load_coordinator_service_config(path).daemon
+    original = execution.load_managed_local_intent
+    target = LocalRunStore(config.run_store_root).local_config_path(receipt.run_uri, 'resolved')
+
+    def load(*args, **kwargs):
+        result = original(*args, **kwargs)
+        target.write_bytes(target.read_bytes() + b'\n')
+        return result
+
+    monkeypatch.setattr(execution, 'load_managed_local_intent', load)
+    with pytest.raises(QueueConflictError, match='changed while loading'):
+        ManagedIntentCache().load(config, receipt.run_uri, None)
+
+
+def test_cached_intent_serializes_concurrent_loads_and_bounds_source_bytes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from loom.queue import local_daemon_execution as execution
+    from loom.queue._intent_cache import ManagedIntentCache
+
+    path = _coordinator_config(tmp_path)
+    receipt = prepare_managed_local_run(path, _pipeline_config(tmp_path), 'cached')
+    config = load_coordinator_service_config(path).daemon
+    original = execution.load_managed_local_intent
+    calls = []
+
+    def load(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(execution, 'load_managed_local_intent', load)
+    cache = ManagedIntentCache()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(cache.load, config, receipt.run_uri, None) for _ in range(2)]
+        first, second = [future.result(timeout=10) for future in futures]
+    assert first is second and len(calls) == 1
+    bounded = ManagedIntentCache(max_source_bytes=0)
+    bounded.load(config, receipt.run_uri, None)
+    bounded.load(config, receipt.run_uri, None)
+    assert len(calls) == 3

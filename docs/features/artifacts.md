@@ -4,6 +4,11 @@
 
 Artifacts are the persistent outputs that connect `loom` pipeline stages.
 
+See [published output selection](output-selection.md) for authorized native
+current/history discovery and exact producer locators without reading payloads.
+See [artifact access](artifact-access.md) for complete authorized file retrieval,
+bounded previews, client destinations, and composed discovery workflows.
+
 `loom.artifacts` should define `ArtifactRef`, a serializable handle to a produced
 pipeline output. `loom.pipeline.stores.artifact_store` should define the storage
 interface used to save, register, load, locate, and validate artifacts.
@@ -31,6 +36,15 @@ The design should keep artifact metadata generic. `loom` should know that an
 artifact has a URI, type label, optional codec, checksum, producer, and metadata.
 It should not know what a checkpoint, metrics file, video, report, model, or
 dataset-specific object means.
+
+Remote result publication preserves finite floating-point values in artifact
+metadata, including nested plain-data values. Artifact metadata collections
+(such as output field inventories) are bounded by the full 65,536-byte agent
+message limit, rather than the 64-entry control collection limit. Existing depth
+and key limits remain; non-finite values are rejected. Executor metadata and
+protocol control collections retain their existing limits.
+This does not permit floating-point values in protocol control fields such as
+transfer sizes or authorization revisions.
 
 ### 1.1 Alignment With `loom.md`
 
@@ -1610,3 +1624,51 @@ forcing all artifacts through generic serialization
 
 This keeps artifact passing explicit and reproducible while leaving concrete
 artifact semantics in project code.
+
+
+## Native shared publication references
+
+Resident shared execution can retain one immutable regular-member closure on a
+qualified shared filesystem. Native artifact metadata carries a versioned
+root-relative publication binding and receipt digest. `LocalArtifactStore`
+verifies the complete closure, including companions and nested catalogs, when
+loading, validating, or returning the local path of such a reference.
+
+For a retained reference whose file URI belongs to another host, construct
+`LocalArtifactStore(local_root, shared_roots=protected_bindings)`. The immutable
+reference remains unchanged; the store resolves its logical root under the
+consumer's mapping before opening files. This supports candidate and checkpoint
+verification using the same binding as ordinary downstream stage inputs.
+
+Metadata within a native shared-publication binding may contain `path` fields
+that name normalized relative publication members, including nested diagnostic
+or catalog selectors. These references survive output transport and downstream
+input fingerprints. They do not identify host locations or grant filesystem
+access: the consuming contract must resolve them against the admitted publication
+inventory. Absolute paths, traversal, URLs and backslashes remain rejected, as
+do path-bearing metadata on ordinary relay artifacts. Semantic configuration
+outside a shared-publication binding retains its existing path restrictions.
+
+[Shared artifact publication](agent-preparation.md#shared-artifact-publication)
+owns the protected configuration, finite budgets, native fencing, atomic
+publication, container mount scope and conservative retention policy.
+# Inspecting an artifact inventory
+
+`LocalArtifactStore.inspect(ref)` returns an `ArtifactInspection` containing the
+publication root, relative primary path, declared members and optional publication
+receipt. Shared receipt identity/checksum and operator budgets are verified without
+opening payload members. Local artifacts retain their native checksum and stat size.
+This supports read-only viewers: listing a checkpoint must not hash every file in
+the publication. The returned inventory describes declarations, not current payload
+integrity. A consumer must securely open selected members and verify the recorded
+size/digest before publishing a completed download. It must not treat an inspection
+as authority to execute, reuse or resume outputs.
+
+`local_path`, `validate`, native loading and recovery retain full publication
+verification. `shared_artifacts.inspect_receipt` is the metadata-only counterpart
+of `read_receipt`; neither creates another catalog or a persistent cache.
+
+The focused inventory change was checked with the shared/local artifact store
+tests (42 passed), selected Ruff checks and Pyright (no errors). The regression
+asserts inspection opens only the receipt and full validation still rejects a
+changed companion. Consumers must additionally test selected download integrity.

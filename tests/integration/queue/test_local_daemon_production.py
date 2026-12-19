@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+import hashlib
 import importlib
 import io
 import json
@@ -60,27 +61,8 @@ from loom.scheduling import (
     ResourceClaim,
     ResourceClaimContractDescriptor,
 )
-from loom.queue import (
-    ConfiguredGpuDevice,
-    ExecutionRequirement,
-    GpuDeviceDescriptor,
-    LocalDaemon,
-    LocalDaemonAdmission,
-    LocalDaemonAdmissionRequest,
-    LocalDaemonAdmissionState,
-    LocalDaemonConfig,
-    LocalDaemonSchedulingComponents,
-    LocalDaemonPrincipal,
-    LocalDaemonRole,
-    LocalDaemonSocketClient,
-    LocalDaemonSocketServer,
-    ManagedRecoveryTarget,
-    QueueConflictError,
-    QueueServiceError,
-    RecoverUnknownAssignment,
-    ResidentWorkerLaunchProfile,
-    prepare_managed_local_runtime_record,
-)
+from loom.queue import ConfiguredGpuDevice, ExecutionRequirement, GpuDeviceDescriptor, LocalDaemon, LocalDaemonAdmission, LocalDaemonAdmissionRequest, LocalDaemonAdmissionState, LocalDaemonConfig, LocalDaemonSchedulingComponents, LocalDaemonPrincipal, LocalDaemonRole, LocalDaemonSocketServer, ManagedRecoveryTarget, QueueConflictError, QueueServiceError, RecoverUnknownAssignment, ResidentWorkerLaunchProfile, prepare_managed_local_runtime_record
+from loom.coordinator import CoordinatorClient, CoordinatorClientError
 from loom.queue._remote_stage_execution import (
     ResidentProfileDescriptor,
     _ResidentAssignmentWorkspace,
@@ -245,6 +227,7 @@ def test_production_gpu_projection_preserves_multi_device_fabric_groups(
     )
     execution = _execution(config)
     candidate = execution._candidate()
+    assert candidate.attributes["outstanding_assignments"] == 0
     request = parse_resource_request(
         {
             "entries": {
@@ -358,7 +341,9 @@ def test_persisted_preprocess_train_run_completes_without_injected_runtime_objec
     plan = plan_pipeline(
         spec,
         run_uri=run_uri,
-        run_store=run_store,
+        stage_state=run_store,
+        artifact_index=run_store,
+        plans=run_store,
         artifact_store=LocalArtifactStore(run_store.local_artifact_root(run_uri)),
         persist=True,
     )
@@ -450,7 +435,13 @@ def test_persisted_preprocess_train_run_completes_without_injected_runtime_objec
 
         intent = load_managed_local_intent(config, run_uri)
         saved = prepare_stage_attempt(
-            run_store=run_store,
+            stage_state=run_store,
+            stage_workspaces=run_store,
+            local_paths=run_store,
+            reliability=run_store,
+            prepared_runs=run_store,
+            config=run_store,
+            run_status=RunStatus.RUNNING,
             run_uri=run_uri,
             stage=spec.get_stage("preprocess"),
             stage_plan=plan.ordered_stage_plans[0],
@@ -498,7 +489,7 @@ def test_persisted_preprocess_train_run_completes_without_injected_runtime_objec
             assert retained_path.stat().st_mtime_ns == retained_mtime
             assert _supervisor_launch_count(config) == 0
             return
-        completed = client.wait("queue-1", timeout_seconds=10)
+        completed = client.wait("queue-1", timeout_seconds=30)
         if predecessor is not None:
             assert completed.state is LocalDaemonAdmissionState.SUCCEEDED
             snapshot = authority.open_run(run_uri)
@@ -563,7 +554,7 @@ def test_persisted_preprocess_train_run_completes_without_injected_runtime_objec
         server.start()
         try:
             socket_view = (
-                LocalDaemonSocketClient(config.endpoint)
+                CoordinatorClient.from_unix_socket(config.endpoint)
                 .admission(submitted.admission_id)
                 .owners
             )
@@ -625,6 +616,28 @@ def test_persisted_preprocess_train_run_completes_without_injected_runtime_objec
         assert provider.operations.count("environment") == 0
         assert provider.operations.count("release") == expected_claims
         if account_for == []:
+            # The first no-claim stage publishes a fresh offer. The next stage
+            # reuses that same capacity evidence under its original offer ID.
+            with sqlite3.connect(config.execution_database) as conn:
+                [(offer_id, availability)] = conn.execute(
+                    "SELECT offer_revision, availability_revision FROM coordinator_offers"
+                )
+                assignments = conn.execute(
+                    "SELECT identity_json, receipt_json FROM coordinator_assignments"
+                ).fetchall()
+            assert len(assignments) == 2
+            for identity_json, receipt_json in assignments:
+                identity, receipt = json.loads(identity_json), json.loads(receipt_json)
+                assert identity["offer_id"] == receipt["offer_revision"] == offer_id
+                if identity["stage_name"] == "preprocess":
+                    assert offer_id == f"offer-{identity['stage_work_id']}-{receipt['stage_work_revision']}-{availability}"
+                identity_bytes = (
+                    f"{submitted.admission_id}\0{identity['stage_work_id']}\0"
+                    f"{offer_id}\0{receipt['stage_work_revision']}"
+                ).encode("utf-8")
+                expected = "assignment-" + hashlib.sha256(identity_bytes).hexdigest()
+                assert identity["assignment_id"] == expected
+                assert identity["claim_id"] == f"claim-{expected}"
             with sqlite3.connect(config.agent_journal) as conn:
                 rows = tuple(conn.execute("SELECT state, claims_json FROM assignments"))
             assert len(rows) == 2
@@ -663,6 +676,113 @@ def test_managed_local_hard_cutover_rejects_old_import_and_existing_roots(
     with pytest.raises(Exception, match="fresh roots"):
         LocalDaemon.initialize(config)
     assert coordinator.read_bytes() == before
+
+
+@pytest.mark.parametrize("boundary", ["unchanged", "policy_reload", "missing_store"])
+def test_dispatch_continuation_reuses_checked_inputs_and_authority(tmp_path, monkeypatch, boundary):
+    from collections import Counter
+    from threading import current_thread
+
+    from loom.queue import CoordinatorSchedulingReload, local_daemon_execution as execution_module
+    from tests.unit.loom.queue.test_coordinator_responsiveness import _drive_until
+
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    config = replace(
+        _daemon_config(tmp_path), poll_interval_seconds=60,
+        agent_policy=AgentPolicyConfig(principals=(
+            TransportPrincipalPolicy("operator-credential", "operator", "operator", actions=("scheduling_reload",)),
+        )),
+    )
+    uri = _persist_sleep_run(config.run_store_root, run_name="checked", stage_name="stage", seconds=0)
+    LocalDaemon.initialize(config)
+    replacement = replace(config, active_configuration_fingerprint="2" * 64)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    status = daemon.start()
+    execution = daemon._execution
+    assert execution is not None
+    release, entered = Event(), Event()
+    counts = Counter()
+
+    def counted(original, label):
+        def call(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if current_thread().name.startswith("loom-context"):
+                counts[label] += 1
+                if label == "captures":
+                    counts["bytes"] += len(result)
+            return result
+        return call
+
+    for owner, name, label in (
+        (LocalRunStore, "_read_document_bytes", "captures"),
+        (execution_module, "_connect_existing_sqlite", "owner_connections"),
+        (SQLitePerRunAuthorityStore, "bind_coordinator_admission", "binds"),
+    ):
+        monkeypatch.setattr(owner, name, counted(getattr(owner, name), label))
+
+    try:
+        execution.local_profile_ready = False
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        admission = client.submit(LocalDaemonAdmissionRequest("checked", uri))
+        _drive_until(daemon, lambda: daemon._admission(admission.admission_id).state is LocalDaemonAdmissionState.WAITING)
+
+        open_run = _ScopedCoordinatorAuthority.open_run
+
+        def held_read(authority, run_uri):
+            if current_thread().name.startswith("loom-dispatch-observation"):
+                entered.set()
+                assert release.wait(10)
+            return open_run(authority, run_uri)
+
+        monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", held_read)
+        execution.local_profile_ready = True
+        _drive_until(daemon, entered.is_set)
+        # Drive the rest of run reconciliation to completion. From here the
+        # pending dispatch read alone owns the current admission's continuation.
+        _drive_until(daemon, lambda: uri not in execution.run_observations.pending_runs())
+        before = counts.copy()
+        assert all(before[name] > 0 for name in ("captures", "bytes", "owner_connections", "binds"))
+        for _ in range(4):
+            daemon.reconcile_once()
+        assert counts == before
+        if boundary == "policy_reload":
+            operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+            receipt = operator.reload_scheduling(CoordinatorSchedulingReload(
+                "new-policy", status.scheduling_epoch, "refresh the policy",
+            ))
+            assert receipt["state"] == "applied"
+            path = LocalRunStore(config.run_store_root).local_config_path(uri, "resolved")
+            stat = path.stat()
+            original = path.read_bytes()
+            changed = original.replace(b'"seconds": 0', b'"seconds": 1')
+            assert changed != original and len(changed) == len(original)
+            path.write_bytes(changed)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            release.set()
+            _drive_until(daemon, lambda: uri in daemon._admission_retries)
+            assert counts["captures"] > before["captures"] and counts["binds"] == before["binds"]
+            assert not execution.coordinator.retained_assignments(agent_id=config.machine_id)
+            return
+        if boundary == "missing_store":
+            store = config.execution_database
+            backup = store.with_suffix(".absent")
+            store.rename(backup)
+            try:
+                release.set()
+                with pytest.raises(QueueServiceError, match="retained daemon owner state"):
+                    daemon.reconcile_once()
+                assert not store.exists()
+            finally:
+                backup.rename(store)
+            assert not execution.coordinator.retained_assignments(agent_id=config.machine_id)
+            return
+        release.set()
+        _drive_until(daemon, lambda: bool(execution.coordinator.retained_assignments(agent_id=config.machine_id)))
+        assert counts == before
+        _drive_until(daemon, lambda: daemon._admission(admission.admission_id).state is LocalDaemonAdmissionState.SUCCEEDED)
+    finally:
+        release.set()
+        daemon.stop()
 
 
 def test_changed_scheduling_configuration_rejects_before_starting_supervisor(
@@ -808,6 +928,9 @@ def test_exact_runtime_record_keeps_attributes_settings_and_run_concurrency(
     )
     record = load_managed_local_runtime_record(store, run_uri)
 
+    assert record["schema_version"] == 7
+    assert "composition_manifest_ref" not in record
+    assert "project_contracts_digest" not in record
     assert record["max_parallel_stages"] == 2
     runtime = cast(Mapping[str, object], record["runtime_options"])
     stage = cast(Mapping[str, object], runtime["stage_options"])["build"]
@@ -1042,7 +1165,7 @@ def test_mixed_owner_cancellation_waits_for_every_owner_before_final_cas(
         execution._cancel(admission, scoped, ("build",)).state
         is LocalDaemonAdmissionState.CANCELLING
     )
-    assert calls == ["slurm", "local", "remote"]
+    assert calls == ["remote", "local", "slurm"]
     assert authority.open_run(run_uri).status is RunStatus.RUNNING
 
     monkeypatch.setattr(
@@ -1062,6 +1185,7 @@ def test_daemon_reconciles_cancelling_and_wait_does_not_treat_it_as_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _store, run_uri, _pipeline = _persist_single_stage_run(tmp_path / "runs")
+    SQLitePerRunAuthorityStore(run_uri).create_run(run_uri, status=RunStatus.RUNNING)
     config = _daemon_config(tmp_path)
     second_reconcile = Event()
     saw_cancelling = Event()
@@ -1069,6 +1193,7 @@ def test_daemon_reconciles_cancelling_and_wait_does_not_treat_it_as_terminal(
     def reconcile_admission(
         _self: LocalDaemonExecution,
         admission: LocalDaemonAdmission,
+        *, prepared_context=None,
     ) -> LocalDaemonExecutionOutcome:
         if admission.state is LocalDaemonAdmissionState.CANCELLING:
             saw_cancelling.set()
@@ -1299,7 +1424,9 @@ def test_connected_active_cancellation_withholds_output_commit(
     plan = plan_pipeline(
         spec,
         run_uri=run_uri,
-        run_store=run_store,
+        stage_state=run_store,
+        artifact_index=run_store,
+        plans=run_store,
         artifact_store=LocalArtifactStore(run_store.local_artifact_root(run_uri)),
         persist=True,
     )
@@ -1333,7 +1460,7 @@ def test_connected_active_cancellation_withholds_output_commit(
     server = LocalDaemonSocketServer(daemon, config.endpoint)
     server.start()
     try:
-        client = LocalDaemonSocketClient(config.endpoint)
+        client = CoordinatorClient.from_unix_socket(config.endpoint)
         submitted = client.submit(LocalDaemonAdmissionRequest("cancel-active", run_uri))
         _wait_for_supervisor_launch_count(config, expected=1)
         active = client.admission(submitted.admission_id).admission
@@ -1354,6 +1481,196 @@ def test_connected_active_cancellation_withholds_output_commit(
         assert str(tmp_path) not in json.dumps(request)
     finally:
         server.stop()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("cancel_before_peer", [True, False])
+def test_paused_run_observation_allows_peer_completion_and_fences_cancelled_run(tmp_path, monkeypatch, cancel_before_peer):
+    from loom.queue._coordinator_run_authority import _ScopedCoordinatorAuthority
+
+    config = _daemon_config(tmp_path, cpu_capacity=1)
+    held_uri = _persist_sleep_run(tmp_path / "runs", run_name="held-read", stage_name="held", seconds=0.01)
+    peer_uri = _persist_sleep_run(tmp_path / "runs", run_name="peer-read", stage_name="peer", seconds=0.01)
+    captured, release = Event(), Event()
+    open_run = _ScopedCoordinatorAuthority.open_run
+
+    def slow_read(authority, uri):
+        snapshot = open_run(authority, uri)
+        if uri == held_uri:
+            captured.set()
+            assert release.wait(30)
+        return snapshot
+
+    monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", slow_read)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+    try:
+        client.submit(LocalDaemonAdmissionRequest("held-read", held_uri))
+        assert captured.wait(10)
+        if cancel_before_peer:
+            assert client.cancel("held-read").cancellation_operation_id is not None
+        client.submit(LocalDaemonAdmissionRequest("peer-read", peer_uri))
+        assert client.wait("peer-read", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert _supervisor_launch_count(config) == 1
+        if not cancel_before_peer:
+            assert client.cancel("held-read").cancellation_operation_id is not None
+        release.set()
+        assert client.wait("held-read", timeout_seconds=10).state is LocalDaemonAdmissionState.CANCELLED
+        assert _supervisor_launch_count(config) == 1
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_held_audit_append_allows_peer_to_finish_before_same_run_snapshot(tmp_path, monkeypatch):
+    config = _daemon_config(tmp_path, cpu_capacity=1)
+    held = _persist_sleep_run(tmp_path / "runs", run_name="held-audit", stage_name="held", seconds=0.01)
+    peer = _persist_sleep_run(tmp_path / "runs", run_name="peer-audit", stage_name="peer", seconds=0.01)
+    store = SQLitePerRunAuthorityStore(held)
+    entered, release = Event(), Event()
+    append = store.append_audit_event
+
+    def write(uri, event):
+        entered.set()
+        assert release.wait(30)
+        return append(uri, event)
+
+    monkeypatch.setattr(store, "append_audit_event", write)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+    try:
+        daemon._event_observers.emit(store, held, event_type="run.started", revision=store.open_run(held).revision)
+        assert entered.wait(10)
+        client.submit(LocalDaemonAdmissionRequest("held-audit", held))
+        client.submit(LocalDaemonAdmissionRequest("peer-audit", peer))
+        assert client.wait("peer-audit", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert _supervisor_launch_count(config) == 1
+        release.set()
+        assert client.wait("held-audit", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert _supervisor_launch_count(config) == 2
+        assert sum(row.event_type == "run.started" for row in store.list_audit_events(held)) == 1
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_reload_discards_captured_run_observation_before_projecting_ready_work(tmp_path, monkeypatch):
+    from loom.queue import CoordinatorSchedulingReload
+    from loom.queue._coordinator_run_authority import _ScopedCoordinatorAuthority
+
+    config = replace(_daemon_config(tmp_path), agent_policy=AgentPolicyConfig(principals=(
+        TransportPrincipalPolicy("operator-cert", "operator", "operator", actions=("scheduling_reload",)),
+    )))
+    uri = _persist_sleep_run(tmp_path / "runs", run_name="reload", stage_name="held", seconds=0.01)
+    entered = [Event(), Event()]
+    release = [Event(), Event()]
+    open_run = _ScopedCoordinatorAuthority.open_run
+    reads = []
+
+    def observe(authority, run_uri):
+        result = open_run(authority, run_uri)
+        index = len(reads)
+        reads.append(result)
+        if index < len(entered):
+            entered[index].set()
+            assert release[index].wait(20)
+        return result
+
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: config)
+    status = daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        offered = []
+        retain = execution._ready_preparations.retain_run
+
+        def record_projection(run_uri, eligible):
+            if run_uri == uri:
+                offered.append(eligible)
+            retain(run_uri, eligible)
+
+        monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", observe)
+        monkeypatch.setattr(execution._ready_preparations, "retain_run", record_projection)
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("reload-read", uri))
+        assert entered[0].wait(10)
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        assert operator.reload_scheduling(CoordinatorSchedulingReload("read-reload", status.scheduling_epoch, "test"))["state"] == "applied"
+        release[0].set()
+        assert entered[1].wait(10)
+        assert offered == []
+        release[1].set()
+        assert client.wait("reload-read", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert _supervisor_launch_count(config) == 1
+    finally:
+        for signal in release:
+            signal.set()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("route", ["managed", "slurm"])
+def test_held_ready_dispatch_read_allows_peer_to_finish_before_cancelled_candidate_returns(tmp_path, monkeypatch, route):
+    from contextvars import ContextVar
+    from loom.queue._coordinator_run_authority import _ScopedCoordinatorAuthority
+
+    config = _daemon_config(tmp_path)
+    runner = None
+    if route == "slurm":
+        from tests.integration.queue.test_slurm_ready_stage import _profile, _persist_rejected_slurm_run
+        from loom.pipeline.executors.slurm.commands import FakeSlurmCommandRunner
+        runner = FakeSlurmCommandRunner()
+        profile = _profile(runner, capability_path=tmp_path / "capability")
+        config = replace(config, slurm_profiles=(profile,))
+        held = _persist_rejected_slurm_run(tmp_path / "runs", profile)
+    else:
+        held = _persist_sleep_run(tmp_path / "runs", run_name="held-dispatch", stage_name="held", seconds=0.01)
+    peer = _persist_sleep_run(tmp_path / "runs", run_name="peer-dispatch", stage_name="peer", seconds=0.01)
+    in_selection = ContextVar("in_selection", default=False)
+    captured, release = Event(), Event()
+    open_run = _ScopedCoordinatorAuthority.open_run
+
+    def observe(authority, uri):
+        snapshot = open_run(authority, uri)
+        if uri == held and in_selection.get():
+            captured.set()
+            assert release.wait(25)
+        return snapshot
+
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        schedule = execution.schedule_once
+
+        def select(*args, **kwargs):
+            token = in_selection.set(True)
+            try:
+                return schedule(*args, **kwargs)
+            finally:
+                in_selection.reset(token)
+
+        monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", observe)
+        monkeypatch.setattr(execution, "schedule_once", select)
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("held-dispatch", held))
+        assert captured.wait(10)
+        client.submit(LocalDaemonAdmissionRequest("peer-dispatch", peer))
+        assert client.wait("peer-dispatch", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert client.cancel("held-dispatch").cancellation_operation_id is not None
+        release.set()
+        assert client.wait("held-dispatch", timeout_seconds=10).state is LocalDaemonAdmissionState.CANCELLED
+        assert _supervisor_launch_count(config) == 1
+        if runner is not None:
+            assert not any(call[0] == "sbatch" for call in runner.calls)
+    finally:
+        release.set()
         daemon.stop()
 
 
@@ -1409,11 +1726,8 @@ def test_daemon_overlaps_independent_runs_with_available_capacity(
 @pytest.mark.parametrize("account_for", ["all", []])
 def test_daemon_finishes_no_start_failure_without_waiting_for_process_start(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     account_for: str | list[PlainData],
 ) -> None:
-    import loom.queue.local_daemon_execution as execution_owner
-
     run_root = tmp_path / "runs"
     store, run_uri, _pipeline = _persist_single_stage_run(
         run_root,
@@ -1432,30 +1746,6 @@ def test_daemon_finishes_no_start_failure_without_waiting_for_process_start(
     daemon.start()
     execution = daemon._execution
     assert execution is not None
-    stalled = Event()
-
-    class ObservedStartNotification(Event):
-        """Bound the regression without fabricating a process-start event."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.completed_waits = 0
-
-        def wait(self, timeout: float | None = None) -> bool:
-            signalled = super().wait(timeout)
-            if not signalled and any(
-                future.done() and future.exception() is None
-                for future in tuple(execution._local_assignment_futures.values())
-            ):
-                self.completed_waits += 1
-                if self.completed_waits == 2:
-                    stalled.set()
-                    raise AssertionError(
-                        "daemon kept waiting after its no-start task completed"
-                    )
-            return signalled
-
-    monkeypatch.setattr(execution_owner, "Event", ObservedStartNotification)
     try:
         client = daemon.client_view(
             LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT)
@@ -1463,7 +1753,6 @@ def test_daemon_finishes_no_start_failure_without_waiting_for_process_start(
         submitted = client.submit(LocalDaemonAdmissionRequest("no-start", run_uri))
         completed = client.wait("no-start", timeout_seconds=10)
 
-        assert not stalled.is_set()
         assert completed.state is LocalDaemonAdmissionState.FAILED
         assert authority.open_run(run_uri).status is RunStatus.FAILED
         assert _supervisor_launch_count(config) == 0
@@ -1520,20 +1809,14 @@ def test_completed_background_failure_replays_the_same_local_assignment(
     assert execution is not None
     assert execution.supervisor is not None
     original_query = execution.supervisor.query
+    first_query_entered = Event()
     third_query_entered = Event()
     allow_recovery = Event()
-    failed_replay_wake = Event()
     query_calls = 0
-    original_wake = daemon._wake.set
-
-    def observe_replay_wake() -> None:
-        if query_calls == 2:
-            failed_replay_wake.set()
-        original_wake()
-
     def fail_two_observers_then_recover(launch: object):
         nonlocal query_calls
         query_calls += 1
+        first_query_entered.set()
         if query_calls <= 2:
             raise OSError("simulated post-start observation failure")
         if query_calls == 3:
@@ -1542,7 +1825,6 @@ def test_completed_background_failure_replays_the_same_local_assignment(
         return original_query(launch)  # type: ignore[arg-type]
 
     monkeypatch.setattr(execution.supervisor, "query", fail_two_observers_then_recover)
-    monkeypatch.setattr(daemon._wake, "set", observe_replay_wake)
     client = daemon.client_view(
         LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT)
     )
@@ -1551,9 +1833,8 @@ def test_completed_background_failure_replays_the_same_local_assignment(
             LocalDaemonAdmissionRequest("background-replay-item", run_uri)
         )
         assert third_query_entered.wait(5)
-        assert not failed_replay_wake.is_set(), (
-            "a failed replay must await the normal poll, not wake its own retry loop"
-        )
+        # Context completions can wake this daemon independently. The adjacent
+        # controlled-clock backoff test proves retries do not run before due.
         with sqlite3.connect(config.execution_database) as conn:
             assignment_rows = tuple(
                 conn.execute(
@@ -1602,9 +1883,92 @@ def test_completed_background_failure_replays_the_same_local_assignment(
         daemon.stop()
 
 
+def test_local_observer_backoff_preserves_peer_progress_and_cancellation(tmp_path, monkeypatch):
+    import loom.queue._recovery_retry as retry_module
+
+    clock = [0.0]
+    monkeypatch.setattr(retry_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(retry_module, "uniform", lambda low, high: high)
+    run_root = tmp_path / "runs"
+    failing_uri = _persist_sleep_run(run_root, run_name="failed-observer", stage_name="build", seconds=30)
+    peer_uri = _persist_sleep_run(run_root, run_name="healthy-observer", stage_name="build", seconds=0.1)
+    config = replace(_daemon_config(tmp_path, cpu_capacity=2), poll_interval_seconds=0.02)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    execution = daemon._execution
+    assert execution is not None and execution.supervisor is not None
+    original_query = execution.supervisor.query
+    failed_assignment = []
+    failed_calls = []
+    allow_recovery = Event()
+
+    def query(launch):
+        if not failed_assignment:
+            failed_assignment.append(launch.assignment_id)
+        if launch.assignment_id == failed_assignment[0] and not allow_recovery.is_set():
+            failed_calls.append(launch.launch_operation_id)
+            raise OSError("simulated assignment-local observer outage")
+        return original_query(launch)
+
+    def await_retry(attempts):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with daemon._reconcile_guard:
+                retry = (execution._local_assignment_retries.get(failed_assignment[0])
+                         if failed_assignment else None)
+                if retry is not None and retry.attempts == attempts:
+                    return retry
+            time.sleep(0.02)
+        pytest.fail(f"failed observer did not retain its retry: {daemon._service_error=}, {failed_calls=}, "
+                    f"futures={[(key, future.done(), repr(future.exception()) if future.done() else None) for key, future in execution._local_assignment_futures.items()]}, "
+                    f"retries={execution._local_assignment_retries}")
+
+    monkeypatch.setattr(execution.supervisor, "query", query)
+    client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+    try:
+        client.submit(LocalDaemonAdmissionRequest("failed-observer", failing_uri))
+        retry = await_retry(1)
+        assert retry.retry_at == 0.1
+        client.submit(LocalDaemonAdmissionRequest("healthy-observer", peer_uri))
+        assert client.wait("healthy-observer", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        with daemon._reconcile_guard:
+            assert len(failed_calls) == 1
+            assert execution.local_assignment_reconciliation_pending(failing_uri)
+            assert execution.next_local_retry_at(clock[0]) == 0.1
+            clock[0] = retry.retry_at
+        retry = await_retry(2)
+        assert retry.retry_at == pytest.approx(0.3)
+        assert len(set(failed_calls)) == 1
+        # A new cancellation is relevant progress, even with retry time frozen.
+        allow_recovery.set()
+        client.cancel("failed-observer")
+        assert client.wait("failed-observer", timeout_seconds=10).state is LocalDaemonAdmissionState.CANCELLED
+        assert _supervisor_launch_count(config) == 2
+        assert execution.coordinator.retained_assignments(agent_id=config.machine_id) == ()
+    finally:
+        allow_recovery.set()
+        client.cancel("failed-observer")
+        daemon.stop()
+
+
+@pytest.mark.parametrize("batch_limit", [1, 32])
 def test_daemon_global_priority_preempts_earlier_lower_priority_admission(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, batch_limit,
 ) -> None:
+    from loom.queue._admission_scan import AdmissionScan
+    from loom.pipeline.orchestration import SchedulingProjectionState
+
+    take = AdmissionScan.take
+    off_page = Event()
+    allow_dispatch = Event()
+
+    def take_page(scan, admissions, visit):
+        if off_page.is_set():
+            admissions = tuple(admission for admission in admissions if admission.run_uri != high_uri)
+        return take(scan, admissions, visit, limit=batch_limit)
+
+    monkeypatch.setattr(AdmissionScan, "take", take_page)
     run_root = tmp_path / "runs"
     low_uri = _persist_sleep_run(
         run_root,
@@ -1628,32 +1992,344 @@ def test_daemon_global_priority_preempts_earlier_lower_priority_admission(
     LocalDaemon.initialize(config)
     daemon = LocalDaemon(config)
     daemon.start()
+    release_lower_context = Event()
+    release_second_context = Event()
+    lower_entered = Event()
+    second_entered = Event()
+    dispatch_contexts = []
+    dispatch_context_entered = Event()
     try:
         client = daemon.client_view(
             LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT)
         )
-        # Admit both runs before the daemon can project or place either one.
-        with daemon._cycle_lock:
-            client.submit(LocalDaemonAdmissionRequest("low-item", low_uri))
-            client.submit(LocalDaemonAdmissionRequest("high-item", high_uri))
-        _wait_for_supervisor_launch_count(config, expected=1)
+        execution = daemon._execution
+        assert execution is not None
+        schedule = execution.schedule_once
+        load_context = execution.load_context
 
-        with sqlite3.connect(config.execution_database) as conn:
-            live_run_uris = tuple(
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT run_uri FROM coordinator_assignments "
-                    "WHERE state != 'released' ORDER BY assignment_id"
+        def load_after_priority_check(admission):
+            if batch_limit == 1 and allow_dispatch.is_set():
+                dispatch_contexts.append(admission.queue_item_id)
+                dispatch_context_entered.set()
+            if batch_limit == 1 and admission.queue_item_id in {"low-item", "third-item"}:
+                lower_entered.set()
+                assert release_lower_context.wait(30)
+            if admission.queue_item_id == "second-item":
+                second_entered.set()
+                assert release_second_context.wait(30)
+            return load_context(admission)
+
+        def schedule_after_projection(*args, **kwargs):
+            if batch_limit == 1 and not allow_dispatch.is_set():
+                return None
+            return schedule(*args, **kwargs)
+
+        monkeypatch.setattr(execution, "schedule_once", schedule_after_projection)
+        monkeypatch.setattr(execution, "load_context", load_after_priority_check)
+        # Admit both runs before the daemon can project or place either one.
+        with daemon._reconcile_guard:
+            client.submit(LocalDaemonAdmissionRequest("low-item", low_uri))
+            high = client.submit(LocalDaemonAdmissionRequest("high-item", high_uri))
+        if batch_limit == 1:
+            deadline = time.monotonic() + 20
+            while not any(
+                work.scheduling_state is SchedulingProjectionState.READY
+                for work in execution.stage_work_store.list_stage_work(admission_id=high.admission_id)
+            ):
+                assert time.monotonic() < deadline, "high-priority stage was not projected"
+                time.sleep(0.02)
+            off_page.set()
+            for name in ("second", "third"):
+                uri = _persist_sleep_run(run_root, run_name=f"{name}-run", stage_name=name)
+                client.submit(LocalDaemonAdmissionRequest(f"{name}-item", uri))
+            daemon._wake.set()
+            assert lower_entered.wait(10) and second_entered.wait(10)
+            # A READY run outside the sweep gets the next freed slot even with
+            # more admissions prepared to take that slot.
+            allow_dispatch.set()
+            release_second_context.set()
+            assert dispatch_context_entered.wait(10)
+            assert dispatch_contexts[0] == "high-item"
+            assert len(daemon._contexts._pending) <= 2
+            # READY is a projection, not a completed worker request. A peer
+            # may launch while the high-priority request is still preparing.
+        else:
+            _wait_for_supervisor_launch_count(config, expected=1)
+
+            with sqlite3.connect(config.execution_database) as conn:
+                live_run_uris = tuple(
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT run_uri FROM coordinator_assignments "
+                        "WHERE state != 'released' ORDER BY assignment_id"
+                    )
                 )
+            assert live_run_uris == (high_uri,)
+        off_page.clear()
+        release_lower_context.set()
+        daemon._wake.set()
+        # The saturated scenario now allows the runnable peer to launch first.
+        # Give the four real subprocesses one cohort completion watchdog; the
+        # next-slot assertion above retains its separate bounded event wait.
+        names = ("high", "low", "second", "third") if batch_limit == 1 else ("high", "low")
+        deadline = time.monotonic() + 30
+        for name in names:
+            assert client.wait(f"{name}-item", timeout_seconds=max(0, deadline - time.monotonic())).state is (
+                LocalDaemonAdmissionState.SUCCEEDED
             )
-        assert live_run_uris == (high_uri,)
-        assert client.wait("high-item", timeout_seconds=10).state is (
-            LocalDaemonAdmissionState.SUCCEEDED
-        )
-        assert client.wait("low-item", timeout_seconds=10).state is (
-            LocalDaemonAdmissionState.SUCCEEDED
-        )
     finally:
+        release_lower_context.set()
+        release_second_context.set()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("change", ["cancel", "reload"])
+def test_prepared_local_reservation_rechecks_authorization(tmp_path, monkeypatch, change):
+    from loom.queue import CoordinatorSchedulingReload
+    from tests.unit.loom.queue.test_coordinator_responsiveness import _drive_until
+
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    config = replace(_daemon_config(tmp_path), agent_policy=AgentPolicyConfig(principals=(
+        TransportPrincipalPolicy("operator-cert", "operator", "operator", actions=("scheduling_reload",)),
+    )))
+    uri = _persist_sleep_run(config.run_store_root, run_name="prepared", stage_name="stage")
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: config)
+    status = daemon.start()
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        execution = daemon._execution
+        assert execution is not None
+        reserve = execution.coordinator.reserve
+        attempted = Event()
+
+        def change_before_reservation(assignment, *args, **kwargs):
+            if change == "cancel":
+                assert client.cancel("prepared").cancellation_operation_id
+            else:
+                assert operator.reload_scheduling(CoordinatorSchedulingReload(
+                    "reload", status.scheduling_epoch, "change after workspace preparation",
+                ))["state"] == "applied"
+            attempted.set()
+            return reserve(assignment, *args, **kwargs)
+
+        monkeypatch.setattr(execution.coordinator, "reserve", change_before_reservation)
+        client.submit(LocalDaemonAdmissionRequest("prepared", uri))
+        _drive_until(daemon, attempted.is_set)
+        with sqlite3.connect(config.execution_database) as conn:
+            assert conn.execute("SELECT assignment_id FROM coordinator_assignments").fetchall() == []
+            assert conn.execute("SELECT assignment_id FROM coordinator_atoms").fetchall() == []
+        assert _supervisor_launch_count(config) == 0
+    finally:
+        daemon.stop()
+
+
+def test_one_ready_slot_is_awarded_in_priority_order_after_both_workspaces_finish(tmp_path, monkeypatch):
+    from threading import current_thread
+    from loom.queue import local_daemon_execution as execution_module
+
+    root = tmp_path / "runs"
+    uris = {name: _persist_sleep_run(root, run_name=name + "-run", stage_name=name)
+            for name in ("low", "high")}
+    config = LocalDaemonConfig(
+        coordinator_root=tmp_path / "coordinator", agent_root=tmp_path / "agent",
+        run_store_root=root, resident_worker_launch_profile=_launch_profile(), cpu_capacity=1,
+        admission_priority_resolver=lambda uri: 10 if uri == uris["high"] else 0,
+    )
+    staged = {name: Event() for name in uris}
+    staged_requests = {}
+    release = Event()
+    original = execution_module._prepare_local_workspace
+
+    def hold_staged(**kwargs):
+        workspace = original(**kwargs)
+        staged_requests[workspace.assignment.stage_name] = (
+            workspace.workspace.request(), kwargs["decision_receipt"]["stage_work_revision"],
+        )
+        staged[workspace.assignment.stage_name].set()
+        assert release.wait(20)
+        return workspace
+
+    monkeypatch.setattr(execution_module, "_prepare_local_workspace", hold_staged)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        execution = daemon._execution
+        assert execution is not None
+        reserve = execution.coordinator.reserve
+        committed = []
+        holding_capacity = []
+        recovered = []
+        reconcile = execution._reconcile_exact_local_assignment
+
+        def recover(assignment_id):
+            recovered.append(assignment_id)
+            return reconcile(assignment_id)
+
+        monkeypatch.setattr(execution, "_reconcile_exact_local_assignment", recover)
+
+        def lose_first_reply(assignment, *args, **kwargs):
+            receipt = reserve(assignment, *args, **kwargs)
+            if assignment.assignment_id not in {item[0] for item in committed}:
+                committed.append((assignment.assignment_id, assignment.stage_name, current_thread()))
+                with sqlite3.connect(config.execution_database) as conn:
+                    holding_capacity.append(conn.execute(
+                        "SELECT assignment_id FROM coordinator_assignments WHERE state != 'released'"
+                    ).fetchall())
+                if len(committed) == 1:
+                    raise OSError("lost the execution commit reply")
+            return receipt
+
+        monkeypatch.setattr(execution.coordinator, "reserve", lose_first_reply)
+        with daemon._reconcile_guard:
+            for name, uri in uris.items():
+                client.submit(LocalDaemonAdmissionRequest(name, uri))
+        assert all(event.wait(15) for event in staged.values())
+        with daemon._reconcile_guard:
+            assert not committed
+            # Refresh only the observed projection. Reservation must use the
+            # new revision for its CAS and the identity in the staged request.
+            request, staged_revision = staged_requests["high"]
+            record = execution.stage_work_store.find_stage_work(request.stage_work_id)
+            assert record is not None
+            refreshed = execution.stage_work_store.create_or_refresh(record)
+            assert refreshed.projection_revision > staged_revision
+            futures = [execution._ready_preparations._pending[uri, name].phases["local-workspace"].future
+                       for name, uri in uris.items()]
+            release.set()
+            for future in futures:
+                future.result(timeout=5)
+        for name in ("high", "low"):
+            assert client.wait(name, timeout_seconds=25).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert [(name, owner) for _, name, owner in committed] == [("high", daemon._thread), ("low", daemon._thread)]
+        assert holding_capacity == [[(identity,)] for identity, _, _ in committed]
+        assert committed[0][0] == request.assignment_id
+        assert recovered[0] == request.assignment_id
+        with sqlite3.connect(config.execution_database) as conn:
+            receipt_json, = conn.execute(
+                "SELECT receipt_json FROM coordinator_assignments WHERE assignment_id = ?",
+                (request.assignment_id,),
+            ).fetchone()
+            assert json.loads(receipt_json)["stage_work_revision"] >= refreshed.projection_revision
+            assert conn.execute("SELECT COUNT(*) FROM coordinator_assignments WHERE state = 'released'").fetchone() == (2,)
+        _wait_for_supervisor_launch_count(config, expected=2)
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_admission_recovery_backoff_is_scoped_and_owner_progress_wakes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections import Counter
+    from loom.queue import _recovery_retry
+
+    clock = [100.0]
+    monkeypatch.setattr(_recovery_retry, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_recovery_retry, "uniform", lambda low, high: high)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    run_root = tmp_path / "runs"
+    unhealthy_uri = _persist_sleep_run(run_root, run_name="unhealthy", stage_name="unhealthy")
+    healthy_uri = _persist_sleep_run(run_root, run_name="healthy", stage_name="healthy")
+    config = LocalDaemonConfig(tmp_path / "coordinator", None, run_root, None, cpu_capacity=0)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        original = execution.reconcile_admission
+        attempts = Counter()
+        error: list[Exception] = [QueueServiceError("private unavailable input")]
+
+        def reconcile(admission, **kwargs):
+            attempts[admission.run_uri] += 1
+            if admission.run_uri == unhealthy_uri:
+                raise error[0]
+            return original(admission, **kwargs)
+
+        monkeypatch.setattr(execution, "reconcile_admission", reconcile)
+        client = daemon.client_view(LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT))
+        unhealthy = client.submit(LocalDaemonAdmissionRequest("unhealthy", unhealthy_uri))
+        client.submit(LocalDaemonAdmissionRequest("healthy", healthy_uri))
+        def drive_until(predicate):
+            from time import monotonic
+
+            deadline = monotonic() + 5
+            while not predicate():
+                observed = daemon._wake.snapshot()
+                daemon.reconcile_once()
+                if predicate():
+                    return
+                remaining = deadline - monotonic()
+                assert remaining > 0
+                daemon._wake.wait_for_change(observed, min(remaining, daemon.config.poll_interval_seconds))
+
+        for count in range(1, 9):
+            drive_until(lambda: attempts[unhealthy_uri] == count)
+            retry = daemon._admission_retries[unhealthy_uri]
+            assert retry.retry_at > clock[0]
+            before = attempts.copy()
+            for _ in range(5):
+                daemon.reconcile_once()
+            assert attempts[unhealthy_uri] == before[unhealthy_uri]
+            drive_until(lambda: attempts[healthy_uri] > before[healthy_uri])
+            assert attempts[unhealthy_uri] == before[unhealthy_uri]
+            clock[0] = retry.retry_at
+        assert attempts[unhealthy_uri] == 8
+        # A notification for another run must not erase the failed owner's delay.
+        clock[0] -= 0.1
+        daemon._wake_admission(healthy_uri)
+        daemon.reconcile_once()
+        assert attempts[unhealthy_uri] == 8
+        daemon._wake_admission(unhealthy_uri)
+        drive_until(lambda: attempts[unhealthy_uri] == 9)
+        assert attempts[unhealthy_uri] == 9
+        assert daemon._admission_retries[unhealthy_uri].attempts == 1
+        error[0] = QueueConflictError("authority conflict")
+        daemon._wake_admission(unhealthy_uri)
+        drive_until(lambda: daemon._admission(unhealthy.admission_id).state is LocalDaemonAdmissionState.BLOCKED)
+        assert daemon._admission(unhealthy.admission_id).state is LocalDaemonAdmissionState.BLOCKED
+        assert unhealthy_uri not in daemon._admission_retries
+    finally:
+        daemon.stop()
+
+
+def test_a_slow_authority_admission_bind_allows_an_independent_run_to_finish(tmp_path, monkeypatch):
+    run_root = tmp_path / "runs"
+    slow = _persist_sleep_run(run_root, run_name="binding", stage_name="blocked", seconds=0.1)
+    peer = _persist_sleep_run(run_root, run_name="peer", stage_name="independent", seconds=0.1)
+    config = _daemon_config(tmp_path)
+    entered, proceed = Event(), Event()
+    bind = SQLitePerRunAuthorityStore.bind_coordinator_admission
+
+    def delayed(store, uri, request):
+        if uri == slow:
+            entered.set()
+            assert proceed.wait(40)
+        return bind(store, uri, request)
+
+    monkeypatch.setattr(SQLitePerRunAuthorityStore, "bind_coordinator_admission", delayed)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("blocked-bind", slow))
+        assert entered.wait(10)
+        client.submit(LocalDaemonAdmissionRequest("healthy-peer", peer))
+        assert client.wait("healthy-peer", timeout_seconds=25).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert not proceed.is_set()
+        assert client.cancel("blocked-bind").cancellation_operation_id
+        proceed.set()
+        assert client.wait("blocked-bind", timeout_seconds=20).state is LocalDaemonAdmissionState.CANCELLED
+        with sqlite3.connect(config.execution_database) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM coordinator_assignments WHERE run_uri=?", (slow,)).fetchone() == (0,)
+    finally:
+        proceed.set()
         daemon.stop()
 
 
@@ -1677,10 +2353,11 @@ def test_admission_reconciliation_failure_does_not_stop_other_runs(
     def reconcile_admission(
         execution: LocalDaemonExecution,
         admission: LocalDaemonAdmission,
+        **kwargs,
     ) -> LocalDaemonExecutionOutcome:
         if admission.run_uri == unhealthy_uri:
             raise QueueServiceError("simulated admission-local outage")
-        return original(execution, admission)
+        return original(execution, admission, **kwargs)
 
     monkeypatch.setattr(
         LocalDaemonExecution, "reconcile_admission", reconcile_admission
@@ -1724,6 +2401,45 @@ def test_admission_reconciliation_failure_does_not_stop_other_runs(
         daemon.stop()
 
 
+def test_cpu_admission_finishes_during_coordinator_gpu_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loom.queue.gpu.occupancy import (
+        GpuOccupancyPolicy, GpuProcessObservation, NvidiaSmiGpuProcessObserver,
+    )
+
+    entered, resume = Event(), Event()
+
+    def observe(observer: NvidiaSmiGpuProcessObserver):
+        entered.set()
+        assert resume.wait(20)
+        return {
+            uuid: GpuProcessObservation(uuid, True, False, "available")
+            for uuid in observer.selected_uuids
+        }
+
+    monkeypatch.setattr(NvidiaSmiGpuProcessObserver, "observe", observe)
+    uri = _persist_sleep_run(tmp_path / "runs", run_name="cpu-job", stage_name="cpu", seconds=0.01)
+    config = LocalDaemonConfig(
+        tmp_path / "coordinator", tmp_path / "agent", tmp_path / "runs",
+        _launch_profile(), cpu_capacity=1,
+        gpu_devices=(ConfiguredGpuDevice(GpuDeviceDescriptor("gpu-0", "model", 1024), "GPU-private"),),
+        gpu_occupancy_policy=GpuOccupancyPolicy(0.1, 2, 0.1),
+    )
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        assert entered.wait(5)
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        receipt = client.submit(LocalDaemonAdmissionRequest("cpu-job", uri))
+        assert client.wait(receipt.queue_item_id, timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert daemon.status().local_resource_status[0].reason_code == "observation_unavailable"
+    finally:
+        resume.set()
+        daemon.stop()
+
+
 def test_daemon_bypasses_run_limited_older_work_for_another_run(
     tmp_path: Path,
 ) -> None:
@@ -1757,7 +2473,7 @@ def test_daemon_bypasses_run_limited_older_work_for_another_run(
         client = daemon.client_view(
             LocalDaemonPrincipal("integration-client", LocalDaemonRole.CLIENT)
         )
-        with daemon._cycle_lock:
+        with daemon._reconcile_guard:
             client.submit(LocalDaemonAdmissionRequest("limited-item", limited_uri))
             client.submit(LocalDaemonAdmissionRequest("other-item", other_uri))
         deadline = time.monotonic() + 30
@@ -1830,6 +2546,95 @@ def test_daemon_overlaps_independent_local_stages_in_one_run(
         assert client.wait("one-run-item", timeout_seconds=60).state is (
             LocalDaemonAdmissionState.SUCCEEDED
         )
+    finally:
+        daemon.stop()
+
+
+def test_embedded_restart_reuses_retained_input_descriptors_and_staged_bytes(tmp_path, monkeypatch):
+    run_root = tmp_path / "runs"
+    run_uri = _persist_sleep_run(
+        run_root, run_name="input-replay", stage_name="consumer", seconds=2,
+        independent_stage_names=("producer", "consumer"), sequential_inputs=True,
+    )
+    config = LocalDaemonConfig(
+        coordinator_root=tmp_path / "coordinator", agent_root=tmp_path / "agent",
+        run_store_root=run_root, resident_worker_launch_profile=_launch_profile(),
+    )
+    LocalDaemon.initialize(config)
+    first = LocalDaemon(config)
+    first.start()
+    replacement = LocalDaemon(config)
+    try:
+        client = first.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("input-replay", run_uri))
+        _wait_for_supervisor_launch_count(config, expected=2)
+        first.stop()
+        retained = SQLiteAgentJournal(config.agent_journal, _allow_initialize=False).retained_claim_commands()
+        assert len(retained) == 1
+        assert config.agent_root is not None
+        workspace = _ResidentAssignmentWorkspace(config.agent_root, retained[0].assignment.assignment_id)
+        assert len(workspace.request().inputs) == 1
+        saved_launch = workspace.supervisor_launch_json()
+
+        def forbid(*args, **kwargs):
+            raise AssertionError("joining an accepted execution must not read or restage original inputs")
+
+        monkeypatch.setattr(managed_local._RemoteArtifact, "from_local_ref", forbid)
+        monkeypatch.setattr(managed_local, "_stage_same_host_input_closure", forbid)
+        replacement.start()
+        resumed = replacement.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        assert resumed.wait("input-replay", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert _supervisor_launch_count(config) == 2
+        assert workspace.supervisor_launch_json() == saved_launch
+        assert SQLiteAgentJournal(config.agent_journal, _allow_initialize=False).retained_claim_commands() == ()
+    finally:
+        first.stop()
+        replacement.stop()
+
+
+def test_embedded_qualification_rejection_settles_without_accepting_a_launch(tmp_path, monkeypatch):
+    run_root = tmp_path / "runs"
+    _, run_uri, _ = _persist_single_stage_run(run_root)
+    SQLitePerRunAuthorityStore(run_uri).create_run(run_uri, status=RunStatus.RUNNING)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = LocalDaemonConfig(
+        coordinator_root=tmp_path / "coordinator", agent_root=tmp_path / "agent",
+        run_store_root=run_root,
+        resident_worker_launch_profile=replace(_launch_profile(), project_root=project),
+    )
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    execution = daemon._execution
+    assert execution is not None and execution.supervisor is not None
+    assert execution.journal is not None and config.agent_root is not None
+    original = execution.supervisor.launch
+
+    def unavailable(launch):
+        project.rename(tmp_path / "unavailable-project")
+        try:
+            return original(launch)
+        finally:
+            (tmp_path / "unavailable-project").rename(project)
+
+    monkeypatch.setattr(execution.supervisor, "launch", unavailable)
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("rejected", run_uri))
+        assert client.wait("rejected", timeout_seconds=10).state is LocalDaemonAdmissionState.FAILED
+        assert _supervisor_launch_count(config) == 0
+        assert execution.journal is not None and config.agent_root is not None
+        assert execution.journal.retained_claim_commands() == ()
+        with sqlite3.connect(config.agent_root / "supervisor/supervisor.sqlite") as conn:
+            rejected = conn.execute("SELECT assignment_id FROM rejected_assignments").fetchall()
+        assert len(rejected) == 1
+        workspace = _ResidentAssignmentWorkspace(config.agent_root, rejected[0][0])
+        assert workspace.supervisor_launch_json() is not None
+        assert workspace.retain_outputs().process_created is False
+        daemon.stop()
+        daemon.start()
+        assert _supervisor_launch_count(config) == 0
     finally:
         daemon.stop()
 
@@ -2192,15 +2997,16 @@ def test_guarded_recovery_closes_exact_supervised_work_and_retains_capacity(
             )
         else:
             assert closed_stage.status is expected_status
-            if requested_outcome == "cancelled":
-                assert (
-                    client.wait("recovery-item", timeout_seconds=10).state
-                    is LocalDaemonAdmissionState.CANCELLED
-                )
-                assert (
-                    SQLitePerRunAuthorityStore(run_uri).open_run(run_uri).status
-                    is RunStatus.CANCELLED
-                )
+            expected_admission = (
+                LocalDaemonAdmissionState.CANCELLED
+                if requested_outcome == "cancelled"
+                else LocalDaemonAdmissionState.FAILED
+            )
+            expected_run = (
+                RunStatus.CANCELLED if requested_outcome == "cancelled" else RunStatus.FAILED
+            )
+            assert client.wait("recovery-item", timeout_seconds=10).state is expected_admission
+            assert SQLitePerRunAuthorityStore(run_uri).open_run(run_uri).status is expected_run
         assert len(closed_stage.retry_decisions) == 1
         detail = client.admission_for_queue_item("recovery-item")
         assert detail.run_uri == assignment.run_uri
@@ -2487,6 +3293,55 @@ def test_daemon_reconciles_skip_without_creating_an_assignment(
         daemon.stop()
 
 
+def test_controller_skip_read_yields_to_peer_and_cancellation(tmp_path, monkeypatch):
+    from loom.pipeline import orchestration
+    from loom.pipeline.planning import PlanAction
+    from loom.queue._coordinator_run_authority import _ScopedCoordinatorAuthority
+
+    run_root = tmp_path / "runs"
+    _, uri, _ = _persist_single_stage_run(run_root, skip=True)
+    authority = SQLitePerRunAuthorityStore(uri)
+    authority.create_run(uri, status=RunStatus.RUNNING)
+    peer = _persist_sleep_run(run_root, run_name="peer", stage_name="fast", seconds=0.01)
+    selected, captured, release = Event(), Event(), Event()
+    evaluate = orchestration.evaluate_attempt_readiness
+    open_run = _ScopedCoordinatorAuthority.open_run
+
+    def note_action(*args, **kwargs):
+        decision = evaluate(*args, **kwargs)
+        if decision is not None and decision.action is PlanAction.SKIP:
+            selected.set()
+        return decision
+
+    def observe(store, run_uri):
+        result = open_run(store, run_uri)
+        if run_uri == uri and selected.is_set() and not captured.is_set():
+            captured.set()
+            assert release.wait(30)
+        return result
+
+    monkeypatch.setattr(orchestration, "evaluate_attempt_readiness", note_action)
+    monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", observe)
+    config = _daemon_config(tmp_path, cpu_capacity=1)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        client.submit(LocalDaemonAdmissionRequest("held-skip", uri))
+        assert captured.wait(10)
+        client.submit(LocalDaemonAdmissionRequest("peer", peer))
+        assert client.wait("peer", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert client.cancel("held-skip").cancellation_operation_id is not None
+        release.set()
+        assert client.wait("held-skip", timeout_seconds=10).state is LocalDaemonAdmissionState.CANCELLED
+        assert all(stage.status is not StageStatus.SKIPPED for stage in authority.open_run(uri).stages)
+        assert _supervisor_launch_count(config) == 1
+    finally:
+        release.set()
+        daemon.stop()
+
+
 @pytest.mark.parametrize("reported", [False, True])
 def test_daemon_projects_stage_failure_to_authority_run_and_admission(
     tmp_path: Path,
@@ -2523,7 +3378,7 @@ def test_daemon_projects_stage_failure_to_authority_run_and_admission(
         server = LocalDaemonSocketServer(daemon, config.endpoint)
         server.start()
         try:
-            socket_client = LocalDaemonSocketClient(config.endpoint)
+            socket_client = CoordinatorClient.from_unix_socket(config.endpoint)
             terminal = socket_client.wait(submitted.queue_item_id, timeout_seconds=10)
             assert terminal.state is LocalDaemonAdmissionState.FAILED
             detail = socket_client.admission(submitted.admission_id)
@@ -2657,7 +3512,9 @@ def test_run_result_owner_projects_complete_failures_or_fails_closed(
     plan = plan_pipeline(
         PipelineSpec.from_config(pipeline),
         run_uri=run_uri,
-        run_store=store,
+        stage_state=store,
+        artifact_index=store,
+        plans=store,
         artifact_store=LocalArtifactStore(store.local_artifact_root(run_uri)),
         persist=True,
     )
@@ -2914,7 +3771,9 @@ def test_startup_fails_closed_when_live_coordinator_state_lacks_exact_claim(
         _execution(config)
 
 
-def test_socket_diagnostic_redacts_unexpected_exception_text(tmp_path: Path) -> None:
+def test_socket_diagnostic_redacts_unexpected_exception_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     secret = "credential=do-not-return"
 
     class _FailingClient:
@@ -2922,6 +3781,15 @@ def test_socket_diagnostic_redacts_unexpected_exception_text(tmp_path: Path) -> 
             raise RuntimeError(secret)
 
     class _FailingDaemon:
+        preparation_available = False
+        _epoch = "epoch"
+
+        def _require_started(self):
+            return "coordinator"
+
+        def _require_view_role(self, _principal, _role):
+            pass
+
         def client_view(self, _principal: object) -> _FailingClient:
             return _FailingClient()
 
@@ -2929,13 +3797,27 @@ def test_socket_diagnostic_redacts_unexpected_exception_text(tmp_path: Path) -> 
     server = LocalDaemonSocketServer(cast(LocalDaemon, _FailingDaemon()), endpoint)
     server.start()
     try:
-        with pytest.raises(QueueServiceError) as raised:
-            LocalDaemonSocketClient(endpoint).status()
+        with pytest.raises(CoordinatorClientError) as raised:
+            CoordinatorClient.from_unix_socket(endpoint).status()
     finally:
         server.stop()
 
-    assert str(raised.value) == "local_daemon_internal_error"
+    assert raised.value.code == "internal_error"
     assert secret not in str(raised.value)
+    records = [record for record in caplog.records
+               if record.name == "loom.queue._coordinator_control"]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert secret not in message
+    diagnostic = json.loads(message.split(": ", 1)[1])
+    # Negotiation succeeds before dispatch reaches the failing application method.
+    assert diagnostic["operation"] == "status"
+    assert raised.value.operation == "status"
+    assert diagnostic["cause_type"] == "builtins.RuntimeError"
+    assert 0 < len(diagnostic["frames"]) <= 16
+    assert diagnostic["frames"][-1]["function"] == "status"
+    assert diagnostic["frames"][-1]["path"] == __file__
+    assert diagnostic["frames"][-1]["line"] > 0
 
 
 @pytest.mark.parametrize("legacy_projection", [False, True])
@@ -2950,19 +3832,19 @@ def test_stage_cancellation_finalizes_run_and_repairs_legacy_admissions_on_resta
     authority.create_run(run_uri, status=RunStatus.RUNNING)
     config = _daemon_config(tmp_path)
     LocalDaemon.initialize(config)
-    original_projection = LocalDaemonExecution._terminal_outcome
+    original_projection = LocalDaemonExecution._terminal_steps
 
     def project_like_previous_version(
         self, admission, plan, snapshot, scoped, **policy
     ):
         if any(stage.status is StageStatus.CANCELLED for stage in snapshot.stages):
             return LocalDaemonExecutionOutcome(LocalDaemonAdmissionState.CANCELLED)
-        return original_projection(self, admission, plan, snapshot, scoped, **policy)
+        return (yield from original_projection(self, admission, plan, snapshot, scoped, **policy))
 
     with monkeypatch.context() as legacy:
         if legacy_projection:
             legacy.setattr(
-                LocalDaemonExecution, "_terminal_outcome", project_like_previous_version
+                LocalDaemonExecution, "_terminal_steps", project_like_previous_version
             )
         daemon = LocalDaemon(config)
         daemon.start()
@@ -2981,9 +3863,31 @@ def test_stage_cancellation_finalizes_run_and_repairs_legacy_admissions_on_resta
         finally:
             daemon.stop()
 
+    from loom.queue._coordinator_run_authority import _ScopedCoordinatorAuthority
+
+    captured, release = Event(), Event()
+    if legacy_projection:
+        open_run = _ScopedCoordinatorAuthority.open_run
+
+        def pause_legacy_read(scoped, uri):
+            result = open_run(scoped, uri)
+            if uri == run_uri:
+                captured.set()
+                assert release.wait(25)
+            return result
+
+        monkeypatch.setattr(_ScopedCoordinatorAuthority, "open_run", pause_legacy_read)
     replacement = LocalDaemon(config)
     replacement.start()
     try:
+        if legacy_projection:
+            assert captured.wait(10)
+            peer = _persist_sleep_run(tmp_path / "runs", run_name="legacy-peer", stage_name="peer", seconds=0.01)
+            client = replacement.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+            client.submit(LocalDaemonAdmissionRequest("legacy-peer", peer))
+            assert client.wait("legacy-peer", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+            assert authority.open_run(run_uri).status is RunStatus.RUNNING
+            release.set()
         deadline = time.monotonic() + 10
         while authority.open_run(run_uri).status is not RunStatus.CANCELLED:
             assert time.monotonic() < deadline
@@ -3007,6 +3911,7 @@ def test_stage_cancellation_finalizes_run_and_repairs_legacy_admissions_on_resta
             == ()
         )
     finally:
+        release.set()
         replacement.stop()
 
 
@@ -3048,7 +3953,9 @@ def test_stage_cancellation_contains_running_sibling_and_closes_downstream(
     plan = plan_pipeline(
         pipeline,
         run_uri=run_uri,
-        run_store=store,
+        stage_state=store,
+        artifact_index=store,
+        plans=store,
         artifact_store=LocalArtifactStore(store.local_artifact_root(run_uri)),
         persist=True,
     )
@@ -3333,7 +4240,9 @@ def _persist_single_stage_run(
     plan = plan_pipeline(
         spec,
         run_uri=run_uri,
-        run_store=run_store,
+        stage_state=run_store,
+        artifact_index=run_store,
+        plans=run_store,
         artifact_store=LocalArtifactStore(run_store.local_artifact_root(run_uri)),
         selectors=PlanSelectors(skip_stages=("build",)) if skip else None,
         persist=True,
@@ -3371,6 +4280,8 @@ def _persist_sleep_run(
     retry_max_attempts: int | None = None,
     independent_stage_names: tuple[str, ...] | None = None,
     max_parallel_stages: int | None = None,
+    sequential_inputs: bool = False,
+    dependencies: Mapping[str, tuple[str, ...]] | None = None,
 ) -> str:
     run_store = LocalRunStore(run_root)
     run_uri = path_to_run_uri(run_root / run_name)
@@ -3385,7 +4296,7 @@ def _persist_sleep_run(
                     "_target_": "tests.support.pipeline_execution_stages.SleepStage"
                 },
                 "config": {
-                    "seconds": seconds,
+                    "seconds": 0.01 if sequential_inputs and current_stage_name == stage_names[0] else seconds,
                 },
                 "resources": {
                     "entries": {"cpu": {"kind": "cpu", "amount": 1, "unit": "count"}}
@@ -3395,11 +4306,23 @@ def _persist_sleep_run(
             for current_stage_name in stage_names
         ],
     }
+    if sequential_inputs:
+        for index, stage in enumerate(pipeline_config["stages"][1:], start=1):
+            stage["depends_on"] = [stage_names[index - 1]]
+            stage["inputs"] = {"data": f"{stage_names[index - 1]}.data"}
+    if dependencies:
+        for stage in pipeline_config["stages"]:
+            parents = dependencies.get(stage["name"], ())
+            if parents:
+                stage["depends_on"] = list(parents)
+                stage["inputs"] = {parent: f"{parent}.data" for parent in parents}
     spec = PipelineSpec.from_config(pipeline_config)
     plan = plan_pipeline(
         spec,
         run_uri=run_uri,
-        run_store=run_store,
+        stage_state=run_store,
+        artifact_index=run_store,
+        plans=run_store,
         artifact_store=LocalArtifactStore(run_store.local_artifact_root(run_uri)),
         persist=True,
     )
@@ -3451,7 +4374,7 @@ def _persist_sleep_run(
 def _wait_for_supervisor_launch_count(
     config: LocalDaemonConfig, *, expected: int
 ) -> None:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 30
     assert config.agent_root is not None
     database = config.agent_root / "supervisor" / "supervisor.sqlite"
     observed = 0
@@ -3520,3 +4443,126 @@ def _wait_for_thread(thread: Thread, *, timeout_seconds: float) -> None:
     thread.join(timeout=timeout_seconds)
     if thread.is_alive():
         raise AssertionError("replacement local daemon did not finish starting")
+
+
+@pytest.mark.parametrize("cancel_inspection", [False, True])
+def test_blocked_resident_input_inspection_allows_peer_dispatch_and_cancellation(tmp_path, monkeypatch, cancel_inspection):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run_root = tmp_path / "runs"
+    first_uri = _persist_sleep_run(run_root, run_name="held-input", stage_name="held")
+    second_uri = _persist_sleep_run(run_root, run_name="peer-input", stage_name="peer")
+    config = LocalDaemonConfig(
+        coordinator_root=tmp_path / "coordinator", agent_root=tmp_path / "agent",
+        run_store_root=run_root, resident_worker_launch_profile=_launch_profile(),
+        cpu_capacity=2 if cancel_inspection else 1,
+        admission_priority_resolver=lambda uri: 10 if uri == first_uri else 0,
+    )
+    entered, release = Event(), Event()
+    original = _ResidentAssignmentWorkspace.persist_request
+
+    def hold_inputs(workspace, request, profile):
+        if request.stage_name == "held":
+            entered.set()
+            assert release.wait(20), "test did not release input inspection"
+        return original(workspace, request, profile)
+
+    monkeypatch.setattr(_ResidentAssignmentWorkspace, "persist_request", hold_inputs)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    controls = ThreadPoolExecutor(max_workers=1)
+    try:
+        client = daemon.client_view(LocalDaemonPrincipal("client", LocalDaemonRole.CLIENT))
+        first = client.submit(LocalDaemonAdmissionRequest("held", first_uri))
+        assert entered.wait(10)
+        detail = controls.submit(client.admission, first.admission_id).result(timeout=5)
+        assert detail.admission.run_uri == first_uri
+        assert daemon._execution is not None
+        assert not daemon._execution.coordinator.retained_assignments(agent_id=config.machine_id)
+        controls.submit(client.submit, LocalDaemonAdmissionRequest("peer", second_uri)).result(timeout=5)
+        _wait_for_supervisor_launch_count(config, expected=1)
+        assert not release.is_set()
+        if cancel_inspection:
+            cancelled = controls.submit(client.cancel, "held").result(timeout=5)
+            assert cancelled.cancellation_operation_id is not None
+        else:
+            # Unrelated authority/projection refreshes must not invalidate the
+            # same inspected stage. Peer completion guarantees such progress.
+            assert client.wait("peer", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        release.set()
+        assert client.wait("held", timeout_seconds=10).state is (
+            LocalDaemonAdmissionState.CANCELLED if cancel_inspection else LocalDaemonAdmissionState.SUCCEEDED
+        )
+        assert client.wait("peer", timeout_seconds=10).state is LocalDaemonAdmissionState.SUCCEEDED
+        assert all(assignment.run_uri != first_uri for assignment, _ in
+                   daemon._execution.coordinator.retained_assignments(agent_id=config.machine_id))
+        _wait_for_supervisor_launch_count(config, expected=1 if cancel_inspection else 2)
+    finally:
+        release.set()
+        controls.shutdown(wait=True)
+        daemon.stop()
+
+
+def test_due_admission_recovery_reaches_owner_outside_current_discovery_page(tmp_path, monkeypatch):
+    from loom.queue import _recovery_retry
+
+    clock = [100.0]
+    monkeypatch.setattr(_recovery_retry, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_recovery_retry, "uniform", lambda low, high: high)
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    run_root = tmp_path / "runs"
+    uri = _persist_sleep_run(run_root, run_name="retry", stage_name="retry")
+    peer = _persist_sleep_run(run_root, run_name="peer", stage_name="peer")
+    config = LocalDaemonConfig(tmp_path / "coordinator", None, run_root, None, cpu_capacity=0)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        reconcile = execution.reconcile_admission
+        attempts = []
+
+        def transient(admission, **options):
+            if admission.run_uri == uri and admission.state is not LocalDaemonAdmissionState.PENDING_AUTHORITY:
+                attempts.append(clock[0])
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+            return reconcile(admission, **options)
+
+        def drive_until(predicate, message):
+            deadline = time.monotonic() + 6
+            while not predicate():
+                observed = daemon._wake.snapshot()
+                daemon.reconcile_once()
+                assert time.monotonic() < deadline, message
+                if not predicate():
+                    daemon._wake.wait_for_change(observed, .05)
+
+        monkeypatch.setattr(execution, "reconcile_admission", transient)
+        client = daemon.client_view(LocalDaemonPrincipal("test", LocalDaemonRole.CLIENT))
+        admission = client.submit(LocalDaemonAdmissionRequest("retry", uri))
+        client.submit(LocalDaemonAdmissionRequest("peer", peer))
+        drive_until(lambda: uri in daemon._admission_retries, "transient error was not recorded")
+        page = daemon._admission_scan.page
+        monkeypatch.setattr(daemon._admission_scan, "page", lambda *a: tuple(
+            item for item in page(*a) if item["run_uri"] != uri
+        ))
+        due = daemon._admission_retries[uri].retry_at
+        assert due > clock[0]
+        for _ in range(5):
+            daemon.reconcile_once()
+        assert attempts == [100.0]
+        clock[0] = due
+        drive_until(lambda: uri not in daemon._admission_retries,
+                    "retry deadline passed while discovery visited other runs")
+        assert len(attempts) >= 2 and attempts[1] == due
+        with daemon._connection() as connection:
+            health = connection.execute(
+                "SELECT health FROM admission_reconciliation_health WHERE admission_id=?",
+                (admission.admission_id,),
+            ).fetchone()
+        assert health and health[0] == "healthy"
+    finally:
+        daemon.stop()

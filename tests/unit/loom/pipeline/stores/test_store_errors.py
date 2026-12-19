@@ -33,6 +33,7 @@ def test_store_error_inheritance() -> None:
 
 def test_store_error_exports() -> None:
     assert stores.__all__ == [
+        "AttemptInputBinding",
         "ArtifactStore",
         "RunArtifactStore",
         "StageArtifactStore",
@@ -258,7 +259,6 @@ def test_store_error_exports() -> None:
         "DeferredReconciliationResult",
         "DeferredResultEnvelope",
         "reconcile_deferred_result",
-        "LegacyRunStore",
         "RunLifecycleStore",
         "RunDocumentStore",
         "RunFreshnessStore",

@@ -18,15 +18,12 @@ environment style is supported and Loom never creates or updates it while
 checking or running a stage:
 
 ```sh
-# From the Loom checkout (not this example subdirectory), choose one style.
+# Run from the Loom checkout.
 uv sync --locked --no-dev --extra config
 . .venv/bin/activate
-# Alternatively, using pip from a Python 3.12 virtualenv:
-# python3.12 -m venv .venv
-# . .venv/bin/activate
-# python -m pip install 'weave @ git+https://github.com/samcantrill/weave.git@388377b61cffbb225057082365f03cb0738996fd'
-# python -m pip install -e '.[config]'
 ```
+
+For pip, follow the [checkout installation instructions](../../../docs/downstream-installation.md#installing-a-checkout-with-pip).
 
 The automatic demo below creates a fresh temporary deployment; it does not use
 previously edited machine files. It runs a CPU stage, verifies its relayed JSON report on the
@@ -55,9 +52,10 @@ service. The observed descriptor is the coordinator's compatibility evidence;
 do not author project, environment, executor, VRAM, or GPU-fingerprint
 placeholders into the shared template.
 
-The generated credentials are for this localhost journey only. The example
-stops both services with their supported interrupt path and fails if either
-service or any supervised child remains alive.
+The generated credentials are for this localhost journey only. After verifying
+the report, the example drains the restarted agent so it can finish polling
+for work before shutdown. It stops both services with their supported
+interrupt path and fails if either service or any supervised child remains alive.
 
 For the manual route, return to this example directory with the selected
 environment activated. Set `LOOM_PROJECT_ROOT` to the directory containing this
@@ -99,6 +97,7 @@ The central discover-then-control flow is:
 loom queue daemon-agents --endpoint DAEMON_SOCKET --limit 10
 loom queue daemon-agent --endpoint DAEMON_SOCKET machine-B
 loom queue daemon-agent-drain \
+  --expected-coordinator-id COORDINATOR_ID \
   --endpoint DAEMON_SOCKET --operation-id maintenance-1 \
   --agent-id machine-B --session-id SESSION --config-revision CONFIG_REVISION \
   --pool default --reason maintenance
@@ -145,12 +144,14 @@ from weave import compose_config
 
 service = load_coordinator_service_config("coordinator.yaml", env_file="coordinator.env")
 profile = service.daemon.remote_profiles[0]
+composed = compose_config("pipeline.yaml")
+(work,) = composed.cfg.pipeline.stages
 receipt = prepare_managed_run(
     service,
-    compose_config("pipeline.yaml"),
+    composed,
     "remote-lifecycle",
     execution_requirements={
-        "work": ExecutionRequirement(
+        work.name: ExecutionRequirement(
             profile.project_fingerprint,
             profile.environment_fingerprint,
             profile.executor_fingerprint,

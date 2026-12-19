@@ -9,6 +9,99 @@ results. A client host needs no worker root, agent registration or supervisor.
 Closing a client releases its local resources. Submitted work continues under
 the coordinator and workers. Cancellation is a separate, explicit operation.
 
+## Submission Context
+
+Pass an optional `loom.runs.SubmissionContext(description=..., tags=...,
+metadata=...)` as `PrepareRunRequest.context`; `RunRequest` carries that same
+preparation request. Metadata is deeply immutable finite JSON data. String,
+numeric, boolean and null values retain their types. Application keys such as
+`status`, `commit` or `_target_` remain caller data and neither replace native
+evidence nor import code.
+
+The original context stays in the coordinator operation. Its `result.submission`
+includes the native accepted time and authenticated principal. A failed
+preparation keeps that identity and original reason even without a run URI.
+Replaying the same operation preserves these facts; changed nonempty context
+conflicts. Omitted and empty contexts preserve historical request digests.
+Clients require the `run-context-v1` capability before sending context.
+
+Before acknowledging publication/binding or admitting target work, the authority
+initializes annotations once. Effective authored runtime tags provide the baseline;
+explicit context tags win per key. Conflicting values supplied explicitly through
+both `run_options.tags` and context are rejected before submission. Later
+reconciled submissions retain their own reasons and link to the same run without
+replacing its initial annotations. Context does not enter stage or artifact
+fingerprints, worker arguments, or captured configuration.
+
+`client.get_run_context(run_uri)` returns `RunContext`: current annotations,
+the initializing submission, at most 20 native submission links, their retained
+total count, and existing run inspection. Use native operation lookup for each
+linked submission. Inspection preserves failed stages alongside committed output
+references; it does not download artifacts or execute work. Missing authority,
+original submission or inspection evidence is reported in `unavailable`.
+The authority store is the only source of mutable annotations and notes. Runs
+without annotations report `annotations_unknown`; inspection does not synthesize
+labels or note attribution from `runtime.json`. Captured runtime configuration
+remains immutable evidence, separate from annotations.
+
+Limits advertised by the handshake are 16 KiB UTF-8 description text, 48 KiB
+serialized context, 128 tag keys, 128-byte tag/metadata keys and 1 KiB tag values.
+These limits apply to all initial effective tags, including authored-only tags
+when context is omitted. Oversized resolved annotations fail preparation with
+`invalid_context` before successful binding or target execution.
+The complete encoded request must also fit the 64 KiB transport limit. Values
+are rejected, never silently truncated. `RunInspectionHttpClient.get_run_context`
+provides the same read for an enrolled HTTPS QUERY principal; that role cannot
+submit or mutate work.
+
+## Editing Annotations And Appending Notes
+
+```python
+current = client.get_run_context(run_uri).annotations
+updated = client.patch_run_annotations(
+    run_uri, mutation_id="review-17", expected_revision=current.revision,
+    set_tags={"review": "ready"}, remove_tags=("needs_review",),
+    set_metadata={"checked": True, "optional_value": None},
+)
+note = client.append_run_note(
+    run_uri, mutation_id="observation-17", text="Evaluation still pending.",
+)
+page = client.list_run_notes(run_uri, limit=20)
+```
+
+Patches preserve unrelated keys. Metadata sets replace one top-level value;
+setting null retains the key, while `remove_metadata` removes it. Omitting
+`description` preserves it, and `description=None` clears it. Setting and removing
+the same key is invalid. Patch input and resulting annotations obey the advertised
+context limits; native note appends are at most 16 KiB UTF-8. The complete encoded request must
+fit 64 KiB on either transport, including escaping and the control envelope.
+
+Annotation revision is independent of lifecycle revision. A stale revision raises
+`CoordinatorClientError` with `code="conflict"` and `ids.current_revision`.
+Re-read and deliberately rebase with a new mutation ID. For an uncertain response,
+repeat the exact request with the same ID: the durable receipt is checked before
+CAS and returns the original committed result even after later edits. IDs are
+scoped to `(run_uri, authenticated principal)` across both patch and note writes.
+Mutation IDs are nonempty strings of at most 128 UTF-8 bytes.
+Changing the request or switching its operation under the same ID conflicts;
+another run may independently reuse that ID. Receipts persist without expiry.
+
+Notes need no annotation CAS and do not advance its revision. The authority records
+native UTC time and the authenticated caller; caller-supplied author/time fields
+are rejected. Notes are append-only: corrections are new notes. Pages contain at
+most 50 entries and 768 KiB of encoded note records in time/note-ID order,
+and `page.next_cursor` continues the live view. For a run without annotations,
+an explicit first patch uses revision zero and starts from empty labels; a first
+note append leaves annotation revision zero. Neither operation imports runtime
+labels or notes or invents an original submission. Reusing a run preserves its
+existing annotations and original owner; absent original ownership stays unknown.
+Existing captured configuration, submission intent, lifecycle state, fingerprints
+and artifacts remain unchanged. Retired imported notes with unknown attribution
+are not accepted; regenerate obsolete state instead of importing it.
+
+`RunInspectionHttpClient.list_run_notes` is available to QUERY principals. Writes
+require CLIENT authority; reads never promote a caller or trigger a mutation.
+
 ## Choose A Connection
 
 ```python
@@ -136,6 +229,8 @@ results reuse native models at their existing import paths.
 Pages accept integer limits from 1 to 100. Preparation aliases/modes are empty
 when that capability is unavailable. Connection metadata describes supported
 policy and identity; it is not a reservation or proof of later authorization.
+Unix and HTTPS connections advertise the same enabled preparation and reconciled
+run capabilities. HTTPS also advertises its authenticated application transport.
 
 The bounded observation methods accept finite durations from 0 to 25 seconds.
 Zero performs one nonblocking observation. `TIMEOUT` means the window ended;
@@ -235,18 +330,165 @@ loom queue daemon-cancel --connection /path/to/client.yaml example-001 --format 
 
 Substitute `--endpoint /run/loom/coordinator.sock` on the coordinator host.
 Guard a reconnect with `--expected-coordinator-id ID_FROM_RECEIPT`. CLI page
-defaults remain 100 and legacy CLI wait durations renew bounded observations
-where needed. Administration, recovery and role initialization retain their
-separately authorized interfaces; see [CLI details](cli.md).
+defaults remain 100; Python client pages default to 20. Terminal waits renew
+bounded observations. A single `wait_admission` or `wait_operation` observation
+accepts `timeout_seconds` from 0 to 25; timeout does not cancel work.
 
-`LocalDaemonSocketClient` remains available at its established import path. Its
-constructor, page default of 100, timeout keywords, `AdmissionNotFoundError`,
-other legacy queue errors and terminal `TimeoutError` are preserved. Its
-old-server subset does not require the new capability handshake. The original
-Unix inspection adapter preserves its broader local entrypoint; the new facade
-uses the managed-admission restriction on both transports. Query-only inspection
-retains its distinct read-only credential policy.
+Use `CoordinatorClient` for ordinary control and `CoordinatorOperatorClient` for
+administration. Both transports require the current control handshake and managed
+admission for run inspection. Query-only inspection retains its distinct
+read-only credential policy. The old socket adapter and its alternate request,
+error and timeout signatures have been removed.
 
-The facade and compatibility adapter share lower-level control behavior and
-codecs. `loom.coordinator` combines these values with diagnostics above queue;
-queue/runtime modules do not import the facade or an MCP SDK. The native facade is the supported run control API; old whole-run queue execution APIs are removed.
+The operator client owns `control_agent`, `retire`, `agent_retirement_ready`,
+`reload_scheduling`, `recover_unknown`, `recover_time`, `replace_agent_session`
+and `reconcile_once`. Mutations require an expected coordinator ID from the
+connection binding or explicit argument. Existing typed requests, scope checks,
+operation replay and recovery/containment proofs remain authoritative. Read
+operator status with `observe_status`; ordinary client `status` is a different
+role. Use `--connection` or `--endpoint` for the corresponding administration CLI
+commands; see [CLI details](cli.md).
+
+`CoordinatorClientError` preserves classified failures and mutation outcomes:
+`not_applied`, `applied` or `unknown`. Lost responses after dispatch are unknown;
+clients do not automatically repeat a mutation. Resolve or replay the exact
+operation using its existing owner contract. A recovery conflict refused before
+intent admission is `not_applied`; a later conflict can follow durable intent or
+containment evidence and remains `unknown`. Other administrative errors after
+dispatch likewise do not imply refusal without authoritative evidence.
+`loom.coordinator` combines queue
+control values with diagnostics above queue; queue/runtime modules do not import
+the facade or an MCP SDK.
+
+For explicitly authorized configuration, agent, ownership and settlement facts,
+see [native operator observations](operator-observations.md).
+
+### Bounded run explanations
+
+`CoordinatorClient.explain_run(operation_id, timeout_seconds=25)` reads one
+operation and its target inspection without initializing services, waiting for
+completion, cancelling or submitting. `loom runs explain --operation-id ID
+--deployment PATH` uses this operation; `--format json` returns one JSON envelope.
+An unknown operation remains `not_found`, including an unretained maintenance
+refusal. A previously received refusal can be explained with
+`loom.diagnostics.run_explanation.explain_run(None, operation_id=ID,
+error_code="maintenance_in_progress")`; the current gate cannot establish a
+past refusal.
+
+`loom.diagnostics.run_explanation.explain_run(inspection)` is the shared pure
+projection for Python, CLI inspection text and existing MCP inspection text.
+MCP structured inspection retains its native success/failure union. Raw
+inspection v1 encoding is unchanged. `RunObservation.detail` retains the existing
+native admission owner detail for explanation only; its ordinary observation
+serialization stays compatible. The pure projection also accepts that detail
+explicitly as `explain_run(inspection, detail=detail)`. The existing MCP inspection
+binding reads this detail within the same deadline and keeps unavailable or denied
+supplemental evidence visible without discarding the authorized inspection.
+
+Bounded explanations retain native scheduling, assignment and result states in
+the same owner-labelled axis shape. Extra assigned-agent session facts come from
+the existing native session owner; ordinary consumers receive no private SQL or
+operator control authority. Truncation is explicit. Raw journals, private paths
+and profile configuration are not copied into explanation facts.
+
+Reasons distinguish waiting for capacity, incompatible profiles, disconnected or
+drained assigned agents, preparation, unknown process ownership, publication,
+cancellation containment, maintenance refusal and unavailable owners. The
+retained native code remains evidence; a presentation reason is not a lifecycle
+transition. Suggested actions never execute recovery. Missing revision/time and
+unknown or stale freshness stay visible. Independently read owners do not form
+an atomic snapshot, and a successful logical result remains successful while
+cleanup is pending or a later owner cannot be reached. No remote logs are needed.
+
+### Recovery cleanup preview
+
+`client.preview_recovery_cleanup(run_uri)` inspects retained assignments for one
+managed run. It returns each assignment's stage/attempt identity, retained
+payload bytes, reclaimable payload bytes, eligibility, and explicit blocking
+reasons. This is read-only: the response is neither a release reservation nor a
+deletion capability. The normal managed-run authorization applies.
+
+```python
+preview = client.preview_recovery_cleanup(run_uri)
+for attempt in preview["entries"]:
+    print(attempt["attempt_id"], attempt["retained_payload_bytes"], attempt["reasons"])
+```
+
+Sizes come from the coordinator-pinned recovery inventory, not a recursive
+payload hash or a filesystem free-space estimate. The preview is bounded to
+1,000 assignments per run. Restart admission continues to verify payload bytes.
+Older producers without a complete diagnostic-publication declaration remain
+ineligible. Pending provider settlement, recovery-dependent work, uncommitted
+outputs, and unpublished logs also block release. This preview does not change
+scientific status or remove existing evidence.
+
+A producer may declare `loom.recovery_complete` on a committed output, with
+`schema_version: 1` and `required_outputs` containing exactly the action's output
+names. This is the application owner's assertion that all needed application
+state (including histories, profiles, configuration and promised checkpoints)
+is in those publications; Loom does not interpret scientific schemas. Absence
+of this assertion keeps historical workspaces retained.
+
+For such shared-output attempts, native retention also includes settled stdout,
+stderr and any traceback in `_loom/logs/` within the same immutable publication.
+`loom.execution_logs` maps stream names to these inventory members. These paths
+are derived by the runtime from assignment ownership, never accepted as host
+paths supplied by application metadata. Publication runs after process-group
+containment. Replay can use the committed publication after assignment logs
+have been removed. Recovery preview checks this published log inventory rather
+than assuming an empty or missing log stream was successfully retained.
+
+An operator with the explicit `cleanup_recovery` action for the assignment's
+machine can release one eligible recovery tree. Machine scope uses the logical
+`agent_id` from the assignment's recorded session (for example, `quark`), not
+that machine's storage-root identity `agent_root_id`:
+
+```python
+receipt = operator.release_recovery(
+    run_uri,
+    assignment_id,
+    operation_id="cleanup-my-attempt",
+    reason="Scientific outputs and diagnostics are durably published",
+    expected_coordinator_id=coordinator_id,
+)
+```
+
+Keep these arguments unchanged when retrying. A durable coordinator reservation
+is keyed to the assignment and exact request. It is created under the same
+transaction boundary used to acquire recovery predecessors; an active dependent
+or unsettled provider prevents reservation. The original seal receipt remains in
+the coordinator journal. Only the reserved recovery tree's filesystem retention
+marker is retired, after which normal cleanup checks and append-only cleanup
+results apply. Scientific publications keep their retention markers.
+
+A per-assignment advisory lock serializes duplicate deletion requests without
+holding the coordinator write transaction during filesystem traversal. Its small
+lock file remains under the coordinator's `recovery-cleanup-locks/` directory so
+concurrent waiters cannot acquire different lock inodes. Interrupted deletion is
+resumed from the reservation, including after the filesystem marker is removed.
+A failed cleanup reports zero reclaimed bytes and leaves scientific status
+unchanged. The preview reports the reservation state and operation ID after
+release begins; a completed request returns its existing receipt on replay.
+
+## Submission and stage timing
+
+The client's bounded `loom.phase_timings` diagnostics record `submission_sent`
+after negotiation, immediately before the native submission exchange.
+`submission_acknowledged` follows successful decoding of the durable reply.
+A lost reply can leave a send with no acknowledgement. A successful replay
+records its own send and acknowledgement under the original identity.
+
+For managed work, `assignment_received` identifies the delivered assignment.
+`supervisor_launch` records creation of the supervised root. In
+`executor_metadata.native_timings.spans`, `stage_run_entered` and
+`stage_run_returned` bracket the project's actual call, including a preparation
+child's call. A raised exception produces `stage_run_raised`. A construction
+failure or cancellation before invocation produces no entry. Workers return
+these guest-clock observations with their existing result. An abrupt worker
+loss can leave the invocation unobserved. `terminal_acknowledged` identifies
+acknowledgement of the result and `assignment_released` follows final release.
+
+Match observations by operation, stage-work, attempt and assignment identifiers.
+Use monotonic nanoseconds within a single process clock and UTC across clocks,
+reporting the measured clock uncertainty with cross-host differences. Diagnostic
+spans are best effort and bounded. A missing boundary leaves its interval unknown.

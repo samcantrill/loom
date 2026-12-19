@@ -188,6 +188,35 @@ the supported behavior; the authoritative contracts and phase ownership remain i
   degrades and pauses new scheduling, withholds retained offers, and requires
   coherent time/session reconciliation rather than extending stale capacity.
 
+### Retained resident launch observation
+
+Saved launch/profile/receipt decoding validates serialized identity without
+inspecting the original inputs. Command projection uses the retained runtime,
+environment and allocation evidence; it does not resolve or traverse dataset,
+snapshot or predecessor trees. Existing launch replay observes the same accepted
+operation rather than preparing another execution. Current and supported legacy
+launch digests and resource-control representations retain their interpretation.
+
+Before accepting a genuinely new launch, the process owner qualifies actual
+paths, root challenges, supported file types and container resource bindings.
+Those checks use the bounded external-work path, outside database writer
+transactions. A positive pre-acceptance rejection may establish no-start;
+transport failure, timeout or lost reply never supplies that proof.
+
+Completed result collection can proceed with original inputs unavailable when
+the exact ownership records, result evidence and retained outputs remain
+available. It still requires qualified containment, result integrity, verified
+output closure and publication before releasing provider claims. Command
+reporting does not revisit inputs. Corrupt or missing outputs remain conflicts,
+not successful completion.
+
+Foreground recovery reports redacted assignment/operation identity, the failing
+external step, underlying exception type and dispatch uncertainty. Identical
+failures are rate-limited and use bounded cooperative backoff, reset on journal
+progress. This does not add persisted recovery state or change unknown outcomes.
+Replacing an old live supervisor requires a separately qualified terminal
+handoff; a new client or worker-result success alone is insufficient.
+
 ### Guarded-recovery operator procedure
 
 Use guarded recovery only for an assignment whose ordinary result is unknown.
@@ -286,6 +315,7 @@ it with the same recovery ID on every retry:
 
 ```bash
 loom queue daemon-recover-unknown \
+  --expected-coordinator-id COORDINATOR_ID \
   --endpoint COORDINATOR_SOCKET \
   --request recovery.json \
   --format json
@@ -296,6 +326,7 @@ the fence:
 
 ```bash
 loom queue daemon-replace-agent-session \
+  --expected-coordinator-id COORDINATOR_ID \
   --endpoint COORDINATOR_SOCKET \
   --operation-id replace-machine-b-2026-08-27 \
   --agent-id machine-b \
@@ -535,10 +566,51 @@ Apptainer/Singularity:
 An enabled policy uses the built-in subprocess runner's foreground PID namespace
 (`--pid --no-init=false`). The currently verified path is Linux with pidfds and
 non-reaping child waits, running SingularityCE 3.10.4 (including the `-focal`
-build). Other runtimes, injected runners, and instance/join modes are not admitted
+build), 4.1.1 or 4.1.5, or the explicit `loom-apptainer-guard` version 1 command described
+below. These are specific verified selections, not a version range.
+Other runtimes, injected runners, and instance/join modes are not admitted
 for enabled timeouts. Static capability diagnostics describe this supported
 path; they do not probe a remote execution host. Unsupported selections fail with
 an actionable message and an `unsupported` attempt outcome.
+
+Container supervision uses Python's standard pidfd wrappers when available.
+For portable Python builds without those optional wrappers, a private adapter
+supports the Linux x86-64 LP64 syscall ABI. Admission opens a descriptor for its
+own process and probes signaling through that descriptor before launching a
+payload. Unsupported kernels, ABIs or denied operations refuse admission. The
+adapter preserves kernel process identities and close-on-exec descriptors; it
+never substitutes numeric-PID signaling. This capability does not qualify a new
+container runtime or change the specific runtime versions above. Other service
+or fleet lifecycle paths retain their own interpreter capability requirements.
+
+`loom-apptainer-guard` is an opt-in foreground execution command for Apptainer
+1.5.3 with util-linux `unshare` 2.37.4. Select its installed absolute path as the
+Apptainer command; direct Apptainer 1.5.3 remains unqualified for these timeout
+claims. The guard's `--version` reports its own protocol identity. At execution,
+it checks both component versions inside a new owned user/mount/PID namespace
+before starting the payload. `LOOM_APPTAINER_GUARD_RUNTIME` and
+`LOOM_APPTAINER_GUARD_UNSHARE` can select executable paths; otherwise the selected
+host PATH resolves `apptainer` and `unshare`. Invalid explicit selections refuse
+without fallback. Only `exec` and `--version` are supported; use the real runtime
+for separately authorized image builds.
+
+The guard maps the caller's UID and primary GID to themselves and retains the
+original process group. Its
+stable PID-one Python shim stays alive while the runtime executes and retains
+unshare's parent-death kill behavior. It never execs the runtime or changes its
+credentials: either can otherwise lose that parent-death boundary. Namespace
+termination includes the runtime's host-side FUSE image helpers, even when they
+create another process group. Merely observing Apptainer's inner payload init
+does not cover those helpers. Version checks and payload children all remain
+inside the outer namespace. Existing direct Singularity commands and omitted
+guard selection keep their behavior.
+
+This requires permitted unprivileged user namespaces, the selected executable
+and helper paths, and a compatible host Python. It changes no host mount or
+network namespace and needs no sudo, daemon, cgroup delegation or external
+service. Host temp/cache paths and container temporary binds remain explicit
+deployment selections. Exact installed runtime, filesystem and GPU behavior
+still require site qualification; a version report alone does not supply it.
 
 The deadline includes runtime admission and launch. Expiry remains the primary
 failure, followed by at most two seconds of TERM grace and two seconds of KILL
@@ -769,9 +841,20 @@ class PipelineEventRecord:
     causal_predecessor: EventResourceRef | EventReference | None = None
 ```
 
-Schema-version 2 records use `occurred_at` and resource references. Existing
-schema-version 1 records with `timestamp` and `scope` remain readable through
-compatibility projection; reading an old `events.jsonl` does not rewrite it.
+Only schema-version 2 records are supported. They use `occurred_at`,
+`primary_resource` and `related_resources`; the former `timestamp`/`scope`
+record aliases and schema-v1 conversion methods are removed. Retired event logs
+are refused without rewriting or appending to them. Database audit readers
+require the retained current event JSON and never reconstruct events from
+historical individual columns.
+
+`PipelineEvent` is the current append request. Its run/stage scope is resolved
+when the store assigns the run URI and sequence. `PipelineEventRecord.from_event`
+preserves its event ID and explicit timestamp, using the store clock only when
+the request omitted a timestamp. Stores use `matches_event` for exact replay
+checks. A directly constructed new record gets an opaque ID unless supplied;
+deserialization always requires the existing ID and leaves it unchanged.
+
 Event payloads must be plain-data mappings. Local stores allocate contiguous
 per-run sequence numbers and append one JSON object per line to
 `<run_dir>/events.jsonl`.

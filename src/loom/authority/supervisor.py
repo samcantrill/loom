@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TextIO, cast
 
+from loom._proc_stat import read_process_stat
+from loom._pidfd import open_pidfd, send_pidfd_signal
 from loom.pipeline.stores import (
     AuthorityBackendKind,
     AuthorityDeploymentProfile,
@@ -284,6 +286,7 @@ def start_authority_supervisor(
         command="start",
     )
     resolved_port = _port(port)
+    _inspect_existing_repository(resolved_state_dir)
     try:
         with AuthorityLifecycleLocks.acquire(
             state_dir=resolved_state_dir,
@@ -326,6 +329,7 @@ def _start_authority_supervisor_locked(
     resolved_workspace_root = workspace_root
     resolved_workspace_id = workspace_id
     resolved_port = port
+    _inspect_existing_repository(resolved_state_dir)
     existing = _read_state_if_present(resolved_state_dir)
     if existing is not None and _state_process_state(existing) is (
         AuthoritySupervisorProcessState.RUNNING
@@ -777,6 +781,7 @@ def restart_authority_supervisor(
     )
     resolved_workspace_id = _workspace_id(workspace_id, resolved_workspace_root)
     resolved_port = _port(port)
+    _inspect_existing_repository(resolved_state_dir)
     try:
         with AuthorityLifecycleLocks.acquire(
             state_dir=resolved_state_dir,
@@ -838,6 +843,13 @@ def restart_authority_supervisor(
             *result.diagnostics,
         ),
     )
+
+
+def _inspect_existing_repository(state_dir: Path) -> None:
+    """Refuse unsupported retained state before lifecycle locks or process effects."""
+    repository = AuthorityRepository(state_dir)
+    if repository.database_path.exists() or supervisor_state_path(state_dir).exists():
+        repository.read_identity()
 
 
 def rotate_authority_repository_generation(
@@ -1188,7 +1200,7 @@ def _terminate_process(
             _reap_exited_child(state.pid)
             return True
         try:
-            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            send_pidfd_signal(pidfd, signal.SIGTERM)
         except ProcessLookupError:
             _reap_exited_child(state.pid)
             return True
@@ -1196,7 +1208,7 @@ def _terminate_process(
             _reap_exited_child(state.pid)
             return True
         try:
-            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            send_pidfd_signal(pidfd, signal.SIGKILL)
         except ProcessLookupError:
             _reap_exited_child(state.pid)
             return True
@@ -1233,10 +1245,8 @@ def _matching_process_is_live(state: AuthoritySupervisorState) -> bool | None:
 
 
 def _open_verified_pidfd(state: AuthoritySupervisorState) -> int | None:
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        return None
     try:
-        pidfd = os.pidfd_open(state.pid)
+        pidfd = open_pidfd(state.pid)
     except (OSError, ProcessLookupError):
         return None
     try:
@@ -1271,20 +1281,14 @@ def _reap_exited_child(pid: int) -> None:
 def _process_start_ticks(pid: int) -> str | None:
     """Read Linux's immutable process start identity when the host exposes it."""
 
-    stat_path = Path(f"/proc/{pid}/stat")
     try:
-        value = stat_path.read_text(encoding="utf-8")
+        return read_process_stat(pid).start_ticks
     except FileNotFoundError as exc:
         if _process_running(pid):
             return None
         raise ProcessLookupError(pid) from exc
-    except OSError:
+    except (OSError, ValueError):
         return None
-    closing_parenthesis = value.rfind(")")
-    fields = value[closing_parenthesis + 2 :].split()
-    if closing_parenthesis < 0 or len(fields) <= 19:
-        return None
-    return fields[19]
 
 
 def _captured_process_start_ticks(pid: int) -> str | None:

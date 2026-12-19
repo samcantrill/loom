@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.support.preparation_reports import load_report
+
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -15,6 +17,7 @@ from typing import Any, cast
 import pytest
 
 from loom.diagnostics import PreflightStatus
+from loom.serialization.configuration import read_configuration_json
 from loom.pipeline.execution.models import (
     STAGE_WORKER_REQUEST_SCHEMA_VERSION,
     StageWorkerRequest,
@@ -23,7 +26,8 @@ from loom.pipeline.execution.models import (
 from loom.pipeline.planning import ExecutionPlan
 from loom.pipeline.runtime.options import RunOptions
 from loom.pipeline.status import StageStatus
-from loom.pipeline.stores import LocalArtifactStore, LocalRunStore
+from loom.pipeline.stores import LocalRunStore
+from loom.pipeline.stores.input_lineage import binding_evidence
 from loom.preparation import (
     decode_preparation_report,
     preparation_checks_allow_publication,
@@ -236,6 +240,13 @@ def _child(tmp_path: Path, *, fault: str | None = None, invocation: bool = False
             "resource_selection": {"account_for": [], "enforce": []},
         },
     )
+    worker_request = replace(
+        worker_request,
+        metadata={
+            "attempt_input_bindings": [],
+            "attempt_input_evidence": binding_evidence(()),
+        },
+    )
     claim = ResourceClaim(
         "cpu",
         ResourceClaimContractDescriptor("cpu", 1, "loom.cpu.claim.v1"),
@@ -324,9 +335,7 @@ def test_real_child_composes_once_and_publisher_replays_plain_recipe_evidence(
 ) -> None:
     service, binding, result, workspace, counter = _child(tmp_path)
     assert result.status is StageStatus.SUCCEEDED, result.failure
-    report = LocalArtifactStore(workspace.root / "artifacts").load(
-        result.outputs["report"]
-    )
+    report = load_report(workspace.root / "artifacts", result.outputs["report"])
     assert isinstance(report, dict)
     composed, requirements, preflight = decode_preparation_report(
         report, expected=binding
@@ -356,7 +365,7 @@ def test_real_child_composes_once_and_publisher_replays_plain_recipe_evidence(
     store = LocalRunStore(service.daemon.run_store_root)
     snapshot = store.read_config_snapshot(receipt.run_uri, "resolved")
     assert snapshot is not None
-    resolved = json.loads(snapshot)
+    resolved = cast(Any, read_configuration_json(snapshot))
     assert resolved["pipeline"]["stages"][0]["config"] == {"value": 41}
     assert store.read_recipe_manifest(receipt.run_uri) == tuple(
         report["composition"]["recipe_manifest"]
@@ -402,9 +411,7 @@ def test_real_child_preserves_failed_checks_or_native_worker_failure(
         assert result.failure is not None and not result.outputs
     else:
         assert result.status is StageStatus.SUCCEEDED, result.failure
-        report = LocalArtifactStore(workspace.root / "artifacts").load(
-            result.outputs["report"]
-        )
+        report = load_report(workspace.root / "artifacts", result.outputs["report"])
         if fault == "portability":
             with pytest.raises(QueueServiceError, match="path-bearing"):
                 decode_preparation_report(report, expected=binding)
@@ -420,9 +427,8 @@ def test_real_child_preserves_failed_checks_or_native_worker_failure(
 def test_preparation_report_requires_its_exact_selected_profile(tmp_path: Path) -> None:
     _service, binding, result, workspace, _counter = _child(tmp_path)
     assert result.status is StageStatus.SUCCEEDED
-    report = LocalArtifactStore(workspace.root / "artifacts").load(
-        result.outputs["report"]
-    )
+    report = load_report(workspace.root / "artifacts", result.outputs["report"])
+    assert binding.profile_descriptor is not None
     other = replace(
         binding, profile_descriptor={**binding.profile_descriptor, "revision": "v2"}
     )
@@ -435,8 +441,9 @@ def test_preparation_report_requires_its_exact_selected_profile(tmp_path: Path) 
         )
 
 
+@pytest.mark.parametrize("existing", (False, True))
 def test_ordered_invocation_reaches_checked_report_and_published_runtime(
-    tmp_path: Path,
+    tmp_path: Path, existing: bool,
 ) -> None:
     from loom.queue.local_daemon_runtime import load_managed_local_runtime_record
     from loom.pipeline.stores.coordinator_authority import (
@@ -448,7 +455,7 @@ def test_ordered_invocation_reaches_checked_report_and_published_runtime(
     assert result.status is StageStatus.SUCCEEDED, result.failure
     report = cast(
         dict[str, Any],
-        LocalArtifactStore(workspace.root / "artifacts").load(result.outputs["report"]),
+        load_report(workspace.root / "artifacts", result.outputs["report"]),
     )
     composed, requirements, preflight = decode_preparation_report(
         report, expected=binding
@@ -468,9 +475,39 @@ def test_ordered_invocation_reaches_checked_report_and_published_runtime(
         ]
         == report["invocation"]
     )
-    receipt = prepare_managed_run(
-        service, composed, "target-1", execution_requirements=requirements
+    from loom.pipeline.stores import LocalArtifactStore
+    from loom.preparation import CoordinatorPreparation
+
+    publisher = CoordinatorPreparation(service)
+    request = PrepareRunRequest(
+        binding.operation_id, "target-1", PreparationSource("shared", "projects", "example", (".",)),
+        "pipeline.yaml", "existing-project",
     )
+    reference = result.outputs["report"]
+    path = LocalArtifactStore(workspace.root / "artifacts").local_path(reference)
+    checked = publisher._read_publication_inputs(
+        service.daemon, request, binding, reference, path,
+    )
+    assert checked.preflight == preflight.to_dict()
+    target_path = service.daemon.run_store_root / "target-1"
+    original = None
+    if existing:
+        original = prepare_managed_run(service, composed, "target-1", execution_requirements=requirements)
+    target_files = {f: f.stat().st_mtime_ns for f in target_path.rglob("*") if f.is_file()}
+
+    # The committed child survives loss of temporary data on either side of
+    # target creation. Recovery reads the same report without running the child.
+    target, _ = cast(tuple[Any, Any], checked.publication_data)
+    (Path(target.rendered_config.directory.name) / "run/config/resolved.yaml").unlink()
+    with pytest.raises(OSError):
+        publisher.publish_target(service.daemon, request, checked)
+    assert target_path.exists() == existing
+
+    checked = publisher._read_publication_inputs(service.daemon, request, binding, reference, path)
+    receipt = publisher.publish_target(service.daemon, request, checked)
+    if existing:
+        assert receipt == original
+        assert {f: f.stat().st_mtime_ns for f in target_path.rglob("*") if f.is_file()} == target_files
     store = LocalRunStore(service.daemon.run_store_root)
     record = cast(
         dict[str, Any], load_managed_local_runtime_record(store, receipt.run_uri)

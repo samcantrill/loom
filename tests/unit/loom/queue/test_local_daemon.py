@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
@@ -12,7 +13,7 @@ from pathlib import Path
 from shutil import copyfile
 import sqlite3
 import sys
-from threading import Event, Lock
+from threading import Event, Lock, current_thread
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,29 +22,16 @@ import pytest
 
 from loom.coordinator import CoordinatorClient, CoordinatorClientError
 import loom.queue.local_daemon_execution as local_daemon_execution
-import loom.queue.local_daemon as local_daemon_module
-from loom.queue import (
-    AdmissionNotFoundError,
-    AgentControl,
-    CoordinatorSchedulingReload,
-    LocalDaemon,
-    LocalDaemonAdmissionRequest,
-    LocalDaemonAdmissionState,
-    LocalDaemonConfig,
-    LocalDaemonSchedulingComponents,
-    LocalDaemonPrincipal,
-    LocalDaemonRole,
-    LocalDaemonSocketClient,
-    LocalDaemonSocketServer,
-    ManagedRecoveryTarget,
-    RecoverUnknownAssignment,
-    QueueConflictError,
-    QueueServiceError,
-    QueueStorageError,
-    ResidentWorkerLaunchProfile,
-    TimeRecoveryRequest,
-)
+from loom.queue import AdmissionNotFoundError, AgentControl, CoordinatorSchedulingReload, LocalDaemon, LocalDaemonAdmissionRequest, LocalDaemonAdmissionState, LocalDaemonConfig, LocalDaemonSchedulingComponents, LocalDaemonPrincipal, LocalDaemonRole, LocalDaemonSocketServer, ManagedRecoveryTarget, RecoverUnknownAssignment, QueueConflictError, QueueServiceError, QueueStorageError, ResidentWorkerLaunchProfile, TimeRecoveryRequest
+from loom.coordinator import CoordinatorOperatorClient
 from loom.queue._remote_stage_execution import ResidentProfileDescriptor
+from loom.queue._managed_local import (
+    AssignmentState,
+    ClaimCommand,
+    ClaimOutcome,
+    ManagedAssignment,
+    ObserveRequest,
+)
 from loom.queue.agent_sessions import (
     AgentControlKind,
     AgentOffer,
@@ -55,7 +43,6 @@ from loom.queue.agent_sessions import (
     TransportPrincipalPolicy,
 )
 from loom.pipeline.orchestration import (
-    CoordinatorStoreError,
     ExecutionRequirement,
     SchedulingProjectionState,
     StageWorkRecord,
@@ -79,6 +66,7 @@ from loom.pipeline.stores.sqlite_authority import SQLitePerRunAuthorityStore
 from loom.scheduling import (
     FifoSchedulingPolicy,
     ResourceClaimContractDescriptor,
+    ResourceClaim,
     TargetConstraintEvaluator,
 )
 
@@ -156,6 +144,8 @@ def test_operational_admission_reads_are_bounded_and_keyset_ordered(
         ).fetchone()[0]
     daemon._coordinator_lock = object()
     daemon._agent_lock = object()
+    # This isolated read fixture supplies the complete current connection identity.
+    daemon._epoch = "read-fixture-epoch"
     with daemon._connection() as conn:
         for sequence, admission_id in (
             (1, "admission-b"),
@@ -236,11 +226,12 @@ def test_operational_admission_reads_are_bounded_and_keyset_ordered(
     server = LocalDaemonSocketServer(daemon, config.endpoint)
     server.start()
     try:
-        socket_detail = LocalDaemonSocketClient(config.endpoint).admission(
+        socket_detail = CoordinatorClient.from_unix_socket(config.endpoint).admission(
             "admission-b"
         )
-        with pytest.raises(AdmissionNotFoundError):
-            LocalDaemonSocketClient(config.endpoint).admission("missing-admission")
+        with pytest.raises(CoordinatorClientError) as missing:
+            CoordinatorClient.from_unix_socket(config.endpoint).admission("missing-admission")
+        assert missing.value.code == "not_found"
     finally:
         server.stop()
     assert socket_detail.admission == direct_detail.admission
@@ -307,7 +298,29 @@ def test_coordinator_client_unix_handshake_and_identity_guard(tmp_path: Path) ->
         description = client.describe_connection()
         assert description.transport == "unix"
         assert description.coordinator_id == daemon._coordinator_id
-        assert description.capabilities == ("daemon-control-v1",)
+        assert description.capabilities == (
+            "daemon-control-v1",
+            "agent-offer-capacity-v1",
+            "queue-list-v1",
+            "operator-observations-v1",
+            "conditional-agent-control-v1",
+            "quiescent-profile-promotion-v2",
+            "quiescent-source-promotion-v1",
+            "quiescent-configuration-retirement-v1",
+            "quiescent-coordinator-retirement-v1",
+            "quiescent-container-policy-addition-v1",
+            "quiescent-publication-budget-increase-v1",
+            "quiescent-agent-gpu-policy-contraction-v1",
+            "quiescent-agent-gpu-policy-expansion-v1",
+            "maintenance-admission-v1",
+            "maintenance-submitted-check-v1",
+            "run-context-v1",
+            "run-query-v1",
+            "output-query-v1",
+            "lineage-query-v1",
+            "artifact-read-v1",
+            "bounded-run-logs-v1",
+        )
         assert client.status().coordinator_id == daemon._coordinator_id
         with pytest.raises(CoordinatorClientError) as raised:
             CoordinatorClient.from_unix_socket(
@@ -342,11 +355,11 @@ def test_nonterminal_admission_waits_are_passive(
     def record_wake() -> None:
         wake_calls.append(None)
 
-    def stop_after_observation(_seconds: float) -> None:
+    def stop_after_observation(_signal, _observed: int, _deadline: float | None) -> None:
         raise RuntimeError("stop after one nonterminal observation")
 
     monkeypatch.setattr(daemon._wake, "set", record_wake)
-    monkeypatch.setattr(local_daemon_module.time, "sleep", stop_after_observation)
+    monkeypatch.setattr(daemon, "_wait_for_status_change", stop_after_observation)
     with pytest.raises(RuntimeError, match="stop after one"):
         daemon.wait_admission(
             "admission-1",
@@ -462,11 +475,11 @@ def test_socket_wait_saturation_reserves_status_control_and_shutdown_capacity(
     server.start()
     server_running = True
     try:
-        client = LocalDaemonSocketClient(config.endpoint)
+        client = CoordinatorClient.from_unix_socket(config.endpoint)
         started = time.monotonic()
         assert (
             client.wait_admission(
-                "saturated-admission", expected_revision=1, timeout=1.1
+                "saturated-admission", expected_revision=1, timeout_seconds=1.1
             ).kind.value
             == "TIMEOUT"
         )
@@ -479,13 +492,15 @@ def test_socket_wait_saturation_reserves_status_control_and_shutdown_capacity(
                     client.wait_admission,
                     "saturated-admission",
                     expected_revision=1,
-                    timeout=10,
+                    timeout_seconds=10,
                 )
                 for _ in range(7)
             ]
             assert entered.wait(timeout=2)
             assert client.status().coordinator_id == daemon.status().coordinator_id
-            control = client.control_agent(
+            control = CoordinatorOperatorClient.from_unix_socket(
+                config.endpoint, expected_coordinator_id=daemon.status().coordinator_id
+            ).control_agent(
                 AgentControl(
                     operation_id="saturation-drain",
                     kind=AgentControlKind.DRAIN,
@@ -627,7 +642,7 @@ def test_remote_candidate_expiry_uses_the_accepted_time_snapshot(
                     ("default",),
                     (
                         "python",
-                        "remote-stage-execution-v3",
+                        "remote-stage-execution-v4",
                         "regular-file-relay-v1",
                     ),
                 ),
@@ -656,7 +671,7 @@ def test_remote_candidate_expiry_uses_the_accepted_time_snapshot(
                 declared_pools=("default",),
                 declared_capabilities=(
                     "python",
-                    "remote-stage-execution-v3",
+                    "remote-stage-execution-v4",
                     "regular-file-relay-v1",
                 ),
                 retirement_verifier="01" * 32,
@@ -691,9 +706,14 @@ def test_remote_candidate_expiry_uses_the_accepted_time_snapshot(
         daemon.stop()
 
 
+@pytest.mark.parametrize("failure_type", [QueueServiceError, QueueConflictError])
 def test_recovery_persists_exact_evidence_before_close_and_replays_it(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_type: type[QueueServiceError] | type[QueueConflictError],
 ) -> None:
+    from loom.queue._coordinator_control import CoordinatorClientError, dispatch_control
+
     config = _config(tmp_path)
     config = replace(
         config,
@@ -758,7 +778,7 @@ def test_recovery_persists_exact_evidence_before_close_and_replays_it(
             assert recorded_at
             self.close_calls += 1
             if self.close_calls == 1:
-                raise QueueServiceError("injected crash after evidence commit")
+                raise failure_type("injected failure after evidence commit")
             return {
                 "recovery_id": request.recovery_id,
                 "state": "closed",
@@ -776,12 +796,20 @@ def test_recovery_persists_exact_evidence_before_close_and_replays_it(
         assert (
             conn.execute("SELECT COUNT(*) FROM recovery_operations").fetchone()[0] == 0
         )
-    operator = daemon.operator_view(
-        LocalDaemonPrincipal(f"uid:{os.getuid()}", LocalDaemonRole.OPERATOR)
-    )
-
-    with pytest.raises(QueueServiceError, match="injected crash"):
-        operator.recover_unknown(request)
+    # This owner-level fixture has no service loop. Supply only the current
+    # dispatch identity; the actual recovery owner persists and advances intent.
+    monkeypatch.setattr(daemon, "_require_started", lambda: "coordinator-test")
+    with pytest.raises(CoordinatorClientError) as failed:
+        dispatch_control(
+            daemon,
+            LocalDaemonPrincipal(f"uid:{os.getuid()}", LocalDaemonRole.OPERATOR),
+            "operator_recover_unknown",
+            {"request": request.to_dict(), "expected_coordinator_id": "coordinator-test"},
+            transport="unix", wait_slice=0.5, inspect_run=None,
+        )
+    assert failed.value.code == ("conflict" if failure_type is QueueConflictError else "unavailable")
+    assert failed.value.mutation_outcome == "unknown"
+    assert failed.value.ids["recovery_id"] == request.recovery_id
     with sqlite3.connect(config.control_database) as conn:
         state, persisted = conn.execute(
             "SELECT state, evidence_json FROM recovery_operations "
@@ -797,18 +825,106 @@ def test_recovery_persists_exact_evidence_before_close_and_replays_it(
     replacement_operator = replacement.operator_view(
         LocalDaemonPrincipal(f"uid:{os.getuid()}", LocalDaemonRole.OPERATOR)
     )
-    server = LocalDaemonSocketServer(replacement, config.endpoint)
-    server.start()
-    try:
-        result = LocalDaemonSocketClient(config.endpoint).recover_unknown(request)
-    finally:
-        server.stop()
+    result = replacement_operator.recover_unknown(request)
 
     assert result["state"] == "closed"
     assert execution.resolve_calls == 1
     assert execution.close_calls == 2
     with pytest.raises(QueueConflictError, match="operation conflicts"):
         replacement_operator.recover_unknown(replace(request, reason="changed replay"))
+
+
+def test_second_recovery_settles_while_first_authority_observation_remains_held(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    entered, release = Event(), Event()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+
+        def winner(request):
+            if request.recovery_id == "recovery-a":
+                entered.set()
+                assert release.wait(10)
+            return True
+
+        monkeypatch.setattr(execution, "recovery_has_ordinary_winner", winner)
+        with sqlite3.connect(config.control_database) as conn:
+            for name in ("a", "b"):
+                request = RecoverUnknownAssignment(
+                    recovery_id="recovery-" + name, run_uri="file:///run-" + name, stage_name="train",
+                    attempt=1, stage_work_id="work-" + name, assignment_id="assignment-" + name,
+                    process_execution_id="process-" + name, execution_fence="fence-" + name,
+                    target=ManagedRecoveryTarget("agent-1", "session-1"), expected_state_version=7,
+                    requested_outcome="failed", consider_retry=False, reason="retained recovery",
+                )
+                conn.execute(
+                    "INSERT INTO recovery_operations VALUES (?, 'operator', ?, 'fixture', "
+                    "'2026-11-17T00:00:00Z', 'pending', NULL, '{}')",
+                    (request.recovery_id, json.dumps(request.to_dict())),
+                )
+        daemon._wake.set()
+        assert entered.wait(5)
+        deadline = time.monotonic() + 5
+        while True:
+            observed = daemon._wake.snapshot()
+            with sqlite3.connect(config.control_database) as conn:
+                states = dict(conn.execute("SELECT recovery_id, state FROM recovery_operations"))
+            if states["recovery-b"] == "superseded":
+                break
+            assert time.monotonic() < deadline
+            daemon._wake.wait_for_change(observed, max(0, deadline - time.monotonic()))
+        assert states["recovery-a"] == "pending" and not release.is_set()
+        daemon.reconcile_once()
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_recovery_pages_skip_busy_and_failed_owners_without_starving_later_rows(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    requests = [RecoverUnknownAssignment(
+        recovery_id=f"recovery-{index:03d}", run_uri="file:///run", stage_name="train",
+        attempt=1, stage_work_id=f"work-{index}", assignment_id=f"assignment-{index}",
+        process_execution_id=f"process-{index}", execution_fence=f"fence-{index}",
+        target=ManagedRecoveryTarget("agent-1", "session-1"), expected_state_version=7,
+        requested_outcome="failed", consider_retry=False, reason="page qualification",
+    ) for index in range(40)]
+    with sqlite3.connect(config.control_database) as conn:
+        conn.executemany(
+            "INSERT INTO recovery_operations VALUES (?, 'operator', ?, 'fixture', '2026-11-17T00:00:00Z', 'pending', NULL, '{}')",
+            [(request.recovery_id, json.dumps(request.to_dict())) for request in requests],
+        )
+    visited = []
+
+    def advance(execution, request, recorded_at):
+        if request.recovery_id == requests[1].recovery_id:
+            raise QueueServiceError("unavailable first recovery")
+        visited.append(request.recovery_id)
+        return daemon._finish_recovery(request.recovery_id, {"state": "closed"})
+
+    monkeypatch.setattr(daemon, "_advance_recovery", advance)
+    with daemon._publication_guards.hold("recovery:" + requests[0].recovery_id):
+        daemon._resume_pending_recoveries(cast(Any, None))
+        assert 0 < len(visited) <= 30
+        for _ in range(10):
+            daemon._resume_pending_recoveries(cast(Any, None))
+            if len(visited) == 38:
+                break
+        assert set(visited) == {request.recovery_id for request in requests[2:]}
+        assert daemon._recovery_is_settling(requests[0].assignment_id)
+        assert not daemon._recovery_is_settling(requests[2].assignment_id)
+        assert daemon._recovery_fences_ordinary_terminal(requests[0].assignment_id)
+        assert daemon._recovery_retains_assignment(requests[0].assignment_id)
+        assert not daemon._recovery_retains_assignment("absent")
+    for _ in range(3):
+        daemon._resume_pending_recoveries(cast(Any, None))
+    assert requests[0].recovery_id in visited
+    assert len(visited) == len(set(visited))
 
 
 class _TargetEvaluatorV2(TargetConstraintEvaluator):
@@ -992,7 +1108,9 @@ def test_forward_clock_jump_degrades_without_advancing_and_requires_recovery(
         daemon.stop()
 
 
-def test_regressed_clock_cannot_be_recovered_by_assertion(tmp_path: Path) -> None:
+def test_regressed_clock_cannot_be_recovered_by_assertion(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     now = ["2026-08-29T00:00:10Z"]
     config = _config(tmp_path)
     LocalDaemon.initialize(config)
@@ -1007,6 +1125,13 @@ def test_regressed_clock_cannot_be_recovered_by_assertion(tmp_path: Path) -> Non
             with pytest.raises(QueueServiceError, match="regressed|degraded"):
                 daemon._accepted_snapshot()  # noqa: SLF001
         degraded = daemon.status()
+        guard = next(record for record in caplog.records if record.message.startswith("coordinator clock guard: "))
+        assert json.loads(guard.message.split(": ", 1)[1]) == {
+            "diagnostic": "clock_regressed",
+            "previous_high_water": "2026-08-29T00:00:10Z",
+            "sampled_at": "2026-08-29T00:00:00Z",
+            "time_revision": degraded.accepted_time_revision,
+        }
         with pytest.raises(QueueConflictError, match="still below"):
             operator.recover_time(
                 TimeRecoveryRequest(
@@ -1057,6 +1182,48 @@ def test_scheduling_reload_is_local_atomic_and_durable(tmp_path: Path) -> None:
     restarted = LocalDaemon(replacement)
     restarted.start()
     restarted.stop()
+
+
+@pytest.mark.parametrize("selection", ["provider", "admission"])
+def test_scheduling_reload_refuses_new_execution_schema_before_mutation(tmp_path, selection):
+    from loom.pipeline.executors.slurm.commands import FakeSlurmCommandRunner
+    from loom.pipeline.executors.slurm.trusted_user import SlurmUserPrivateFileProvider
+    from tests.unit.loom.pipeline.executors.slurm.test_ready_stage import _profile
+    from loom.queue._slurm_admission import SlurmAdmissionPolicy
+
+    config = _config(tmp_path)
+    profile = _profile(FakeSlurmCommandRunner(), provider=SlurmUserPrivateFileProvider(
+        root=tmp_path / "credentials", descriptor="trusted-test-v1",
+    ))
+    replacement = (
+        replace(config, slurm_profiles=(profile,)) if selection == "provider"
+        else replace(config, slurm_admission=SlurmAdmissionPolicy(8))
+    )
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        with pytest.raises(QueueConflictError, match="stopped-owner migration"):
+            assert daemon._execution is not None
+            daemon._execution.prepare_scheduling_reload(replacement, "candidate-epoch")
+        receipt = operator.reload_scheduling(CoordinatorSchedulingReload(
+            operation_id="reload-new-schema", expected_scheduling_epoch=before.scheduling_epoch,
+            reason="select trusted-user credentials",
+        ))
+        assert receipt["state"] == "failed"
+        assert receipt["code"] == "reload_rejected"
+        assert daemon.config is config
+        assert daemon.status().scheduling_epoch == before.scheduling_epoch
+        assert not (tmp_path / "credentials").exists()
+        with config.connect_database(config.execution_database) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        conn.close()
+        with config.connect_database(config.control_database) as conn:
+            assert conn.execute("SELECT state FROM scheduling_reloads WHERE operation_id = 'reload-new-schema'").fetchone()[0] == "failed"
+        conn.close()
+    finally:
+        daemon.stop()
 
 
 def test_scheduling_reload_recovers_crash_after_prepared_intent(
@@ -1238,6 +1405,108 @@ def test_scheduling_reload_rejects_before_persistence_when_role_prepare_fails(
     restarted = LocalDaemon(config)
     restarted.start()
     restarted.stop()
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_scheduling_reload_changes_agent_capacity_with_retained_local_claims(
+    tmp_path: Path,
+    remove: bool,
+) -> None:
+    config = _config(tmp_path)
+    replacement = replace(
+        config,
+        agent_resource_providers=None,
+        agent_policy=replace(
+            config.agent_policy,
+            agents=(
+                *config.agent_policy.agents,
+                AgentPrincipalPolicy(
+                    "new-worker", "new-worker", "new-worker", ("default",), ("python",)
+                ),
+            ),
+        ),
+    )
+    if remove:
+        config, replacement = replacement, config
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    execution = cast(Any, daemon._execution)
+    old_providers = dict(execution.providers)
+    old_capacity = tuple(execution.capacity)
+    old_coordinator = execution.coordinator
+    provider = execution.providers["cpu"]
+    assert replacement.agent_resource_providers is not None
+    fresh_provider = next(
+        item
+        for item in replacement.agent_resource_providers
+        if item.descriptor.kind == "cpu"
+    )
+    assert fresh_provider is not provider
+    assert fresh_provider.descriptor == provider.descriptor
+    assignment = ManagedAssignment(
+        "held-assignment",
+        "file:///held-run",
+        "held-work",
+        "work",
+        1,
+        "held-attempt",
+        "local-agent",
+        "local-session",
+        "held-offer",
+        "held-claim",
+    )
+    observed = provider.observe(
+        ObserveRequest("local-agent", "local-session", "before")
+    )
+    command = ClaimCommand(
+        assignment,
+        "prepare-held-claim",
+        ResourceClaim("cpu", provider.claim_contracts[0], observed.atoms, 1),
+        provider.descriptor,
+    )
+    execution.journal.persist_request(assignment, {})
+    assert (
+        execution.journal.prepare_composite(
+            assignment,
+            (command,),
+            execution.providers,
+        )
+        is AssignmentState.PREPARED
+    )
+    assert execution.journal.retained_claim_commands()
+    try:
+        receipt = daemon.operator_view(
+            LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR)
+        ).reload_scheduling(
+            CoordinatorSchedulingReload(
+                "add-worker-capacity",
+                before.scheduling_epoch,
+                "enroll a distinct worker",
+            )
+        )
+        assert receipt["state"] == "applied"
+        assert all(execution.providers[k] is v for k, v in old_providers.items())
+        before_keys = {atom.key for atom in old_capacity}
+        after_keys = {atom.key for atom in execution.capacity}
+        if remove:
+            assert after_keys < before_keys
+        else:
+            assert all(atom in execution.capacity for atom in old_capacity)
+        assert before_keys ^ after_keys == {
+            ("cpu", "new-worker:cpu"),
+            ("memory", "new-worker:memory"),
+        }
+        assert execution.coordinator.path == old_coordinator.path
+        current_provider = execution.providers["cpu"]
+        held = current_provider.observe(
+            ObserveRequest("local-agent", "local-session", "after")
+        )
+        assert held.atoms == ()
+        assert held.live_claim_ids == (assignment.claim_id,)
+        assert current_provider.reconcile(command).outcome is ClaimOutcome.PREPARED
+    finally:
+        daemon.stop()
 
 
 def test_scheduling_reload_rejects_capacity_change_while_claims_are_retained(
@@ -1516,6 +1785,7 @@ def test_reload_collects_nonterminal_stage_work_and_retains_its_exact_planner(
             next_attempt=1,
             owner_id="coordinator",
             plan_fingerprint="plan-1",
+            input_bindings=(),
             bound_inputs={},
             upstream_commits={},
         ),
@@ -1666,6 +1936,7 @@ def test_fresh_admission_rejects_a_pre_reload_runtime_before_persistence(
     stale_intent = SimpleNamespace(
         digest="stale-intent",
         placements={"build": placement},
+        plan=SimpleNamespace(stage_plans=()),
     )
     LocalDaemon.initialize(config)
     daemon = LocalDaemon(config)
@@ -1765,6 +2036,7 @@ def test_reload_retains_the_exact_profile_for_nonterminal_slurm_work(
             lambda: (
                 SimpleNamespace(
                     request=SimpleNamespace(
+                        operation_id="submission-without-assignment",
                         profile_id=profile.profile_id,
                         profile_descriptor=profile.descriptor,
                     )
@@ -1772,6 +2044,20 @@ def test_reload_retains_the_exact_profile_for_nonterminal_slurm_work(
             ),
         )
     try:
+        if reference_owner == "accepted-runtime":
+            from loom.pipeline.stores.authority import AuthorityStoreError
+            from loom.pipeline.stores.authority_client import AuthorityClient
+            from loom.pipeline.stores.coordinator_authority import authenticated_coordinator_authority_factory
+
+            old_service = authenticated_coordinator_authority_factory(
+                AuthorityClient("https://authority.test"), service_id="service", workspace_id="workspace",
+                service_generation="generation-1", supports_prepared_binding_reads=False,
+            )
+            # Removing all active profiles still leaves the admitted work to settle.
+            with pytest.raises(AuthorityStoreError, match="upgrade the authority service"):
+                execution.prepare_scheduling_reload(
+                    replace(replacement, coordinator_authority_factory=old_service), "incompatible-epoch"
+                )
         result = daemon.operator_view(
             LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR)
         ).reload_scheduling(
@@ -1837,8 +2123,9 @@ def test_slurm_dispatch_resolves_the_exact_retained_profile() -> None:
     subject = cast(
         Any,
         SimpleNamespace(
-            stage_work_store=SimpleNamespace(list_stage_work=lambda: (record,)),
+            stage_work_store=SimpleNamespace(find_stage_work=lambda work_id: record if work_id == record.stage_work_id else None),
             _slurm_profile=resolve_profile,
+            _cycle_context_epochs={},
         ),
     )
     with pytest.raises(QueueConflictError, match="exact profile lookup"):
@@ -1905,8 +2192,10 @@ def test_owner_socket_operator_scope_denial_happens_before_persistence(
     server = LocalDaemonSocketServer(daemon, config.endpoint)
     server.start()
     try:
-        with pytest.raises(QueueServiceError, match="local_daemon_request_rejected"):
-            LocalDaemonSocketClient(config.endpoint).control_agent(
+        with pytest.raises(CoordinatorClientError) as denied:
+            CoordinatorOperatorClient.from_unix_socket(
+                config.endpoint, expected_coordinator_id=daemon.status().coordinator_id
+            ).control_agent(
                 AgentControl(
                     operation_id="socket-denied-control",
                     kind=AgentControlKind.DRAIN,
@@ -1922,6 +2211,8 @@ def test_owner_socket_operator_scope_denial_happens_before_persistence(
             assert (
                 conn.execute("SELECT COUNT(*) FROM agent_controls").fetchone()[0] == 0
             )
+        assert denied.value.code == "unauthorized"
+        assert denied.value.mutation_outcome == "not_applied"
     finally:
         server.stop()
         daemon.stop()
@@ -2020,9 +2311,12 @@ def test_shutdown_logs_owner_failure_chain_without_discarding_retention_or_locks
         while failure is not None:
             causes.append(failure)
             failure = failure.__cause__
-        assert any(isinstance(cause, CoordinatorStoreError) for cause in causes)
+        assert any(
+            isinstance(cause, QueueServiceError) and str(cause) == "SLURM assignment store is missing"
+            for cause in causes[1:]
+        )
         assert "retained daemon owner state is unavailable" in caplog.text
-        assert "coordinator store is missing" in caplog.text
+        assert "SLURM assignment store is missing" in caplog.text
         assert "preserve the deployment and inspect the shutdown refusal" in caplog.text
         assert not store.exists()
         assert supervisor.status()["service_process_id"] == original_pid
@@ -2055,6 +2349,74 @@ def test_start_rejects_current_schema_owner_substitution(
 
     with pytest.raises(QueueServiceError, match="owner state is unavailable"):
         LocalDaemon(config).start()
+
+
+def test_paused_background_owner_validation_releases_the_reconciliation_turn(tmp_path, monkeypatch):
+    from threading import current_thread
+    from loom.queue.local_daemon_execution import LocalDaemonExecution
+
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    entered, release = Event(), Event()
+    calls = []
+    original = LocalDaemonExecution.open_owner_stores
+
+    def held(execution):
+        if current_thread().name.startswith("loom-owner-check"):
+            calls.append(execution)
+            entered.set()
+            assert release.wait(10)
+        return original(execution)
+
+    monkeypatch.setattr(LocalDaemonExecution, "open_owner_stores", held)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        assert entered.wait(3)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            assert workers.submit(daemon.reconcile_once).result(timeout=2) == ()
+            daemon._wake.set()
+            assert workers.submit(daemon.reconcile_once).result(timeout=2) == ()
+            assert len(calls) == 1
+    finally:
+        release.set()
+        daemon.stop()
+
+
+def test_owner_store_validation_is_once_per_operation_not_cached_across_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections import Counter
+
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda self: self._stop.wait())
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config)
+    daemon.start()
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        counts = Counter()
+        # Count SQLite opens themselves. Stage work, native assignments,
+        # SLURM submission projection, binding and status share a snapshot.
+        original = sqlite3.connect
+
+        def counted(database, *args, **kwargs):
+            counts[str(database)] += 1
+            return original(database, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", counted)
+        expected = {
+            config.execution_database.resolve().as_uri() + "?mode=ro": 1,
+            config.execution_database.resolve().as_uri() + "?mode=rw": 1,
+            config.agent_journal.resolve().as_uri() + "?mode=rw": 1,
+        }
+        execution.open_owner_stores()
+        assert counts == expected
+        execution.open_owner_stores()
+        assert counts == {path: 2 * n for path, n in expected.items()}
+    finally:
+        daemon.stop()
 
 
 def test_live_control_loss_never_recreates_control_state(tmp_path: Path) -> None:
@@ -2216,7 +2578,10 @@ def test_slurm_grant_and_start_are_blocked_by_the_durable_cancel_request(
     tmp_path: Path,
 ) -> None:
     control_database = tmp_path / "control.sqlite"
+    from loom.queue._action_results import initialize_action_results
+
     with sqlite3.connect(control_database) as conn:
+        initialize_action_results(conn)
         conn.execute(
             "CREATE TABLE managed_admissions ("
             "run_uri TEXT PRIMARY KEY, cancellation_operation_id TEXT)"
@@ -2236,17 +2601,15 @@ def test_slurm_grant_and_start_are_blocked_by_the_durable_cancel_request(
             attempt_id="attempt-1",
         ),
     )
-    execution = object.__new__(local_daemon_execution.LocalDaemonExecution)
-    subject = cast(Any, execution)
-    subject.config = SimpleNamespace(control_database=control_database)
-    subject._slurm_authorized_record = lambda *args, **kwargs: record
-    subject._remote_authority = lambda run_uri: pytest.fail(
-        "cancellation must block authority grant"
-    )
-    subject.slurm_submissions = SimpleNamespace(
-        consume_start=lambda operation_id: pytest.fail(
-            "cancellation must block authored-root start"
-        )
+    from tests.support.slurm_bootstrap import registered_bootstrap
+
+    execution = registered_bootstrap(
+        record, assignment_id="assignment-1", incarnation="bootstrap-1",
+        principal="slurm-principal", credential="slurm-credential",
+        connect=lambda: sqlite3.connect(control_database),
+        authority_for=lambda _: pytest.fail("cancellation must block authority grant"),
+        mark_granted=lambda *_: pytest.fail("cancellation must block grant projection"),
+        consume_start=lambda *a, **k: pytest.fail("cancellation must block authored-root start"),
     )
 
     with pytest.raises(QueueConflictError, match="run is cancelling"):
@@ -2408,3 +2771,164 @@ def test_gpu_monitoring_follows_execution_owners_across_reload(
         assert observed_policies[-1] == next_policy
     finally:
         daemon.stop()
+
+
+def test_dispatch_discards_a_provider_observation_from_before_scheduling_reload(tmp_path, monkeypatch):
+    monkeypatch.setattr(LocalDaemon, "_serve", lambda owner: owner._stop.wait())
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: config)
+    status = daemon.start()
+    started = [Event(), Event()]
+    release = [Event(), Event()]
+    try:
+        execution = daemon._execution
+        assert execution is not None
+        original = execution._inspect_local_offer
+        samples = []
+
+        def observe(*args):
+            sample = original(*args)
+            index = len(samples)
+            samples.append(sample)
+            started[index].set()
+            assert release[index].wait(10)
+            return sample
+
+        monkeypatch.setattr(execution, "_inspect_local_offer", observe)
+        assert execution._candidate_for_dispatch() is None and started[0].wait(5)
+        pending_offer = execution._pending_offer
+        assert pending_offer is not None
+        old = pending_offer[1]
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        assert operator.reload_scheduling(CoordinatorSchedulingReload("offer-reload", status.scheduling_epoch, "test"))["state"] == "applied"
+        assert execution._candidate_for_dispatch() is None
+        release[0].set()
+        old.result(timeout=5)
+        assert execution._candidate_for_dispatch() is None and started[1].wait(5)
+        pending_offer = execution._pending_offer
+        assert pending_offer is not None
+        current = pending_offer[1]
+        assert execution._candidate_for_dispatch() is None
+        release[1].set()
+        current.result(timeout=5)
+        assert execution._candidate_for_dispatch() is samples[1].candidate
+    finally:
+        for signal in release:
+            signal.set()
+        daemon.stop()
+
+
+def test_coordinator_discards_gpu_sample_from_replaced_provider(tmp_path, monkeypatch):
+    from loom.queue import ConfiguredGpuDevice, GpuDeviceDescriptor
+    from loom.queue.gpu.occupancy import (
+        GpuOccupancyPolicy, GpuProcessObservation, NvidiaSmiGpuProcessObserver,
+    )
+
+    old_policy = GpuOccupancyPolicy(0.01, 2, 0.1)
+    old_started, old_release = Event(), Event()
+    new_started, new_release = Event(), Event()
+
+    def observe(observer: NvidiaSmiGpuProcessObserver):
+        old = observer.policy == old_policy
+        (old_started if old else new_started).set()
+        assert (old_release if old else new_release).wait(10)
+        return {uuid: GpuProcessObservation(uuid, True, not old, "available")
+                for uuid in observer.selected_uuids}
+
+    monkeypatch.setattr(NvidiaSmiGpuProcessObserver, "observe", observe)
+    config = replace(
+        _config(tmp_path), agent_resource_providers=None, gpu_occupancy_policy=old_policy,
+        gpu_devices=(ConfiguredGpuDevice(GpuDeviceDescriptor("gpu-0", "model", 1024), "GPU-private"),),
+    )
+    replacement = replace(
+        config, agent_resource_providers=None, gpu_occupancy_policy=GpuOccupancyPolicy(0.02, 2, 0.1),
+    )
+    LocalDaemon.initialize(config)
+    daemon = LocalDaemon(config, trusted_scheduling_loader=lambda: replacement)
+    before = daemon.start()
+    try:
+        assert old_started.wait(3)
+        operator = daemon.operator_view(LocalDaemonPrincipal("operator", LocalDaemonRole.OPERATOR))
+        receipt = operator.reload_scheduling(
+            CoordinatorSchedulingReload("gpu-reload", before.scheduling_epoch, "replace held probe")
+        )
+        assert receipt["state"] == "applied"
+        assert not new_started.is_set()
+        old_release.set()
+        assert new_started.wait(3)
+        assert daemon.status().local_resource_status[0].reason_code == "observation_unavailable"
+        new_release.set()
+        deadline = time.monotonic() + 3
+        while daemon.status().local_resource_status[0].reason_code != "external_process_detected":
+            assert time.monotonic() < deadline
+            daemon.reconcile_once()
+    finally:
+        old_release.set()
+        new_release.set()
+        daemon.stop()
+
+
+@pytest.mark.parametrize("second_operation", ["_accepted_snapshot", "_sample_clock_health"])
+def test_accepted_time_serializes_sampling_through_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_operation: str,
+) -> None:
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    first_sampled, release_first, second_begin = Event(), Event(), Event()
+    samples: list[str] = []
+
+    def clock() -> str:
+        value = f"2026-08-29T00:00:0{len(samples) + 1}Z"
+        samples.append(value)
+        if len(samples) == 1:
+            first_sampled.set()
+            assert release_first.wait(10)
+        return value
+
+    daemon = LocalDaemon(config, clock=clock)
+    connection = daemon._connection  # noqa: SLF001
+
+    @contextmanager
+    def observed_connection():
+        with connection() as conn:
+            def trace(sql: str) -> None:
+                if current_thread().name.startswith("second") and sql == "BEGIN IMMEDIATE":
+                    second_begin.set()
+            conn.set_trace_callback(trace)
+            yield conn
+
+    monkeypatch.setattr(daemon, "_connection", observed_connection)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="first") as first_pool:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="second") as second_pool:
+            first = first_pool.submit(daemon._accepted_snapshot)  # noqa: SLF001
+            try:
+                assert first_sampled.wait(10)
+                second = second_pool.submit(getattr(daemon, second_operation))
+                assert second_begin.wait(10)
+                assert samples == ["2026-08-29T00:00:01Z"]
+            finally:
+                release_first.set()
+            assert first.result(timeout=10)[0] == "2026-08-29T00:00:01Z"
+            result = second.result(timeout=10)
+            assert result is True if second_operation == "_sample_clock_health" else result[0] == "2026-08-29T00:00:02Z"
+    assert samples == ["2026-08-29T00:00:01Z", "2026-08-29T00:00:02Z"]
+    with sqlite3.connect(config.control_database) as conn:
+        state = dict(conn.execute("SELECT key, value FROM daemon_metadata"))
+    assert state["accepted_time_high_water"] == samples[-1]
+    assert state.get("accepted_time_health") != "degraded"
+
+
+def test_accepted_time_equal_samples_and_transaction_rollback(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    LocalDaemon.initialize(config)
+    now = ["2026-08-29T00:00:01Z"]
+    daemon = LocalDaemon(config, clock=lambda: now[0])
+    assert daemon._accepted_snapshot() == daemon._accepted_snapshot()  # noqa: SLF001
+    now[0] = "2026-08-29T00:00:02Z"
+    with daemon._connection() as conn:  # noqa: SLF001
+        conn.execute("BEGIN IMMEDIATE")
+        assert daemon._accepted_time(conn) == now[0]  # noqa: SLF001
+        conn.rollback()
+    with sqlite3.connect(config.control_database) as conn:
+        assert conn.execute("SELECT value FROM daemon_metadata WHERE key = 'accepted_time_high_water'").fetchone()[0] == "2026-08-29T00:00:01Z"

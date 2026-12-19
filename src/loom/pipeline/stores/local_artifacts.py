@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import Literal, Mapping, Sequence, cast
 
 from loom.artifacts import ArtifactRef
 from loom.fingerprints import hash_bytes, validate_digest
@@ -14,7 +16,7 @@ from loom.io.uris import (
     path_to_file_uri,
     uri_to_path,
 )
-from loom.serialization import PlainData, ensure_plain_data
+from loom.serialization import PlainData, ensure_plain_data, freeze_plain_data
 from loom.timestamps import utc_timestamp
 
 from ._paths import validate_output_name, validate_stage_name
@@ -31,8 +33,31 @@ from .errors import (
 from .local_runs import LocalRunStore
 
 
+@dataclass(frozen=True)
+class ArtifactInspection:
+    """Request-owned declared inventory; member payloads have not been verified.
+
+    ``primary`` and member paths are relative to ``root``. Member declarations
+    contain ``path``, ``size_bytes`` and a SHA-256 ``digest`` (None for a local
+    artifact without a native checksum). Schema-2 receipts list primary outputs
+    and logs only: companions are deliberately not inventoried. Consumers must securely open selected
+    members and verify their bytes before exposing a completed download.
+    """
+
+    root: Path
+    primary: str
+    members: tuple[Mapping[str, PlainData], ...]
+    receipt: Mapping[str, PlainData] | None = None
+
+
 class LocalArtifactStore:
-    """Filesystem-backed local artifact store."""
+    """Filesystem-backed artifact store with optional protected shared mappings.
+
+    ``shared_roots`` translates native immutable publication references under the
+    consumer's qualified root prefixes, preserving identity and the recorded
+    verified or trusted payload policy.
+    Checksum validation streams file bytes without retaining the full payload.
+    """
 
     _SUFFIX_BY_CODEC: dict[str, str] = {
         "json.v1": ".json",
@@ -45,8 +70,19 @@ class LocalArtifactStore:
         root: str | Path,
         *,
         codec_registry: CodecRegistry | None = None,
+        shared_roots: Mapping[str, PlainData] | None = None,
     ) -> None:
         self.root = Path(root).resolve()
+        if shared_roots is not None and not isinstance(shared_roots, Mapping):
+            raise ArtifactStoreError("shared_roots must be a protected mapping")
+        self._shared_roots = (
+            None
+            if shared_roots is None
+            else cast(
+                Mapping[str, PlainData],
+                freeze_plain_data(shared_roots, path="shared_roots"),
+            )
+        )
         if codec_registry is None:
             codec_registry = create_default_codec_registry()
         self._registry = codec_registry
@@ -139,8 +175,19 @@ class LocalArtifactStore:
                 )
             computed_checksum = None
         elif path.is_file():
-            content = path.read_bytes()
-            computed_checksum = hash_bytes(content)
+            from .shared_artifacts import publication_policy, TRUSTED_SHARED_STORAGE
+
+            trusted = any(
+                publication_policy(root["publication"]) == TRUSTED_SHARED_STORAGE
+                and path.is_relative_to(Path(str(root["host_path"])))
+                for root in (self._shared_roots or {}).values()
+                if isinstance(root, Mapping) and "publication" in root
+            )
+            if trusted and checksum is not None:
+                computed_checksum = self._validate_checksum(checksum)
+            else:
+                with path.open("rb") as stream:
+                    computed_checksum = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
             if checksum is not None:
                 expected = self._validate_checksum(checksum)
                 if expected != computed_checksum:
@@ -179,7 +226,7 @@ class LocalArtifactStore:
                 f"No codec available for artifact {ref.uri!r}; pass codec_key=... to load()",
             )
 
-        path = self.local_path(ref)
+        path = self._reference_path(ref)
         if not path.is_file():
             raise ArtifactTypeMismatchError(
                 f"Cannot load non-file artifact path {path}"
@@ -198,7 +245,7 @@ class LocalArtifactStore:
             ) from exc
 
     def exists(self, ref: ArtifactRef) -> bool:
-        path = self._require_local_path(ref.uri)
+        path = self._reference_path(ref)
         return path.exists()
 
     def verify_checksum(self, ref: ArtifactRef) -> bool:
@@ -206,6 +253,9 @@ class LocalArtifactStore:
             return False
 
         path = self.local_path(ref)
+        return self._verify_checksum_path(ref, path)
+
+    def _verify_checksum_path(self, ref: ArtifactRef, path: Path) -> bool:
         if not path.exists():
             raise ArtifactNotFoundError(f"Artifact file does not exist: {path}")
         if not path.is_file():
@@ -213,7 +263,11 @@ class LocalArtifactStore:
                 f"Cannot verify checksum for non-regular artifact path {path}"
             )
 
-        current = hash_bytes(path.read_bytes())
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(64 * 1024):
+                digest.update(chunk)
+        current = f"sha256:{digest.hexdigest()}"
         if current != ref.checksum:
             raise ArtifactChecksumMismatchError(
                 f"Checksum mismatch for artifact {ref.uri}: expected {ref.checksum}, got {current}",
@@ -245,8 +299,10 @@ class LocalArtifactStore:
                 f"Cannot load checksumed artifact from non-file path {path}"
             )
 
-        if ref.checksum is not None:
-            self.verify_checksum(ref)
+        from .shared_artifacts import binding
+        publication = binding(ref.metadata)
+        if ref.checksum is not None and not (publication is not None and publication["schema_version"] == 2):
+            self._verify_checksum_path(ref, path)
 
     def local_stage_dir(self, stage_name: str) -> Path:
         validate_stage_name(stage_name, field="stage_name")
@@ -263,8 +319,53 @@ class LocalArtifactStore:
         suffix = self._SUFFIX_BY_CODEC.get(codec_key, "")
         return self.local_stage_dir(stage_name=stage_name) / f"{name}{suffix}"
 
-    def local_path(self, ref: ArtifactRef) -> Path:
+    def _reference_path(self, ref: ArtifactRef) -> Path:
+        from .shared_artifacts import binding, reference_path
+
+        reference = binding(ref.metadata)
+        if reference is not None and self._shared_roots is not None:
+            return reference_path(reference, self._shared_roots)
         return self._require_local_path(ref.uri)
+
+    def local_path(self, ref: ArtifactRef) -> Path:
+        """Resolve a native shared binding using its recorded trust policy.
+
+        ``shared_roots`` supplies protected consumer mappings when retained file
+        URIs belong to another host; the reference's identity stays unchanged.
+        """
+        from .shared_artifacts import verify_ref
+
+        path = self._reference_path(ref)
+        verify_ref(ref, path)
+        return path
+
+    def inspect(self, ref: ArtifactRef) -> ArtifactInspection:
+        """Inspect committed metadata without hashing artifact payloads.
+
+        Shared publication identity, inventory checksum, member grammar and
+        operator budgets are checked. Unlike ``local_path``/``validate``, this
+        does not audit the publication's payload closure. Missing or corrupt
+        members are detected on selected access or explicit full validation.
+        """
+        from .shared_artifacts import binding, inspect_receipt
+
+        path = self._reference_path(ref)
+        shared = binding(ref.metadata)
+        if shared is None:
+            digest = None if ref.checksum is None else ref.checksum.removeprefix("sha256:")
+            return ArtifactInspection(
+                path.parent, path.name,
+                ({"path": path.name, "size_bytes": path.stat().st_size, "digest": digest},),
+            )
+        root = path
+        for _ in Path(str(shared["primary"])).parts:
+            root = root.parent
+        receipt = inspect_receipt(root, shared)
+        members = cast(list[Mapping[str, PlainData]], receipt["members"])
+        primary = next(row for row in members if row["path"] == shared["primary"])
+        if ref.checksum is not None and ref.checksum != f"sha256:{primary['digest']}":
+            raise ArtifactChecksumMismatchError("artifact checksum differs from publication member")
+        return ArtifactInspection(root, str(shared["primary"]), tuple(members), receipt)
 
     def _is_supported_uri(self, uri: str | Path) -> bool:
         scheme = get_uri_scheme(uri)

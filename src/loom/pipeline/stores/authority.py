@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from typing import cast
 
@@ -23,6 +24,7 @@ from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData, freeze_plain_data, thaw_plain_data
 
 from .capabilities import BackendCapabilitySet
+from .input_lineage import AttemptInputBinding, decode_bindings
 from .config import AuthorityConfig
 from .read_models import (
     ArtifactFactRecord,
@@ -44,6 +46,10 @@ from .schema_policy import AuthoritySchemaCheck
 
 class AuthorityStoreError(ValueError):
     """Raised when authoritative per-run store operations are invalid."""
+
+
+class PreparedAttemptBindRejected(AuthorityStoreError):
+    """The authority definitively rejected a new binding for this decision."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,9 +169,16 @@ class PreparedAttemptRequest:
     plan_fingerprint: str
     bound_inputs: Mapping[str, PlainData]
     upstream_commits: Mapping[str, str]
+    input_bindings: tuple[AttemptInputBinding, ...]
     retry_decision_id: str | None = None
 
     def __post_init__(self) -> None:
+        bindings = decode_bindings(self.input_bindings)
+        if bindings is None:
+            raise AuthorityStoreError(
+                "prepared attempt requires explicit input bindings"
+            )
+        object.__setattr__(self, "input_bindings", bindings)
         for field_name in (
             "operation_id",
             "request_digest",
@@ -200,9 +213,24 @@ class PreparedAttemptRequest:
             "upstream_commits",
             _string_mapping(self.upstream_commits, "upstream_commits"),
         )
+        by_name = {binding.input_name: binding for binding in self.input_bindings}
+        for name, raw in self.bound_inputs.items():
+            binding = by_name.get(name)
+            if (
+                binding is None
+                or not isinstance(raw, Mapping)
+                or thaw_plain_data(raw.get("artifact_ref"))
+                != binding.artifact.to_dict()
+                or raw.get("source_stage") != binding.source_stage_name
+                or raw.get("source_output") != binding.source_output_name
+            ):
+                raise AuthorityStoreError(
+                    "input bindings differ from prepared bound inputs"
+                )
 
     def to_dict(self) -> dict[str, PlainData]:
         return {
+            "input_bindings": [binding.to_dict() for binding in self.input_bindings],
             "operation_id": self.operation_id,
             "request_digest": self.request_digest,
             "admission_id": self.admission_id,
@@ -241,6 +269,7 @@ class PreparedAttemptRequest:
             "bound_inputs",
             "upstream_commits",
             "retry_decision_id",
+            "input_bindings",
         }
         _reject_unknown(mapping, allowed, "PreparedAttemptRequest")
         status = mapping.get("expected_stage_status")
@@ -281,6 +310,9 @@ class PreparedAttemptRequest:
             ),
             retry_decision_id=_optional_string(
                 mapping.get("retry_decision_id"), "retry_decision_id"
+            ),
+            input_bindings=cast(
+                tuple[AttemptInputBinding, ...], _required(mapping, "input_bindings")
             ),
         )
 
@@ -352,16 +384,99 @@ class ExecutionFence:
             _non_empty(getattr(self, name), name)
 
 
+class PreparedBindingState(StrEnum):
+    ABSENT = "absent"
+    BOUND = "bound"
+    GRANTED = "granted"
+    UNBOUND = "unbound"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedBindingObservation:
+    """Committed authority evidence for one assignment/attempt pair."""
+
+    assignment_id: str
+    attempt_id: str
+    state: PreparedBindingState
+    fence: ExecutionFence | None = None
+    reason: LifecycleReason | None = None
+
+    def __post_init__(self) -> None:
+        _non_empty(self.assignment_id, "assignment_id")
+        _non_empty(self.attempt_id, "attempt_id")
+        if (self.fence is not None) != (self.state is PreparedBindingState.GRANTED):
+            raise AuthorityStoreError("grant observation requires its execution fence")
+        if self.fence is not None and (
+            self.fence.assignment_id != self.assignment_id
+            or self.fence.attempt_id != self.attempt_id
+        ):
+            raise AuthorityStoreError("prepared binding observation fence conflicts")
+        if (self.reason is not None) != (self.state is PreparedBindingState.FAILED):
+            raise AuthorityStoreError("failed binding observation requires its reason")
+
+    def to_dict(self) -> dict[str, PlainData]:
+        return {
+            "assignment_id": self.assignment_id,
+            "attempt_id": self.attempt_id,
+            "state": self.state.value,
+            "fencing_token": self.fence.fencing_token
+            if self.fence is not None
+            else None,
+            "reason": self.reason.to_dict() if self.reason is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "PreparedBindingObservation":
+        body = _mapping(value, "PreparedBindingObservation")
+        _reject_unknown(
+            body,
+            {"assignment_id", "attempt_id", "state", "fencing_token", "reason"},
+            "PreparedBindingObservation",
+        )
+        assignment_id = _non_empty(_required(body, "assignment_id"), "assignment_id")
+        attempt_id = _non_empty(_required(body, "attempt_id"), "attempt_id")
+        token = _optional_string(body.get("fencing_token"), "fencing_token")
+        return cls(
+            assignment_id,
+            attempt_id,
+            PreparedBindingState(_required(body, "state")),
+            ExecutionFence(assignment_id, attempt_id, token)
+            if token is not None
+            else None,
+            _optional_reason(body.get("reason")),
+        )
+
+
+class PreparedBindingReader(Protocol):
+    def read_prepared_binding(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str
+    ) -> PreparedBindingObservation: ...
+
+
 @runtime_checkable
 class PreparedAttemptExecutionAuthority(PreparedAttemptAuthority, Protocol):
     """Phase 2 expected-state admission operations for prepared attempts."""
 
     def bind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
-    ) -> None: ...
+        self, run_uri: str, *, assignment_id: str, attempt_id: str,
+        expected_revision: BackendRevision | None = None,
+    ) -> None:
+        """Bind at the scheduling revision, or replay the exact accepted operation.
+
+        A rejected comparison leaves the assignment unbound. A transport failure
+        requires replay against the same decision before releasing capacity.
+        """
+        ...
     def unbind_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
-    ) -> None: ...
+    ) -> None:
+        """Retain exact pre-grant release, including a never-bound cancelled attempt.
+
+        The latter requires a prepared attempt covered by the effective epoch
+        and no competing binding. An existing grant always retains its fence.
+        """
+        ...
     def grant_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
     ) -> ExecutionFence: ...
@@ -521,6 +636,29 @@ class CancellationEpochRequest:
                 )
             ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ActionProducerBinding:
+    """Exact native producer allowed to serve retained graph demands."""
+
+    claim_id: str
+    stage_name: str
+    attempt_id: str
+
+    def __post_init__(self) -> None:
+        for name in ("claim_id", "stage_name", "attempt_id"):
+            _non_empty(getattr(self, name), name)
+
+    def to_dict(self) -> dict[str, PlainData]:
+        return {"claim_id": self.claim_id, "stage_name": self.stage_name, "attempt_id": self.attempt_id}
+
+    @classmethod
+    def from_dict(cls, value: object) -> "ActionProducerBinding":
+        data = _mapping(value, "ActionProducerBinding")
+        if set(data) != {"claim_id", "stage_name", "attempt_id"}:
+            raise AuthorityStoreError("invalid action producer binding")
+        return cls(*(_non_empty(data[name], name) for name in ("claim_id", "stage_name", "attempt_id")))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1181,6 +1319,9 @@ __all__ = [
     "AttemptAllocation",
     "PreparedAttemptAuthority",
     "PreparedAttemptExecutionAuthority",
+    "PreparedBindingObservation",
+    "PreparedBindingReader",
+    "PreparedBindingState",
     "PreparedAttemptRequest",
     "PreparedAttemptReceipt",
     "ExecutionFence",

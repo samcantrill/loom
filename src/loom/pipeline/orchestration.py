@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from loom._sqlite_policy import SQLitePolicy, connect_existing, initialize_database
+
 import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -33,6 +35,7 @@ from loom.pipeline.stores.read_models import (
     BackendRevision,
     StageLifecycleSnapshot,
 )
+from loom.pipeline.stores.input_lineage import capture_bindings
 from loom.scheduling import (
     Candidate,
     SchedulingDecision,
@@ -86,8 +89,10 @@ class ExecutionRequirement:
         }
 
     @classmethod
-    def from_dict(cls, data: object) -> "ExecutionRequirement":
+    def from_dict(cls, data: object) -> "ManagedExecutionRequirement":
         mapping = _mapping(data, "ExecutionRequirement")
+        if mapping.get("kind") == "submitted_container":
+            return SubmittedContainerRequirement.from_dict(mapping)
         _exact_fields(
             mapping,
             {"project_fingerprint", "environment_fingerprint", "executor_fingerprint"},
@@ -104,6 +109,70 @@ class ExecutionRequirement:
                 mapping["executor_fingerprint"], "executor_fingerprint"
             ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SubmittedContainerRequirement:
+    """Host eligibility for a submitted workload; contains no installed identity.
+
+    Root requirements are portable storage qualification facts. Image bytes and
+    their implementation identity remain in the retained workload binding.
+    """
+
+    policy_id: str
+    runtime: str
+    worker_contract: str
+    shared_root_requirements: Mapping[str, PlainData]
+    policy_fingerprint: str
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.schema_version) is not int or self.schema_version not in (1, 2):
+            raise CoordinatorStoreError("submitted execution requirement is unsupported")
+        if self.schema_version == 2 and self.worker_contract != "resident-submitted-container-v3":
+            raise CoordinatorStoreError("selected input requirements need the v3 worker contract")
+        for name in ("policy_id", "runtime", "worker_contract", "policy_fingerprint"):
+            _non_empty(getattr(self, name), name)
+        roots = _plain_mapping(self.shared_root_requirements, "shared_root_requirements")
+        if not roots:
+            raise CoordinatorStoreError("submitted execution requires shared roots")
+        object.__setattr__(self, "shared_root_requirements", roots)
+
+    def to_dict(self) -> dict[str, PlainData]:
+        return {
+            "kind": "submitted_container",
+            "schema_version": self.schema_version,
+            "policy_id": self.policy_id,
+            "runtime": self.runtime,
+            "worker_contract": self.worker_contract,
+            "shared_root_requirements": thaw_plain_data(self.shared_root_requirements),
+            "policy_fingerprint": self.policy_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "SubmittedContainerRequirement":
+        mapping = _mapping(data, "SubmittedContainerRequirement")
+        _exact_fields(mapping, {
+            "kind", "schema_version", "policy_id", "runtime", "worker_contract",
+            "shared_root_requirements", "policy_fingerprint",
+        }, "SubmittedContainerRequirement")
+        if (
+            mapping["kind"] != "submitted_container"
+            or type(mapping["schema_version"]) is not int
+            or mapping["schema_version"] not in (1, 2)
+        ):
+            raise CoordinatorStoreError("submitted execution requirement is unsupported")
+        return cls(
+            _non_empty(mapping["policy_id"], "policy_id"),
+            _non_empty(mapping["runtime"], "runtime"),
+            _non_empty(mapping["worker_contract"], "worker_contract"),
+            _plain_mapping(_mapping(mapping["shared_root_requirements"], "shared_root_requirements"), "shared_root_requirements"),
+            _non_empty(mapping["policy_fingerprint"], "policy_fingerprint"),
+            schema_version=cast(int, mapping["schema_version"]),
+        )
+
+
+ManagedExecutionRequirement = ExecutionRequirement | SubmittedContainerRequirement
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +220,7 @@ class StageWorkRecord:
     bound_inputs: Mapping[str, PlainData]
     upstream_commits: Mapping[str, str]
     placement: ResolvedStagePlacement
-    execution_requirement: ExecutionRequirement
+    execution_requirement: ManagedExecutionRequirement
     scheduling_state: SchedulingProjectionState = SchedulingProjectionState.READY
     scheduling_diagnostics: Mapping[str, PlainData] = field(default_factory=dict)
     projection_revision: int = 1
@@ -187,7 +256,7 @@ class StageWorkRecord:
             raise CoordinatorStoreError("authority_revision must be a BackendRevision")
         if not isinstance(self.placement, ResolvedStagePlacement):
             raise CoordinatorStoreError("placement must be a ResolvedStagePlacement")
-        if not isinstance(self.execution_requirement, ExecutionRequirement):
+        if not isinstance(self.execution_requirement, (ExecutionRequirement, SubmittedContainerRequirement)):
             raise CoordinatorStoreError(
                 "execution_requirement must be an ExecutionRequirement"
             )
@@ -351,16 +420,27 @@ class CoordinatorStageWorkStore(Protocol):
         self, intent: PreparationIntent
     ) -> PreparationIntent: ...
 
+    def replace_unaccepted_intent(
+        self, previous: PreparationIntent, replacement: PreparationIntent
+    ) -> PreparationIntent:
+        """Compare-and-swap an intent proven unaccepted by the reconciler."""
+        ...
+
     def find_intent(
         self, *, admission_id: str, stage_name: str, next_attempt: int
     ) -> PreparationIntent | None: ...
 
     def create_or_refresh(self, record: StageWorkRecord) -> StageWorkRecord: ...
 
-    def list_stage_work(self) -> tuple[StageWorkRecord, ...]: ...
+    def list_stage_work(self, *, admission_id: str | None = None) -> tuple[StageWorkRecord, ...]: ...
 
     def ready_window(
-        self, *, limit: int = READY_WINDOW_LIMIT
+        self, *, limit: int = READY_WINDOW_LIMIT,
+        after: StageWorkRecord | None = None,
+        rotate_after: int | None = None,
+        ready_through: int | None = None,
+        enqueue_through: int | None = None,
+        gpu_heads_only: bool = False,
     ) -> tuple[StageWorkRecord, ...]: ...
 
 
@@ -403,6 +483,19 @@ class InMemoryStageWorkStore:
         )
         return next(matches, None)
 
+    def _list_intents(self, admission_id: str) -> tuple[PreparationIntent, ...]:
+        return tuple(intent for intent in self._intents.values()
+                     if intent.request.admission_id == admission_id)
+
+    def replace_unaccepted_intent(
+        self, previous: PreparationIntent, replacement: PreparationIntent
+    ) -> PreparationIntent:
+        if self._intents.get(previous.request.operation_id) != previous:
+            raise CoordinatorStoreError("preparation intent changed before replacement")
+        del self._intents[previous.request.operation_id]
+        self._intents[replacement.request.operation_id] = replacement
+        return replacement
+
     def create_or_refresh(self, record: StageWorkRecord) -> StageWorkRecord:
         existing = self._work.get(record.stage_work_id)
         if existing is None:
@@ -424,39 +517,55 @@ class InMemoryStageWorkStore:
         self._work[record.stage_work_id] = refreshed
         return refreshed
 
-    def list_stage_work(self) -> tuple[StageWorkRecord, ...]:
-        return tuple(self._work[key] for key in sorted(self._work))
+    def list_stage_work(self, *, admission_id: str | None = None) -> tuple[StageWorkRecord, ...]:
+        return tuple(self._work[key] for key in sorted(self._work)
+                     if admission_id is None or self._work[key].admission_id == admission_id)
 
     def ready_window(
-        self, *, limit: int = READY_WINDOW_LIMIT
+        self, *, limit: int = READY_WINDOW_LIMIT,
+        after: StageWorkRecord | None = None,
+        rotate_after: int | None = None,
+        ready_through: int | None = None,
+        enqueue_through: int | None = None,
+        gpu_heads_only: bool = False,
     ) -> tuple[StageWorkRecord, ...]:
         _validate_ready_window_limit(limit)
-        return tuple(
-            sorted(
-                (
-                    record
-                    for record in self._work.values()
-                    if record.scheduling_state is SchedulingProjectionState.READY
-                ),
-                key=_ready_window_key,
-            )[:limit]
+        ready = sorted(
+            (row for row in self._work.values()
+             if row.scheduling_state is SchedulingProjectionState.READY),
+            key=lambda row: _ready_window_key(row, rotate_after),
         )
+        if gpu_heads_only and ready:
+            priority = ready[0].run_priority
+            heads = {}
+            for row in ready:
+                heads.setdefault(row.admission_id, row)
+            ready = [row for row in heads.values()
+                     if row.run_priority == priority
+                     and (gpu := row.placement.resource_request.entries.get("gpu")) is not None
+                     and gpu.amount > 0]
+        return tuple(row for row in ready
+                     if (ready_through is None or row.ready_at <= ready_through)
+                     and (enqueue_through is None or row.enqueue_sequence <= enqueue_through)
+                     and (after is None or _ready_window_key(row, rotate_after) > _ready_window_key(after, rotate_after)))[:limit]
 
 
 class SQLiteStageWorkStore:
     """Versioned SQLite projection store with semantic, non-CRUD operations."""
 
     def __init__(
-        self, database_path: str | Path, *, _allow_initialize: bool = True
+        self, database_path: str | Path, *, _allow_initialize: bool = True,
+        sqlite_policy: SQLitePolicy | None = None
     ) -> None:
         self.path = Path(database_path)
-        self._allow_initialize = _allow_initialize
+        self._sqlite_policy = sqlite_policy
+        self._allow_initialize = _allow_initialize and sqlite_policy is None
 
     def _initialize(self) -> None:
         """Create this store's current schema at an explicit owner boundary."""
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with _sqlite_connection(self.path) as conn:
+        with _sqlite_connection(self.path, sqlite_policy=self._sqlite_policy) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 exists = conn.execute(
@@ -535,6 +644,25 @@ class SQLiteStageWorkStore:
                 )
             return existing
 
+    def replace_unaccepted_intent(
+        self, previous: PreparationIntent, replacement: PreparationIntent
+    ) -> PreparationIntent:
+        with self._transaction() as conn:
+            changed = conn.execute(
+                "UPDATE preparation_intents SET operation_id = ?, request_digest = ?, "
+                "intent_json = ? WHERE operation_id = ? AND intent_json = ?",
+                (
+                    replacement.request.operation_id,
+                    replacement.request.request_digest,
+                    _json_dumps(replacement.to_dict()),
+                    previous.request.operation_id,
+                    _json_dumps(previous.to_dict()),
+                ),
+            ).rowcount
+            if changed != 1:
+                raise CoordinatorStoreError("preparation intent changed before replacement")
+        return replacement
+
     def find_intent(
         self, *, admission_id: str, stage_name: str, next_attempt: int
     ) -> PreparationIntent | None:
@@ -555,6 +683,17 @@ class SQLiteStageWorkStore:
             if row is None
             else PreparationIntent.from_dict(_json_loads(cast(str, row["intent_json"])))
         )
+
+    def _list_intents(self, admission_id: str) -> tuple[PreparationIntent, ...]:
+        if not self.path.exists():
+            if not self._allow_initialize:
+                raise CoordinatorStoreError("coordinator store is missing")
+            return ()
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT intent_json FROM preparation_intents WHERE admission_id=?", (admission_id,),
+            ).fetchall()
+        return tuple(PreparationIntent.from_dict(_json_loads(row[0])) for row in rows)
 
     def create_or_refresh(self, record: StageWorkRecord) -> StageWorkRecord:
         with self._transaction() as conn:
@@ -633,37 +772,130 @@ class SQLiteStageWorkStore:
             )
             return refreshed
 
-    def list_stage_work(self) -> tuple[StageWorkRecord, ...]:
+    def list_stage_work(self, *, admission_id: str | None = None) -> tuple[StageWorkRecord, ...]:
         if not self.path.exists():
             if not self._allow_initialize:
                 raise CoordinatorStoreError("coordinator store is missing")
             return ()
         with self._read_connection() as conn:
             rows = conn.execute(
-                "SELECT record_json FROM stage_work ORDER BY stage_work_id"
+                "SELECT record_json FROM stage_work"
+                + (" WHERE admission_id = ?" if admission_id is not None else "")
+                + " ORDER BY stage_work_id",
+                () if admission_id is None else (admission_id,),
             ).fetchall()
         return tuple(
             StageWorkRecord.from_dict(_json_loads(cast(str, row["record_json"])))
             for row in rows
         )
 
+    def ready_ids(self, stage_work_ids: set[str]) -> set[str]:
+        """Return the READY subset of the supplied retained work identities."""
+        if not stage_work_ids:
+            return set()
+        with self._read_connection() as conn:
+            # Drive primary-key probes from the supplied IDs. An IN filter
+            # with a READY predicate can scan the entire ready-window index.
+            return {str(row[0]) for row in conn.execute(
+                "SELECT s.stage_work_id FROM json_each(?) AS ids CROSS JOIN stage_work AS s "
+                "ON s.stage_work_id = ids.value WHERE s.scheduling_state = 'ready'",
+                (json.dumps(tuple(stage_work_ids)),),
+            )}
+
+    def ready_siblings(
+        self, admission_id: str, after: tuple[str, str, str] | None, *, limit: int = 32,
+    ) -> tuple[tuple[StageWorkRecord, ...], tuple[str, str, str] | None]:
+        """Inspect one indexed page of an admission's projections after its READY witness retires."""
+        _validate_ready_window_limit(limit)
+        suffix = " AND (stage_name,attempt_id,readiness_generation) > (?,?,?)" if after is not None else ""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT stage_name,attempt_id,readiness_generation,"
+                " CASE WHEN scheduling_state='ready' THEN record_json END FROM stage_work WHERE admission_id=?"
+                + suffix + " ORDER BY stage_name,attempt_id,readiness_generation LIMIT ?",
+                (admission_id, *(after or ()), limit + 1),
+            ).fetchall()
+        # Bound history examined as well as JSON decoded. The unique admission /
+        # stage / attempt / generation index supplies this order on schema 19.
+        page = rows[:limit]
+        cursor = (page[-1][0], page[-1][1], page[-1][2]) if len(rows) > limit else None
+        return tuple(_decode_stage_work(row[3]) for row in page if row[3] is not None), cursor
+
+    def find_stage_work(self, stage_work_id: str) -> StageWorkRecord | None:
+        """Read the selected durable record without materializing the ready backlog."""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM stage_work WHERE stage_work_id = ?",
+                (stage_work_id,),
+            ).fetchone()
+        return None if row is None else StageWorkRecord.from_dict(_json_loads(row["record_json"]))
+
     def ready_window(
-        self, *, limit: int = READY_WINDOW_LIMIT
+        self, *, limit: int = READY_WINDOW_LIMIT,
+        after: StageWorkRecord | None = None, rotate_after: int | None = None,
+        ready_through: int | None = None, enqueue_through: int | None = None,
+        gpu_heads_only: bool = False,
+    ) -> tuple[StageWorkRecord, ...]:
+        return self._read_window(
+            _decode_stage_work, limit=limit, after=after, rotate_after=rotate_after,
+            ready_through=ready_through, enqueue_through=enqueue_through, gpu_heads_only=gpu_heads_only,
+        )
+
+    def _scheduling_window_reader(self):
+        """Reuse an exact payload only within the scheduling owner's read-only view."""
+        from functools import lru_cache, partial
+
+        decode = lru_cache(maxsize=2 * READY_WINDOW_LIMIT)(_decode_stage_work)
+        return partial(self._read_window, decode)
+
+    def _read_window(
+        self, decode: Callable[[str], StageWorkRecord], *, limit: int = READY_WINDOW_LIMIT,
+        after: StageWorkRecord | None = None,
+        rotate_after: int | None = None,
+        ready_through: int | None = None,
+        enqueue_through: int | None = None,
+        gpu_heads_only: bool = False,
     ) -> tuple[StageWorkRecord, ...]:
         _validate_ready_window_limit(limit)
         if not self.path.exists():
             if not self._allow_initialize:
                 raise CoordinatorStoreError("coordinator store is missing")
             return ()
+        # The complete immutable ordering key survives a released/deleted cursor
+        # row. Offset pagination would skip work when earlier rows disappear.
+        # Rotate equal-priority admissions only after successful reservations.
+        rotation = -1 if rotate_after is None else rotate_after
+        order_columns = (
+            f"-run_priority, (enqueue_sequence <= {int(rotation)}), enqueue_sequence, "
+            "ready_at, ready_order, stage_name, attempt, stage_work_id"
+        )
+        continuation = "" if after is None else (
+            f"AND ({order_columns}) > (?, ?, ?, ?, ?, ?, ?, ?) "
+        )
+        # A resource opportunity may select only the first authored READY stage
+        # of a run, and cannot overtake any higher-priority READY work. Filter in
+        # SQL before materializing payloads, including beyond a large CPU prefix.
+        gpu_filter = "" if not gpu_heads_only else (
+            "AND run_priority = (SELECT MAX(run_priority) FROM stage_work WHERE scheduling_state = 'ready') "
+            "AND json_extract(record_json, '$.placement.resource_request.entries.gpu.amount') > 0 "
+            "AND NOT EXISTS (SELECT 1 FROM stage_work AS earlier "
+            "WHERE earlier.scheduling_state = 'ready' AND earlier.admission_id = stage_work.admission_id "
+            "AND (earlier.ready_at, earlier.ready_order, earlier.stage_name, earlier.attempt, earlier.stage_work_id) "
+            "< (stage_work.ready_at, stage_work.ready_order, stage_work.stage_name, stage_work.attempt, stage_work.stage_work_id)) "
+        )
         with self._read_connection() as conn:
             rows = conn.execute(
                 "SELECT record_json FROM stage_work WHERE scheduling_state = ? "
-                "ORDER BY run_priority DESC, enqueue_sequence, ready_at, ready_order, "
-                "stage_name, attempt, stage_work_id LIMIT ?",
-                (SchedulingProjectionState.READY.value, limit),
+                "AND (? IS NULL OR ready_at <= ?) "
+                "AND (? IS NULL OR enqueue_sequence <= ?) "
+                + gpu_filter + continuation
+                + f"ORDER BY {order_columns} LIMIT ?",
+                (SchedulingProjectionState.READY.value, ready_through, ready_through,
+                 enqueue_through, enqueue_through,
+                 *(() if after is None else _ready_window_key(after, rotate_after)), limit),
             ).fetchall()
         return tuple(
-            StageWorkRecord.from_dict(_json_loads(cast(str, row["record_json"])))
+            decode(cast(str, row["record_json"]))
             for row in rows
         )
 
@@ -675,7 +907,7 @@ class SQLiteStageWorkStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         initialize = not self.path.exists()
         with _sqlite_connection(
-            self.path, require_existing=not self._allow_initialize
+            self.path, sqlite_policy=self._sqlite_policy, require_existing=not self._allow_initialize
         ) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -692,10 +924,25 @@ class SQLiteStageWorkStore:
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
         with _sqlite_connection(
-            self.path, require_existing=not self._allow_initialize
+            self.path, sqlite_policy=self._sqlite_policy, require_existing=not self._allow_initialize
         ) as conn:
             _raise_for_store_schema(conn)
             yield conn
+
+
+class ReadyActionHandler(Protocol):
+    """Resolve readiness before its durable attempt-preparation intent exists.
+
+    A pending resolution is revisited. Once preparation records an intent for
+    that readiness generation, reconciliation replays that decision instead of
+    repeating reuse selection while the attempt waits for capacity. Dispatch
+    remains responsible for validating its current execution inputs.
+    """
+
+    def __call__(self, stage_plan: StagePlan, readiness: AttemptReadiness,
+                 revision: BackendRevision) -> BackendRevision | None:
+        """Return the retained revision when native selection handled readiness."""
+        ...
 
 
 class ControllerActionHandler(Protocol):
@@ -717,6 +964,7 @@ class RunOrchestrator:
         self.authority = authority
         self.store = store
         self.owner_id = _non_empty(owner_id, "owner_id")
+        self.next_stage: str | None = None
 
     def reconcile(
         self,
@@ -725,13 +973,51 @@ class RunOrchestrator:
         plan: ExecutionPlan,
         authority_snapshot: AuthoritativeRunSnapshot,
         placements: Mapping[str, ResolvedStagePlacement],
-        execution_requirements: Mapping[str, ExecutionRequirement],
+        execution_requirements: Mapping[str, ManagedExecutionRequirement],
         ready_at: int,
         run_priority: int = 0,
         enqueue_sequence: int = 0,
         max_work_items: int = 256,
+        after_stage: str | None = None,
         controller_action: ControllerActionHandler | None = None,
+        ready_action: ReadyActionHandler | None = None,
     ) -> tuple[StageWorkRecord, ...]:
+        steps = self._ready_steps(
+            admission_id=admission_id, plan=plan, authority_snapshot=authority_snapshot,
+            placements=placements, execution_requirements=execution_requirements,
+            ready_at=ready_at, run_priority=run_priority, enqueue_sequence=enqueue_sequence,
+            max_work_items=max_work_items, after_stage=after_stage, resolve_ready=ready_action is not None,
+        )
+        revision = None
+        try:
+            while True:
+                try:
+                    stage, readiness, expected = steps.send(revision)
+                except StopIteration as settled:
+                    return settled.value
+                revision = None
+                if readiness.action is PlanAction.RUN and ready_action is not None:
+                    revision = ready_action(stage, readiness, expected)
+                elif controller_action is not None:
+                    controller_action(stage, readiness)
+        finally:
+            steps.close()
+
+    def _ready_steps(
+        self,
+        *,
+        admission_id: str,
+        plan: ExecutionPlan,
+        authority_snapshot: AuthoritativeRunSnapshot,
+        placements: Mapping[str, ResolvedStagePlacement],
+        execution_requirements: Mapping[str, ManagedExecutionRequirement],
+        ready_at: int,
+        run_priority: int = 0,
+        enqueue_sequence: int = 0,
+        max_work_items: int = 256,
+        after_stage: str | None = None,
+        resolve_ready: bool = False,
+    ) -> Generator[tuple[StagePlan, AttemptReadiness, BackendRevision], BackendRevision | None, tuple[StageWorkRecord, ...]]:
         admission_id = _non_empty(admission_id, "admission_id")
         _integer(ready_at, "ready_at", minimum=0)
         _integer(max_work_items, "max_work_items", minimum=1)
@@ -740,7 +1026,7 @@ class RunOrchestrator:
         if plan.run_uri != authority_snapshot.run_uri:
             raise CoordinatorStoreError("plan and authority snapshot run differ")
         if set(execution_requirements) != set(plan.stage_order) or any(
-            not isinstance(value, ExecutionRequirement)
+            not isinstance(value, (ExecutionRequirement, SubmittedContainerRequirement))
             for value in execution_requirements.values()
         ):
             raise CoordinatorStoreError(
@@ -763,7 +1049,17 @@ class RunOrchestrator:
             RunStatus.INTERRUPTED,
             RunStatus.SUCCEEDED,
         }
-        self._refresh_projection_eligibility(
+        ordered = tuple(enumerate(plan.ordered_stage_plans))
+        start = next((i + 1 for i, stage in ordered if stage.stage_name == after_stage), 0)
+        scan = (ordered[start:] + ordered[:start])[:max_work_items]
+        self.next_stage = (
+            scan[-1][1].stage_name if scan and len(scan) < len(ordered) else None
+        )
+        intents = None
+        if isinstance(self.store, (SQLiteStageWorkStore, InMemoryStageWorkStore)):
+            intents = {(item.request.stage_name, item.request.next_attempt): item
+                       for item in self.store._list_intents(admission_id)}
+        retained_projection = self._refresh_projection_eligibility(
             admission_id=admission_id,
             run_uri=plan.run_uri,
             plan=plan,
@@ -771,11 +1067,14 @@ class RunOrchestrator:
             completed_stages=completed,
             committed_outputs=commits,
             run_cancelled=cancelled,
+            intents=intents,
         )
         current_revision = authority_snapshot.revision
         projected: list[StageWorkRecord] = []
-        for ready_order, stage_plan in enumerate(plan.ordered_stage_plans):
+        for ready_order, stage_plan in scan:
             stage = stage_facts.get(stage_plan.stage_name)
+            if stage is not None and stage.result_binding is not None:
+                continue
             current_attempt = (
                 None
                 if stage is None or not stage.attempts
@@ -791,6 +1090,7 @@ class RunOrchestrator:
             prior_intent = (
                 None
                 if intent_attempt is None
+                else intents.get((stage_plan.stage_name, intent_attempt)) if intents is not None
                 else self.store.find_intent(
                     admission_id=admission_id,
                     stage_name=stage_plan.stage_name,
@@ -806,6 +1106,7 @@ class RunOrchestrator:
                     if upstream in commits
                 },
                 current_attempt=current_attempt,
+                current_stage_status=None if stage is None else stage.status,
                 run_cancelled=cancelled,
                 retry_authorization=retry,
                 prepared_generation=(
@@ -821,15 +1122,38 @@ class RunOrchestrator:
             ):
                 continue
             if readiness.action is not PlanAction.RUN:
-                if controller_action is not None:
-                    controller_action(stage_plan, readiness)
+                committed = yield stage_plan, readiness, current_revision
+                if committed is not None:
+                    current_revision = _advance_revision_cursor(current_revision, committed)
                 continue
+            if resolve_ready and prior_intent is None:
+                resolved_revision = yield stage_plan, readiness, current_revision
+                if resolved_revision is not None:
+                    current_revision = _advance_revision_cursor(current_revision, resolved_revision)
+                    continue
             placement = placements.get(stage_plan.stage_name)
             if placement is None:
                 raise CoordinatorStoreError(
                     f"ready stage {stage_plan.stage_name!r} has no resolved placement"
                 )
+            # The authority snapshot already confirms this prepared attempt.
+            # Replaying its original preparation transaction on every poll is
+            # unnecessary, and costly when many ready stages await capacity.
+            # A missing projection, changed readiness or placement still takes
+            # the normal receipt replay/revalidation path below.
+            existing = retained_projection.get(stage_plan.stage_name)
+            if (existing is not None and prior_intent is not None
+                and existing.scheduling_state is SchedulingProjectionState.READY
+                and _record_matches_intent(existing, prior_intent)
+                and existing.placement == placement
+                and existing.execution_requirement == execution_requirements[stage_plan.stage_name]
+                and (existing.ready_order, existing.run_priority, existing.enqueue_sequence)
+                    == (ready_order, run_priority, enqueue_sequence)):
+                current_revision = _advance_revision_cursor(current_revision, existing.authority_revision)
+                projected.append(existing)
+                continue
             record, receipt = self._reconcile_ready(
+                stage_facts=stage_facts,
                 admission_id=admission_id,
                 run_uri=plan.run_uri,
                 readiness=readiness,
@@ -838,6 +1162,7 @@ class RunOrchestrator:
                 ready_at=ready_at,
                 ready_order=ready_order,
                 expected_revision=current_revision,
+                observed_revision=authority_snapshot.revision,
                 prior_intent=prior_intent,
                 run_priority=run_priority,
                 enqueue_sequence=enqueue_sequence,
@@ -877,10 +1202,12 @@ class RunOrchestrator:
         completed_stages: set[str],
         committed_outputs: Mapping[str, str],
         run_cancelled: bool,
-    ) -> None:
+        intents: Mapping[tuple[str, int], PreparationIntent] | None = None,
+    ) -> dict[str, StageWorkRecord]:
         stage_plans = {stage.stage_name: stage for stage in plan.stage_plans}
-        for record in self.store.list_stage_work():
-            if record.admission_id != admission_id or record.run_uri != run_uri:
+        retained: dict[str, StageWorkRecord] = {}
+        for record in self.store.list_stage_work(admission_id=admission_id):
+            if record.run_uri != run_uri:
                 continue
             stage = stage_facts.get(record.stage_name)
             stage_plan = stage_plans.get(record.stage_name)
@@ -892,7 +1219,7 @@ class RunOrchestrator:
                 else replace(attempts[-1], status=stage.status)
             )
             current_attempt_id = attempts[-1].attempt_id if attempts else None
-            intent = self.store.find_intent(
+            intent = intents.get((record.stage_name, record.attempt)) if intents is not None else self.store.find_intent(
                 admission_id=admission_id,
                 stage_name=record.stage_name,
                 next_attempt=record.attempt,
@@ -909,6 +1236,7 @@ class RunOrchestrator:
                         if upstream in committed_outputs
                     },
                     current_attempt=current_attempt,
+                    current_stage_status=None if stage is None else stage.status,
                     run_cancelled=run_cancelled,
                     retry_authorization=_retry_authorization(stage),
                     prepared_generation=(
@@ -947,40 +1275,56 @@ class RunOrchestrator:
                 record.scheduling_state is desired_state
                 and record.scheduling_diagnostics == diagnostics
             ):
+                retained[record.stage_name] = record
                 continue
-            self.store.create_or_refresh(
+            retained[record.stage_name] = self.store.create_or_refresh(
                 replace(
                     record,
                     scheduling_state=desired_state,
                     scheduling_diagnostics=diagnostics,
                 )
             )
+        return retained
 
     def _reconcile_ready(
         self,
         *,
+        stage_facts: Mapping[str, StageLifecycleSnapshot],
         admission_id: str,
         run_uri: str,
         readiness: AttemptReadiness,
         placement: ResolvedStagePlacement,
-        execution_requirement: ExecutionRequirement,
+        execution_requirement: ManagedExecutionRequirement,
         ready_at: int,
         ready_order: int,
         expected_revision: BackendRevision,
+        observed_revision: BackendRevision,
         prior_intent: PreparationIntent | None,
         run_priority: int,
         enqueue_sequence: int,
     ) -> tuple[StageWorkRecord, PreparedAttemptReceipt]:
         if readiness.next_attempt is None:
             raise CoordinatorStoreError("RUN readiness omitted next attempt")
-        if prior_intent is None:
+        # A newer authoritative snapshot with the same pre-attempt state proves
+        # the old CAS request never committed and cannot commit in the future.
+        # A prepared attempt (including a lost response) must replay its receipt.
+        renew = prior_intent is not None and (
+            observed_revision.sequence > prior_intent.request.expected_revision.sequence
+            and readiness.expected_stage_status is prior_intent.request.expected_stage_status
+            and readiness.expected_attempt_id == prior_intent.request.expected_attempt_id
+        )
+        if prior_intent is None or renew:
             request = _preparation_request(
                 admission_id=admission_id,
                 readiness=readiness,
                 expected_revision=expected_revision,
                 owner_id=self.owner_id,
+                stage_facts=stage_facts,
             )
-            intent = PreparationIntent(request=request, ready_at=ready_at)
+            intent = PreparationIntent(
+                request=request,
+                ready_at=ready_at if prior_intent is None else prior_intent.ready_at,
+            )
         else:
             intent = prior_intent
             if (
@@ -990,7 +1334,11 @@ class RunOrchestrator:
                 raise CoordinatorStoreError(
                     "persisted preparation intent conflicts with current readiness"
                 )
-        intent = self.store.create_or_return_intent(intent)
+        if renew:
+            assert prior_intent is not None
+            intent = self.store.replace_unaccepted_intent(prior_intent, intent)
+        else:
+            intent = self.store.create_or_return_intent(intent)
         receipt = self.authority.ensure_prepared_attempt(run_uri, intent.request)
         stage_work_id = stage_work_identity(
             admission_id,
@@ -1041,6 +1389,7 @@ def _preparation_request(
     readiness: AttemptReadiness,
     expected_revision: BackendRevision,
     owner_id: str,
+    stage_facts: Mapping[str, StageLifecycleSnapshot],
 ) -> PreparedAttemptRequest:
     evidence = readiness.evidence_dict()
     digest_payload: dict[str, PlainData] = {
@@ -1063,6 +1412,7 @@ def _preparation_request(
         owner_id=owner_id,
         plan_fingerprint=cast(str, evidence["plan_fingerprint"]),
         bound_inputs=readiness.bound_inputs,
+        input_bindings=capture_bindings(readiness.stage_plan, stage_facts),
         upstream_commits=readiness.upstream_commits,
         retry_decision_id=readiness.retry_decision_id,
     )
@@ -1269,10 +1619,11 @@ def _validate_ready_window_limit(limit: int) -> None:
 
 
 def _ready_window_key(
-    record: StageWorkRecord,
-) -> tuple[int, int, int, int, str, int, str]:
+    record: StageWorkRecord, rotate_after: int | None = None,
+) -> tuple[int, int, int, int, int, str, int, str]:
     return (
         -record.run_priority,
+        int(rotate_after is not None and record.enqueue_sequence <= rotate_after),
         record.enqueue_sequence,
         record.ready_at,
         record.ready_order,
@@ -1284,17 +1635,21 @@ def _ready_window_key(
 
 @contextmanager
 def _sqlite_connection(
-    path: Path, *, require_existing: bool = False
+    path: Path, *, require_existing: bool = False, sqlite_policy: SQLitePolicy | None = None
 ) -> Iterator[sqlite3.Connection]:
     target: str | Path = (
         f"{path.resolve().as_uri()}?mode=rw" if require_existing else path
     )
-    conn = sqlite3.connect(
-        target,
-        timeout=30.0,
-        isolation_level=None,
-        uri=require_existing,
-    )
+    if sqlite_policy is None:
+        conn = sqlite3.connect(
+            target,
+            timeout=30.0,
+            isolation_level=None,
+            uri=require_existing,
+        )
+    else:
+        connect = connect_existing if require_existing else initialize_database
+        conn = connect(path, policy=sqlite_policy, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -1345,6 +1700,10 @@ def _string_mapping(value: Mapping[str, object], name: str) -> Mapping[str, str]
 
 def _json_dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _decode_stage_work(payload: str) -> StageWorkRecord:
+    return StageWorkRecord.from_dict(_json_loads(payload))
 
 
 def _json_loads(value: str) -> object:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from loom.pipeline.stores.input_lineage import decode_bindings, validate_bindings
+
 import hashlib
 import json
 import sqlite3
@@ -14,6 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, cast
 
+from loom._sqlite_inspection import inspect_sqlite_database
 from loom.artifacts import ArtifactRef
 from loom.pipeline.cleanup.records import CleanupReport, CleanupResult
 from loom.pipeline.events import EventScope, PipelineEvent, PipelineEventRecord
@@ -31,8 +34,11 @@ from loom.pipeline.transition_policy import (
     TransitionIntent,
     ensure_run_transition,
     ensure_stage_transition,
+    run_transition_timestamps,
 )
+from loom.pipeline.stores._prepared_binding import Settlement, decide_settlement, observe_binding
 from loom.pipeline.stores.authority import (
+    ActionProducerBinding,
     AttemptAllocation,
     CancellationEpochReceipt,
     CancellationEpochRequest,
@@ -42,6 +48,8 @@ from loom.pipeline.stores.authority import (
     OutputCommit,
     PreparedAttemptReceipt,
     PreparedAttemptRequest,
+    PreparedBindingObservation,
+    PreparedAttemptBindRejected,
     StatusTransition,
 )
 from loom.pipeline.stores.coordination import (
@@ -55,6 +63,7 @@ from loom.pipeline.stores.coordination import (
 )
 from loom.pipeline.event_sinks import EventSinkFailureRecord, EventObserverLinkRecord
 from loom.pipeline.stores.read_models import (
+    ActionResultBinding,
     ArtifactFactRecord,
     AuthoritativeRunSnapshot,
     BackendRevision,
@@ -88,15 +97,24 @@ from loom.pipeline.submitted import SubmittedOperationRecord
 from loom.serialization import PlainData, ensure_plain_data, thaw_plain_data
 from loom.serialization.errors import PlainDataError
 from loom.timestamps import parse_timestamp, utc_now, utc_timestamp
+from loom.runs.context import RunAnnotations, SubmissionContext
+from loom.pipeline.stores._run_annotations import ANNOTATION_COLUMNS, create_annotations_schema, initialize_annotations, read_annotations
+from loom.pipeline.stores._run_annotations import NOTE_COLUMNS, RECEIPT_COLUMNS, mutate_annotations, read_notes
+from loom.runs.annotations import RunNote, RunNotePage
 
 
-AUTHORITY_REPOSITORY_SCHEMA_VERSION = 7
+AUTHORITY_REPOSITORY_SCHEMA_VERSION = 12
 AUTHORITY_REPOSITORY_DB_NAME = "authority.sqlite3"
 AUTHORITY_REPOSITORY_COORDINATION_DB_NAME = "coordination.sqlite3"
 _SQLITE_TIMEOUT_SECONDS = 30.0
 _ADMISSION_IDEMPOTENCY_METADATA_KEY = "_loom_admission_idempotency_key"
 _METADATA_TABLE = "repository_metadata"
 _REQUIRED_SCHEMA_COLUMNS = {
+    "run_annotations": ANNOTATION_COLUMNS,
+    "run_annotation_notes": NOTE_COLUMNS,
+    "run_annotation_mutations": RECEIPT_COLUMNS,
+    "action_producers": frozenset({"run_uri", "claim_id", "stage_name", "attempt_id", "active"}),
+    "action_result_bindings": frozenset({"run_uri", "stage_name", "binding_json", "revision_sequence"}),
     _METADATA_TABLE: frozenset({"key", "value"}),
     "repository_revisions": frozenset({"sequence", "token", "created_at"}),
     "authority_runs": frozenset(
@@ -107,6 +125,9 @@ _REQUIRED_SCHEMA_COLUMNS = {
             "created_revision_sequence",
             "updated_revision_sequence",
             "reason_json",
+            "started_at",
+            "finished_at",
+            "started_at_known",
         }
     ),
     "controller_leases": frozenset(
@@ -464,12 +485,11 @@ class AuthorityRepository:
         self,
         state_dir: str | Path,
         *,
-        schema_version: int = AUTHORITY_REPOSITORY_SCHEMA_VERSION,
         database_name: str = AUTHORITY_REPOSITORY_DB_NAME,
         clock: Callable[[], datetime | str] | None = None,
     ) -> None:
         self.state_dir = Path(state_dir)
-        self.schema_version = _positive_int(schema_version, "schema_version")
+        self.schema_version = AUTHORITY_REPOSITORY_SCHEMA_VERSION
         self.database_name = _database_name(database_name)
         self.database_path = self.state_dir / self.database_name
         self._clock = clock
@@ -485,22 +505,23 @@ class AuthorityRepository:
             else generate_service_generation()
         )
         now = self._now()
+        fresh = not self.database_path.exists()
         try:
-            with self._connection(create_parent=True) as conn:
+            with self._connection(create_parent=True, write=True) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    _migrate_v3_output_commits(
-                        conn, current_version=self.schema_version
-                    )
-                    _migrate_v5_coordinator_principals(
-                        conn, current_version=self.schema_version
-                    )
-                    _initialize_schema(
-                        conn,
-                        schema_version=self.schema_version,
-                        service_generation=generation,
-                        timestamp=now,
-                    )
+                    if fresh:
+                        _initialize_schema(
+                            conn,
+                            schema_version=self.schema_version,
+                            service_generation=generation,
+                            timestamp=now,
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE repository_metadata SET value = ? WHERE key = 'updated_at'",
+                            (now,),
+                        )
                     failure = _compatibility_failure(
                         conn, current_version=self.schema_version
                     )
@@ -556,9 +577,9 @@ class AuthorityRepository:
                 """
                 INSERT INTO authority_runs (
                     run_uri, status, metadata_json, created_revision_sequence,
-                    updated_revision_sequence, reason_json
+                    updated_revision_sequence, reason_json, started_at_known
                 )
-                VALUES (?, ?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, NULL, 1)
                 """,
                 (
                     run_uri,
@@ -568,6 +589,7 @@ class AuthorityRepository:
                     revision.sequence,
                 ),
             )
+            _update_run_timing(conn, run_uri, run_status, revision)
             return revision
 
     def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot:
@@ -581,6 +603,30 @@ class AuthorityRepository:
                 schema_version=self.schema_version,
                 now=self._now(),
             )
+
+    def initialize_run_annotations(self, run_uri: str, context: SubmissionContext,
+                                   operation_id: str | None, coordinator_id: str | None) -> RunAnnotations:
+        """Initialize annotations in the authority transaction without a lease."""
+        with self.transaction() as conn:
+            _current_run_revision(conn, run_uri)
+            return initialize_annotations(conn, run_uri, context, operation_id, coordinator_id)
+
+    def read_run_annotations(self, run_uri: str) -> RunAnnotations | None:
+        """Return current annotations, retaining unknown legacy origin as absence."""
+        with self._read_connection() as conn:
+            _current_run_revision(conn, run_uri)
+            return read_annotations(conn, run_uri)
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> RunAnnotations | RunNote:
+        with self.transaction() as conn:
+            _current_run_revision(conn, run_uri)
+            return mutate_annotations(conn, run_uri, principal, mutation_id, operation, change)
+
+    def list_run_notes(self, run_uri: str, limit: int = 50, cursor: str | None = None) -> RunNotePage:
+        with self._read_connection() as conn:
+            _current_run_revision(conn, run_uri)
+            return read_notes(conn, run_uri, limit, cursor)
 
     def transition_run(
         self,
@@ -626,6 +672,7 @@ class AuthorityRepository:
                     run_uri,
                 ),
             )
+            _update_run_timing(conn, run_uri, to_status, revision)
             return StatusTransition(
                 run_uri=run_uri,
                 previous_status=current,
@@ -798,7 +845,10 @@ class AuthorityRepository:
                 revision=revision,
                 created_at=now,
                 owner=owner_id,
+                start_confirmed=True,
+                start_confirmed_at=now,
             )
+            conn.execute("UPDATE stage_attempts SET start_confirmed = 1, start_confirmed_at = ? WHERE run_uri = ? AND attempt_id = ?", (now, run_uri, attempt_id))
             return AttemptAllocation(attempt=attempt, lease=lease)
 
     def ensure_prepared_attempt(
@@ -843,7 +893,7 @@ class AuthorityRepository:
                         "prepared attempt operation conflicts with its receipt"
                     )
                 return receipt
-            _require_no_repository_cancellation_epoch(conn, run_uri)
+            _require_no_repository_cancellation_epoch(conn, run_uri, attempt_id=f"{request.stage_name}-{request.next_attempt}")
             existing = conn.execute(
                 """
                 SELECT 1 FROM prepared_attempt_receipts
@@ -904,19 +954,7 @@ class AuthorityRepository:
                 raise AuthorityRepositoryError("prepared attempt number is stale")
 
             for upstream_stage, commit_id in request.upstream_commits.items():
-                commit_row = conn.execute(
-                    """
-                    SELECT commit_id FROM output_commits
-                    WHERE run_uri = ? AND stage_name = ?
-                    ORDER BY revision_sequence DESC
-                    LIMIT 1
-                    """,
-                    (run_uri, upstream_stage),
-                ).fetchone()
-                if (
-                    commit_row is None
-                    or cast(str, commit_row["commit_id"]) != commit_id
-                ):
+                if _latest_stage_commit_id(conn, run_uri, upstream_stage) != commit_id:
                     raise AuthorityRepositoryError("upstream commit evidence is stale")
 
             if request.expected_stage_status is StageStatus.FAILED:
@@ -948,6 +986,14 @@ class AuthorityRepository:
             now = self._now()
             revision = self._next_revision(conn)
             attempt_id = f"{request.stage_name}-{attempt_number}"
+            try:
+                validate_bindings(request.input_bindings, {
+                    name: _stage_snapshot(conn, run_uri=run_uri, stage_name=name, now=now)
+                    for name in {b.source_stage_name for b in request.input_bindings or () if b.producer is not None}
+                    if name is not None
+                })
+            except ValueError as exc:
+                raise AuthorityRepositoryError(str(exc)) from exc
             conn.execute(
                 """
                 INSERT INTO stage_attempts (
@@ -983,8 +1029,11 @@ class AuthorityRepository:
                 revision=revision,
                 created_at=now,
                 owner=request.owner_id,
+                start_confirmed=False,
+                input_bindings=request.input_bindings,
             )
             receipt = PreparedAttemptReceipt(request, attempt)
+            conn.execute("UPDATE stage_attempts SET start_confirmed = 0, input_bindings_json = ? WHERE run_uri = ? AND attempt_id = ?", (None if request.input_bindings is None else _json_dumps([b.to_dict() for b in request.input_bindings]), run_uri, attempt_id))
             conn.execute(
                 """
                 INSERT INTO prepared_attempt_receipts (
@@ -1129,6 +1178,74 @@ class AuthorityRepository:
             raise AuthorityRepositoryError(
                 "coordinator authority principal conflicts with admission"
             )
+
+    def bind_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        with self.transaction() as conn:
+            _require_run_row(conn, run_uri)
+            row = conn.execute("SELECT * FROM action_producers WHERE run_uri = ? AND claim_id = ?", (run_uri, binding.claim_id)).fetchone()
+            if row is not None and (row["stage_name"], row["attempt_id"]) == (binding.stage_name, binding.attempt_id):
+                if not row["active"]:
+                    raise AuthorityRepositoryError("settled action producer cannot be revived")
+                return
+            _require_no_repository_cancellation_epoch(conn, run_uri)
+            if row is not None:
+                stage = conn.execute("SELECT status FROM authority_stages WHERE run_uri = ? AND stage_name = ?", (run_uri, binding.stage_name)).fetchone()
+                if row["stage_name"] != binding.stage_name or stage is None or stage["status"] not in {StageStatus.FAILED.value, StageStatus.STALE.value}:
+                    raise AuthorityRepositoryError("action producer replacement conflicts")
+            conn.execute("INSERT INTO action_producers VALUES (?, ?, ?, ?, 1) ON CONFLICT(run_uri, claim_id) DO UPDATE SET attempt_id = excluded.attempt_id, active = 1", (run_uri, binding.claim_id, binding.stage_name, binding.attempt_id))
+
+    def release_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        """Retire continuation and settle an unstarted producer abandoned by its run."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM action_producers WHERE run_uri = ? AND claim_id = ?", (run_uri, binding.claim_id)).fetchone()
+            if row is None:
+                return
+            if (row["stage_name"], row["attempt_id"]) != (binding.stage_name, binding.attempt_id):
+                raise AuthorityRepositoryError("action producer settlement conflicts")
+            if RunStatus(str(_require_run_row(conn, run_uri)["status"])) in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                stage = conn.execute('SELECT status FROM authority_stages WHERE run_uri = ? AND stage_name = ?', (run_uri, binding.stage_name)).fetchone()
+                attempt = conn.execute('SELECT attempt_id, status FROM stage_attempts WHERE run_uri = ? AND stage_name = ? ORDER BY attempt_number DESC LIMIT 1', (run_uri, binding.stage_name)).fetchone()
+                if (stage is not None and stage["status"] == StageStatus.PENDING.value
+                    and attempt is not None and attempt["attempt_id"] == binding.attempt_id
+                    and attempt["status"] == StageStatus.PENDING.value):
+                    if conn.execute("SELECT 1 FROM managed_attempt_bindings WHERE run_uri = ? AND attempt_id = ? AND state != 'terminal' LIMIT 1", (run_uri, binding.attempt_id)).fetchone() is not None:
+                        raise AuthorityRepositoryError("abandoned action still has a live execution binding")
+                    revision = self._next_revision(conn)
+                    reason = LifecycleReason(code="action.producer_abandoned", detail={"claim_id": binding.claim_id})
+                    conn.execute('UPDATE stage_attempts SET status = ?, revision_sequence = ?, reason_json = ? WHERE run_uri = ? AND attempt_id = ?', (StageStatus.FAILED.value, revision.sequence, _json_dumps(reason.to_dict()), run_uri, binding.attempt_id))
+                    _upsert_stage(conn, run_uri=run_uri, stage_name=binding.stage_name, status=StageStatus.FAILED, revision=revision, reason=reason)
+                    _touch_run(conn, run_uri=run_uri, revision=revision)
+            conn.execute("UPDATE action_producers SET active = 0 WHERE run_uri = ? AND claim_id = ?", (run_uri, binding.claim_id))
+
+    def bind_action_result(
+        self, run_uri: str, stage_name: str, binding: ActionResultBinding,
+        *, expected_revision: BackendRevision | None = None,
+    ) -> BackendRevision:
+        """Bind an original verified result through the scoped coordinator route."""
+        run_uri, stage_name = _non_empty(run_uri, "run_uri"), _non_empty(stage_name, "stage_name")
+        if not isinstance(binding, ActionResultBinding):
+            raise AuthorityRepositoryError("binding must be an ActionResultBinding")
+        encoded = _json_dumps(binding.to_dict())
+        with self.transaction() as conn:
+            run = _require_run_row(conn, run_uri)
+            retained = conn.execute("SELECT * FROM action_result_bindings WHERE run_uri = ? AND stage_name = ?", (run_uri, stage_name)).fetchone()
+            if retained is not None:
+                if retained["binding_json"] != encoded:
+                    raise AuthorityRepositoryError("immutable action result binding conflicts")
+                return _revision_for(conn, int(retained["revision_sequence"]))
+            _require_no_repository_cancellation_epoch(conn, run_uri)
+            _require_expected_revision(_current_run_revision(conn, run_uri), expected_revision)
+            if RunStatus(run["status"]) not in {RunStatus.CREATED, RunStatus.PLANNED, RunStatus.SUBMITTED, RunStatus.RUNNING}:
+                raise AuthorityRepositoryError("terminal run cannot bind an action result")
+            row = conn.execute("SELECT status FROM authority_stages WHERE run_uri = ? AND stage_name = ?", (run_uri, stage_name)).fetchone()
+            if (row is not None and row["status"] not in {StageStatus.PENDING.value, StageStatus.STALE.value}) or conn.execute("SELECT 1 FROM stage_attempts WHERE run_uri = ? AND stage_name = ?", (run_uri, stage_name)).fetchone() is not None:
+                raise AuthorityRepositoryError("action result consumer already owns execution")
+            revision = self._next_revision(conn)
+            conn.execute("INSERT INTO action_result_bindings VALUES (?, ?, ?, ?)", (run_uri, stage_name, encoded, revision.sequence))
+            _upsert_stage(conn, run_uri=run_uri, stage_name=stage_name, status=StageStatus.SUCCEEDED,
+                          revision=revision, reason=LifecycleReason(code="action.result_reused", detail={"claim_id": binding.claim_id}))
+            _touch_run(conn, run_uri=run_uri, revision=revision)
+            return revision
 
     def install_cancellation_epoch(
         self, run_uri: str, request: CancellationEpochRequest
@@ -1294,6 +1411,8 @@ class AuthorityRepository:
                 RunStatus.INTERRUPTED,
             }:
                 return status
+            if conn.execute("SELECT 1 FROM action_producers WHERE run_uri = ? AND active = 1 LIMIT 1", (run_uri,)).fetchone():
+                raise AuthorityRepositoryError("retained action producer remains live")
             live_binding = conn.execute(
                 "SELECT 1 FROM managed_attempt_bindings "
                 "WHERE run_uri = ? AND state != 'terminal' LIMIT 1",
@@ -1409,10 +1528,12 @@ class AuthorityRepository:
                     run_uri,
                 ),
             )
+            _update_run_timing(conn, run_uri, RunStatus.CANCELLED, revision)
             return RunStatus.CANCELLED
 
     def bind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
+        self, run_uri: str, *, assignment_id: str, attempt_id: str,
+        expected_revision: BackendRevision | None = None,
     ) -> None:
         run_uri = _non_empty(run_uri, "run_uri")
         assignment_id = _non_empty(assignment_id, "assignment_id")
@@ -1436,7 +1557,10 @@ class AuthorityRepository:
                 if row["attempt_id"] != attempt_id:
                     raise AuthorityRepositoryError("assignment binding conflicts")
                 return
-            _require_no_repository_cancellation_epoch(conn, run_uri)
+            _require_no_repository_cancellation_epoch(conn, run_uri, attempt_id=attempt_id)
+            rejection = AuthorityRepositoryError if expected_revision is None else PreparedAttemptBindRejected
+            if expected_revision is not None and expected_revision != _current_run_revision(conn, run_uri):
+                raise PreparedAttemptBindRejected("stale authority revision for prepared binding")
             run_status = RunStatus(cast(str, _require_run_row(conn, run_uri)["status"]))
             if run_status in {
                 RunStatus.SUCCEEDED,
@@ -1444,17 +1568,20 @@ class AuthorityRepository:
                 RunStatus.CANCELLED,
                 RunStatus.INTERRUPTED,
             }:
-                raise AuthorityRepositoryError("terminal run cannot bind prepared work")
+                raise rejection("terminal run cannot bind prepared work")
             attempt = conn.execute(
-                "SELECT stage_name, status FROM stage_attempts "
-                "WHERE run_uri = ? AND attempt_id = ?",
+                "SELECT a.status FROM stage_attempts a JOIN authority_stages s "
+                "ON s.run_uri = a.run_uri AND s.stage_name = a.stage_name "
+                "WHERE a.run_uri = ? AND a.attempt_id = ? AND s.status = 'PENDING' "
+                "AND NOT EXISTS (SELECT 1 FROM stage_attempts n WHERE n.run_uri = a.run_uri AND "
+                "n.stage_name = a.stage_name AND n.attempt_number > a.attempt_number)",
                 (run_uri, attempt_id),
             ).fetchone()
             if (
                 attempt is None
                 or StageStatus(cast(str, attempt["status"])) is not StageStatus.PENDING
             ):
-                raise AuthorityRepositoryError(
+                raise rejection(
                     "only a PENDING prepared attempt may bind"
                 )
             receipt_row = conn.execute(
@@ -1468,16 +1595,8 @@ class AuthorityRepository:
                 _json_loads(cast(str, receipt_row["request_json"]))
             )
             for upstream_stage, commit_id in request.upstream_commits.items():
-                commit = conn.execute(
-                    "SELECT commit_id FROM output_commits "
-                    "WHERE run_uri = ? AND stage_name = ? "
-                    "ORDER BY revision_sequence DESC LIMIT 1",
-                    (run_uri, upstream_stage),
-                ).fetchone()
-                if commit is None or commit["commit_id"] != commit_id:
-                    raise AuthorityRepositoryError(
-                        "prepared attempt upstream commit evidence is stale"
-                    )
+                if _latest_stage_commit_id(conn, run_uri, upstream_stage) != commit_id:
+                    raise rejection("prepared attempt upstream commit evidence is stale")
             if (
                 conn.execute(
                     "SELECT 1 FROM managed_attempt_bindings "
@@ -1486,7 +1605,7 @@ class AuthorityRepository:
                 ).fetchone()
                 is not None
             ):
-                raise AuthorityRepositoryError("prepared attempt is already bound")
+                raise rejection("prepared attempt is already bound")
             conn.execute(
                 "INSERT INTO managed_attempt_bindings "
                 "(run_uri, assignment_id, attempt_id, state, fence, "
@@ -1498,43 +1617,83 @@ class AuthorityRepository:
     def unbind_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
     ) -> None:
+        self._unbind_prepared_attempt(run_uri, assignment_id, attempt_id, None)
+
+    def fail_prepared_attempt(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str, reason: LifecycleReason,
+    ) -> bool:
+        """Settle only the exact still-bound attempt. A grant that already won is preserved."""
+        return self._unbind_prepared_attempt(run_uri, assignment_id, attempt_id, reason)
+
+    def read_prepared_binding(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str
+    ) -> PreparedBindingObservation:
+        run_uri = _non_empty(run_uri, "run_uri")
+        _non_empty(assignment_id, "assignment_id")
+        _non_empty(attempt_id, "attempt_id")
+        with self._read_connection() as conn:
+            _require_run_row(conn, run_uri)
+            row = _prepared_binding_row(conn, run_uri, assignment_id, attempt_id)
+            return observe_binding(row, assignment_id, attempt_id, error=AuthorityRepositoryError)
+
+    def _unbind_prepared_attempt(
+        self, run_uri: str, assignment_id: str, attempt_id: str, reason: LifecycleReason | None,
+    ) -> bool:
         run_uri = _non_empty(run_uri, "run_uri")
         assignment_id = _non_empty(assignment_id, "assignment_id")
         attempt_id = _non_empty(attempt_id, "attempt_id")
         with self.transaction() as conn:
             _require_run_row(conn, run_uri)
-            receipt = conn.execute(
-                "SELECT attempt_id FROM managed_attempt_unbind_receipts "
-                "WHERE run_uri = ? AND assignment_id = ?",
-                (run_uri, assignment_id),
-            ).fetchone()
-            if receipt is not None:
-                if receipt["attempt_id"] != attempt_id:
-                    raise AuthorityRepositoryError("assignment unbind conflicts")
-                return
-            row = conn.execute(
-                "SELECT attempt_id, state FROM managed_attempt_bindings "
-                "WHERE run_uri = ? AND assignment_id = ?",
-                (run_uri, assignment_id),
-            ).fetchone()
-            if (
-                row is None
-                or row["attempt_id"] != attempt_id
-                or row["state"] != "bound"
-            ):
-                raise AuthorityRepositoryError(
-                    "only the same ungranted binding may unbind"
+            row = _prepared_binding_row(conn, run_uri, assignment_id, attempt_id)
+            prepared_without_owner = (
+                reason is None and row["owner"] is None
+                and row["bound_attempt"] is None and row["receipt_attempt"] is None
+                and conn.execute(
+                    "SELECT 1 FROM prepared_attempt_receipts WHERE run_uri = ? AND attempt_id = ?",
+                    (run_uri, attempt_id),
+                ).fetchone() is not None
+            )
+            decision = decide_settlement(
+                row, assignment_id, attempt_id, reason,
+                prepared_without_owner=prepared_without_owner,
+                cancelled=_repository_cancellation_covers(conn, run_uri, attempt_id), error=AuthorityRepositoryError,
+            )
+            if decision is Settlement.ACCEPT_REPLAY:
+                return True
+            if decision is Settlement.DECLINE:
+                return False
+            if decision is Settlement.FAIL:
+                assert reason is not None
+                revision = self._next_revision(conn)
+                conn.execute(
+                    "UPDATE stage_attempts SET status = ?, revision_sequence = ?, reason_json = ? "
+                    "WHERE run_uri = ? AND attempt_id = ?",
+                    (StageStatus.FAILED.value, revision.sequence, _json_dumps(reason.to_dict()), run_uri, attempt_id),
                 )
+                _upsert_stage(conn, run_uri=run_uri, stage_name=row["stage_name"], status=StageStatus.FAILED,
+                              revision=revision, reason=reason)
+                _touch_run(conn, run_uri=run_uri, revision=revision)
             conn.execute(
                 "INSERT INTO managed_attempt_unbind_receipts "
                 "(run_uri, assignment_id, attempt_id) VALUES (?, ?, ?)",
                 (run_uri, assignment_id, attempt_id),
             )
+            if reason is not None and reason.detail.get("assignment_id") != assignment_id:
+                # An opaque failure reason cannot identify its owner if another
+                # assignment previously declined this attempt. Preserve the exact
+                # terminal owner as well as the ordinary unbind replay receipt.
+                conn.execute(
+                    "UPDATE managed_attempt_bindings SET state = 'terminal', terminal_status = 'FAILED' "
+                    "WHERE run_uri = ? AND assignment_id = ?",
+                    (run_uri, assignment_id),
+                )
+                return True
             conn.execute(
                 "DELETE FROM managed_attempt_bindings "
                 "WHERE run_uri = ? AND assignment_id = ?",
                 (run_uri, assignment_id),
             )
+            return True
 
     def grant_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
@@ -1548,7 +1707,8 @@ class AuthorityRepository:
                 "WHERE run_uri = ? AND assignment_id = ?",
                 (run_uri, assignment_id),
             ).fetchone()
-            if row is None or row["attempt_id"] != attempt_id:
+            if (row is None or row["attempt_id"] != attempt_id
+                    or (row["state"] == "terminal" and row["fence"] is None)):
                 raise AuthorityRepositoryError(
                     "prepared attempt is not bound to assignment"
                 )
@@ -1556,7 +1716,7 @@ class AuthorityRepository:
                 return ExecutionFence(
                     assignment_id, attempt_id, cast(str, row["fence"])
                 )
-            _require_no_repository_cancellation_epoch(conn, run_uri)
+            _require_no_repository_cancellation_epoch(conn, run_uri, attempt_id=attempt_id)
             if row["state"] != "bound":
                 raise AuthorityRepositoryError(
                     "prepared attempt binding is not grantable"
@@ -1634,7 +1794,7 @@ class AuthorityRepository:
                     ):
                         raise AuthorityRepositoryError("stale execution fence")
                 return
-            _require_no_repository_cancellation_epoch(conn, run_uri)
+            _require_no_repository_cancellation_epoch(conn, run_uri, attempt_id=fence.attempt_id)
             if row["state"] != "granted":
                 raise AuthorityRepositoryError("execution fence is not granted")
             attempt = conn.execute(
@@ -1655,14 +1815,9 @@ class AuthorityRepository:
                 (run_uri, fence.assignment_id),
             )
             conn.execute(
-                "UPDATE stage_attempts SET status = ?, revision_sequence = ? "
+                "UPDATE stage_attempts SET status = ?, revision_sequence = ?, start_confirmed = 1, start_confirmed_at = COALESCE(start_confirmed_at, ?) "
                 "WHERE run_uri = ? AND attempt_id = ?",
-                (
-                    StageStatus.RUNNING.value,
-                    revision.sequence,
-                    run_uri,
-                    fence.attempt_id,
-                ),
+                (StageStatus.RUNNING.value, revision.sequence, self._now(), run_uri, fence.attempt_id),
             )
             _upsert_stage(
                 conn,
@@ -1683,6 +1838,7 @@ class AuthorityRepository:
                     "UPDATE authority_runs SET status = ? WHERE run_uri = ?",
                     (RunStatus.RUNNING.value, run_uri),
                 )
+                _update_run_timing(conn, run_uri, RunStatus.RUNNING, revision)
             _touch_run(conn, run_uri=run_uri, revision=revision)
 
     def record_managed_attempt_terminal(
@@ -3084,15 +3240,14 @@ class AuthorityRepository:
         if not isinstance(event, PipelineEvent):
             raise AuthorityRepositoryError("event must be a PipelineEvent")
         with self.transaction() as conn:
-            _ensure_audit_event_json_column(conn)
             current = _current_run_revision(conn, run_uri)
             for row in conn.execute(
                 "SELECT * FROM audit_events WHERE run_uri = ? ORDER BY sequence",
                 (run_uri,),
             ):
-                existing = _audit_event_from_row(row, run_uri=run_uri)
+                existing = _audit_event_from_row(row)
                 if existing.event_id == event.event_id:
-                    if not _event_matches_record(event, existing):
+                    if not existing.matches_event(event):
                         raise AuthorityRepositoryError(
                             f"event_id {event.event_id!r} conflicts with an existing event"
                         )
@@ -3105,14 +3260,8 @@ class AuthorityRepository:
                 thaw_plain_data(event.payload, path="event.payload"),
             )
             sequence = _next_audit_event_sequence(conn, run_uri=run_uri)
-            record = PipelineEventRecord(
-                run_uri=run_uri,
-                sequence=sequence,
-                timestamp=timestamp,
-                scope=event.scope,
-                event_type=event.event_type,
-                payload=payload,
-                event_id=event.event_id,
+            record = PipelineEventRecord.from_event(
+                event, run_uri=run_uri, sequence=sequence, occurred_at=timestamp
             )
             conn.execute(
                 """
@@ -3207,7 +3356,7 @@ class AuthorityRepository:
         with self._read_connection() as conn:
             _require_run_row(conn, run_uri)
             return tuple(
-                _audit_event_from_row(row, run_uri=run_uri)
+                _audit_event_from_row(row)
                 for row in conn.execute(
                     """
                     SELECT *
@@ -3255,14 +3404,21 @@ class AuthorityRepository:
                 _plain_mapping(run_status.get("metadata", {}), "metadata")
             )
             run_metadata["authority_import"] = import_provenance
+            run_metadata["historical_lineage"] = (manifest.runtime or {}).get(
+                "historical_lineage"
+            )
             run_revision = self._next_revision(conn)
+            started_at, finished_at, started_at_known = _offline_import_run_timing(
+                manifest
+            )
             conn.execute(
                 """
                 INSERT INTO authority_runs (
                     run_uri, status, metadata_json, created_revision_sequence,
-                    updated_revision_sequence, reason_json
+                    updated_revision_sequence, reason_json,
+                    started_at, finished_at, started_at_known
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_uri,
@@ -3271,6 +3427,9 @@ class AuthorityRepository:
                     run_revision.sequence,
                     run_revision.sequence,
                     _json_dumps(_offline_import_reason(import_provenance).to_dict()),
+                    started_at,
+                    finished_at,
+                    int(started_at_known),
                 ),
             )
             _insert_import_audit_event(
@@ -3298,14 +3457,25 @@ class AuthorityRepository:
             for event in manifest.events:
                 latest_revision = self._next_revision(conn)
                 record = PipelineEventRecord.from_dict(event)
+                resource = record.primary_resource
+                if resource.kind == "stage":
+                    scope = EventScope.stage(
+                        _non_empty(resource.identifiers.get("stage_name"), "stage_name")
+                    )
+                elif resource.kind == "run":
+                    scope = EventScope.run()
+                else:
+                    raise AuthorityRepositoryError(
+                        "offline import requires run or stage event resources"
+                    )
                 _insert_import_audit_event(
                     conn,
                     run_uri=run_uri,
                     event_type=f"offline_import.replay.{record.event_type}",
-                    timestamp=record.timestamp,
+                    timestamp=record.occurred_at,
                     payload={"offline_event": record.to_dict()},
                     revision=latest_revision,
-                    scope=record.scope,
+                    scope=scope,
                 )
             _touch_run(conn, run_uri=run_uri, revision=latest_revision)
             return _run_snapshot(
@@ -3959,17 +4129,25 @@ class AuthorityRepository:
 
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
-        with self._connection(create_parent=False) as conn:
-            failure = _compatibility_failure(conn, current_version=self.schema_version)
-            if failure is not None:
-                raise AuthorityRepositoryCompatibilityError(failure)
-            yield conn
+        try:
+            with self._connection(create_parent=False) as conn:
+                failure = _compatibility_failure(conn, current_version=self.schema_version)
+                if failure is not None:
+                    raise AuthorityRepositoryCompatibilityError(failure)
+                yield conn
+        except sqlite3.DatabaseError as exc:
+            raise AuthorityRepositoryCompatibilityError(
+                _corrupt_failure(
+                    "authority repository database is corrupt or unreadable",
+                    current_version=self.schema_version,
+                )
+            ) from exc
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Open an explicit private repository write transaction."""
 
-        with self._connection(create_parent=False) as conn:
+        with self._connection(create_parent=False, write=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 failure = _compatibility_failure(
@@ -4190,7 +4368,7 @@ class AuthorityRepository:
         )
 
     @contextmanager
-    def _connection(self, *, create_parent: bool) -> Iterator[sqlite3.Connection]:
+    def _connection(self, *, create_parent: bool, write: bool = False) -> Iterator[sqlite3.Connection]:
         if create_parent:
             self.state_dir.mkdir(parents=True, exist_ok=True)
         elif not self.database_path.exists():
@@ -4202,8 +4380,17 @@ class AuthorityRepository:
                     detail={"database_path": str(self.database_path)},
                 )
             )
+        if self.database_path.exists():
+            with inspect_sqlite_database(self.database_path, timeout=_SQLITE_TIMEOUT_SECONDS) as inspected:
+                if not write:
+                    yield inspected
+                    return
+                failure = _compatibility_failure(inspected, current_version=self.schema_version)
+                if failure is not None:
+                    raise AuthorityRepositoryCompatibilityError(failure)
         conn = sqlite3.connect(
-            self.database_path,
+            self.database_path.resolve().as_uri() + ("?mode=rwc" if create_parent else "?mode=rw"),
+            uri=True,
             timeout=_SQLITE_TIMEOUT_SECONDS,
             isolation_level=None,
         )
@@ -4231,186 +4418,6 @@ def generate_service_generation() -> str:
     """Return a new opaque service generation token."""
 
     return f"authority-generation-{uuid.uuid4().hex}"
-
-
-def _migrate_v3_output_commits(
-    conn: sqlite3.Connection, *, current_version: int
-) -> None:
-    """Atomically migrate one known-complete v3 repository to v4."""
-
-    if current_version != 4:
-        return
-    tables = {
-        cast(str, row["name"])
-        for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
-    }
-    if _METADATA_TABLE not in tables:
-        return
-    metadata_columns = {
-        cast(str, row["name"])
-        for row in conn.execute(f"PRAGMA table_info({_METADATA_TABLE})")
-    }
-    if not _REQUIRED_SCHEMA_COLUMNS[_METADATA_TABLE].issubset(metadata_columns):
-        return
-    row = conn.execute(
-        f"SELECT value FROM {_METADATA_TABLE} WHERE key = 'schema_version'"
-    ).fetchone()
-    if row is None:
-        return
-    try:
-        version = int(cast(str, row["value"]))
-    except (TypeError, ValueError):
-        return
-    if version != 3:
-        return
-
-    missing_tables = set(_REQUIRED_SCHEMA_COLUMNS) - tables
-    if missing_tables:
-        raise AuthorityRepositoryCompatibilityError(
-            _corrupt_failure(
-                "authority repository v3 schema is incomplete",
-                current_version=current_version,
-            )
-        )
-    for table_name, expected_columns in _REQUIRED_SCHEMA_COLUMNS.items():
-        v3_columns = (
-            expected_columns - {"supersedes_commit_id"}
-            if table_name == "output_commits"
-            else expected_columns
-        )
-        actual_columns = {
-            cast(str, info["name"])
-            for info in conn.execute(f"PRAGMA table_info({table_name})")
-        }
-        if not v3_columns.issubset(actual_columns):
-            raise AuthorityRepositoryCompatibilityError(
-                _corrupt_failure(
-                    "authority repository v3 schema is incomplete",
-                    current_version=current_version,
-                )
-            )
-    metadata = {
-        cast(str, item["key"]): cast(str, item["value"])
-        for item in conn.execute(f"SELECT key, value FROM {_METADATA_TABLE}")
-    }
-    if not _REQUIRED_METADATA_KEYS.issubset(metadata):
-        raise AuthorityRepositoryCompatibilityError(
-            _corrupt_failure(
-                "authority repository v3 metadata is incomplete",
-                current_version=current_version,
-            )
-        )
-
-    conn.execute("DROP INDEX IF EXISTS idx_output_commits_stage")
-    conn.execute("ALTER TABLE output_commits RENAME TO output_commits_v3")
-    conn.execute(
-        """
-        CREATE TABLE output_commits (
-            commit_id TEXT PRIMARY KEY,
-            run_uri TEXT NOT NULL,
-            stage_name TEXT NOT NULL,
-            attempt_id TEXT NOT NULL,
-            committed_at TEXT NOT NULL,
-            revision_sequence INTEGER NOT NULL,
-            output_names_json TEXT NOT NULL,
-            materialized_refs_json TEXT NOT NULL,
-            supersedes_commit_id TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO output_commits (
-            commit_id, run_uri, stage_name, attempt_id, committed_at,
-            revision_sequence, output_names_json, materialized_refs_json,
-            supersedes_commit_id
-        )
-        SELECT commit_id, run_uri, stage_name, attempt_id, committed_at,
-               revision_sequence, output_names_json, materialized_refs_json,
-               NULL
-        FROM output_commits_v3
-        """
-    )
-    conn.execute("DROP TABLE output_commits_v3")
-    conn.execute(
-        f"UPDATE {_METADATA_TABLE} SET value = ? WHERE key = 'schema_version'",
-        (str(current_version),),
-    )
-
-
-def _migrate_v5_coordinator_principals(
-    conn: sqlite3.Connection, *, current_version: int
-) -> None:
-    """Atomically add authenticated coordinator ownership to a complete v5 DB."""
-
-    if current_version != 6:
-        return
-    tables = {
-        cast(str, row["name"])
-        for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
-    }
-    if _METADATA_TABLE not in tables:
-        return
-    metadata_columns = {
-        cast(str, row["name"])
-        for row in conn.execute(f"PRAGMA table_info({_METADATA_TABLE})")
-    }
-    if not _REQUIRED_SCHEMA_COLUMNS[_METADATA_TABLE].issubset(metadata_columns):
-        return
-    row = conn.execute(
-        f"SELECT value FROM {_METADATA_TABLE} WHERE key = 'schema_version'"
-    ).fetchone()
-    if row is None:
-        return
-    try:
-        version = int(cast(str, row["value"]))
-    except (TypeError, ValueError):
-        return
-    if version != 5:
-        return
-    missing_tables = set(_REQUIRED_SCHEMA_COLUMNS) - tables
-    if missing_tables:
-        raise AuthorityRepositoryCompatibilityError(
-            _corrupt_failure(
-                "authority repository v5 schema is incomplete",
-                current_version=current_version,
-            )
-        )
-    for table_name, expected_columns in _REQUIRED_SCHEMA_COLUMNS.items():
-        v5_columns = (
-            expected_columns - {"service_principal"}
-            if table_name == "coordinator_admission_receipts"
-            else expected_columns
-        )
-        actual_columns = {
-            cast(str, info["name"])
-            for info in conn.execute(f"PRAGMA table_info({table_name})")
-        }
-        if not v5_columns.issubset(actual_columns):
-            raise AuthorityRepositoryCompatibilityError(
-                _corrupt_failure(
-                    "authority repository v5 schema is incomplete",
-                    current_version=current_version,
-                )
-            )
-    metadata = {
-        cast(str, item["key"]): cast(str, item["value"])
-        for item in conn.execute(f"SELECT key, value FROM {_METADATA_TABLE}")
-    }
-    if not _REQUIRED_METADATA_KEYS.issubset(metadata):
-        raise AuthorityRepositoryCompatibilityError(
-            _corrupt_failure(
-                "authority repository v5 metadata is incomplete",
-                current_version=current_version,
-            )
-        )
-    conn.execute(
-        "ALTER TABLE coordinator_admission_receipts ADD COLUMN service_principal TEXT"
-    )
-    conn.execute(
-        f"UPDATE {_METADATA_TABLE} SET value = ? WHERE key = 'schema_version'",
-        (str(current_version),),
-    )
 
 
 def _initialize_schema(
@@ -4441,7 +4448,10 @@ def _initialize_schema(
             metadata_json TEXT NOT NULL,
             created_revision_sequence INTEGER NOT NULL,
             updated_revision_sequence INTEGER NOT NULL,
-            reason_json TEXT
+            reason_json TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            started_at_known INTEGER NOT NULL DEFAULT 0 CHECK(started_at_known IN (0, 1))
         )
         """,
         """
@@ -4550,6 +4560,21 @@ def _initialize_schema(
         )
         """,
         """
+        CREATE TABLE IF NOT EXISTS action_result_bindings (
+            run_uri TEXT NOT NULL, stage_name TEXT NOT NULL,
+            binding_json TEXT NOT NULL, revision_sequence INTEGER NOT NULL,
+            PRIMARY KEY (run_uri, stage_name)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS action_producers (
+            run_uri TEXT NOT NULL, claim_id TEXT NOT NULL,
+            stage_name TEXT NOT NULL, attempt_id TEXT NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN (0, 1)),
+            PRIMARY KEY(run_uri, claim_id), UNIQUE(run_uri, attempt_id)
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS stage_attempts (
             run_uri TEXT NOT NULL,
             attempt_id TEXT NOT NULL,
@@ -4560,6 +4585,9 @@ def _initialize_schema(
             created_at TEXT NOT NULL,
             revision_sequence INTEGER NOT NULL,
             reason_json TEXT,
+            input_bindings_json TEXT,
+            start_confirmed INTEGER,
+            start_confirmed_at TEXT,
             PRIMARY KEY (run_uri, attempt_id),
             UNIQUE (run_uri, stage_name, attempt_number)
         )
@@ -4803,7 +4831,7 @@ def _initialize_schema(
     )
     for statement in schema_statements:
         conn.execute(statement)
-    _ensure_audit_event_json_column(conn)
+    create_annotations_schema(conn)
     _insert_metadata_if_missing(conn, "schema_version", str(schema_version))
     _insert_metadata_if_missing(conn, "service_generation", service_generation)
     _insert_metadata_if_missing(conn, "created_at", timestamp)
@@ -4921,6 +4949,8 @@ def _schema_shape_failure(
 ) -> AuthorityRepositoryCompatibilityFailure | None:
     try:
         for table_name, expected_columns in _REQUIRED_SCHEMA_COLUMNS.items():
+            if table_name == "stage_attempts":
+                expected_columns = expected_columns | {"input_bindings_json", "start_confirmed", "start_confirmed_at"}
             columns = {
                 cast(str, row["name"])
                 for row in conn.execute(f"PRAGMA table_info({table_name})")
@@ -5016,6 +5046,10 @@ def _run_snapshot(
     return AuthoritativeRunSnapshot(
         run_uri=run_uri,
         status=RunStatus(cast(str, run_row["status"])),
+        reason=_reason_from_json(cast(str | None, run_row["reason_json"])),
+        started_at=run_row["started_at"],
+        finished_at=run_row["finished_at"],
+        started_at_known=bool(run_row["started_at_known"]),
         schema_version=schema_version,
         revision=revision,
         stages=tuple(
@@ -5063,16 +5097,6 @@ def _public_run_metadata(metadata: Mapping[str, PlainData]) -> dict[str, PlainDa
         for key, value in metadata.items()
         if key != _ADMISSION_IDEMPOTENCY_METADATA_KEY
     }
-
-
-def _event_matches_record(event: PipelineEvent, record: PipelineEventRecord) -> bool:
-    if (
-        record.scope != event.scope
-        or record.event_type != event.event_type
-        or record.payload != event.payload
-    ):
-        return False
-    return event.timestamp is None or record.timestamp == event.timestamp
 
 
 def _offline_import_provenance(
@@ -5128,6 +5152,25 @@ def _offline_import_run_status(
     return manifest.run_status
 
 
+def _offline_import_run_timing(
+    manifest: OfflineEvidenceManifest,
+) -> tuple[str | None, str | None, bool]:
+    from loom.pipeline.status import RunStatusRecord
+
+    details = manifest.state_source.get("details")
+    timing = details.get("run_timing") if isinstance(details, Mapping) else None
+    if timing is None:
+        # Older projections could substitute creation/latest revision times.
+        return None, None, False
+    if not isinstance(timing, Mapping) or not isinstance(timing.get("started_at_known"), bool):
+        raise AuthorityRepositoryError("offline run timing requires started_at_known")
+    status = RunStatusRecord.from_dict(_offline_import_run_status(manifest))
+    known = cast(bool, timing["started_at_known"])
+    if status.started_at is not None and not known:
+        raise AuthorityRepositoryError("offline run start cannot be both retained and unknown")
+    return status.started_at, status.finished_at, known
+
+
 def _offline_import_stage_status(
     stage: OfflineStageEvidence,
 ) -> Mapping[str, PlainData]:
@@ -5162,15 +5205,17 @@ def _insert_import_audit_event(
     scope: EventScope | None = None,
 ) -> None:
     event_scope = scope or EventScope.run()
-    _ensure_audit_event_json_column(conn)
     sequence = _next_audit_event_sequence(conn, run_uri=run_uri)
-    record = PipelineEventRecord(
+    record = PipelineEventRecord.from_event(
+        PipelineEvent(
+            scope=event_scope,
+            event_type=event_type,
+            payload=payload,
+            timestamp=timestamp,
+        ),
         run_uri=run_uri,
         sequence=sequence,
-        timestamp=timestamp,
-        scope=event_scope,
-        event_type=event_type,
-        payload=payload,
+        occurred_at=timestamp,
     )
     conn.execute(
         """
@@ -5207,6 +5252,20 @@ def _require_run_row(conn: sqlite3.Connection, run_uri: str) -> sqlite3.Row:
 def _current_run_revision(conn: sqlite3.Connection, run_uri: str) -> BackendRevision:
     row = _require_run_row(conn, run_uri)
     return _revision_for(conn, cast(int, row["updated_revision_sequence"]))
+
+
+def _update_run_timing(
+    conn: sqlite3.Connection, run_uri: str, status: RunStatus, revision: BackendRevision
+) -> None:
+    row = _require_run_row(conn, run_uri)
+    started, finished = run_transition_timestamps(
+        started_at=row["started_at"], started_at_known=bool(row["started_at_known"]),
+        to_status=status, timestamp=cast(str, revision.created_at),
+    )
+    conn.execute(
+        "UPDATE authority_runs SET started_at = ?, finished_at = ? WHERE run_uri = ?",
+        (started, finished, run_uri),
+    )
 
 
 def _touch_run(
@@ -5586,6 +5645,10 @@ def _stage_snapshot(
             (None if commit_row is None else commit_row["commit_id"],),
         )
     )
+    binding_row = conn.execute("SELECT binding_json FROM action_result_bindings WHERE run_uri = ? AND stage_name = ?", (run_uri, stage_name)).fetchone()
+    binding = None if binding_row is None else ActionResultBinding.from_dict(_json_loads(str(binding_row["binding_json"])))
+    if binding is not None:
+        latest_commit, artifact_facts = binding.commit, binding.artifact_facts
     return StageLifecycleSnapshot(
         stage_name=stage_name,
         status=status,
@@ -5594,6 +5657,7 @@ def _stage_snapshot(
         active_lease=active_lease,
         latest_commit=latest_commit,
         artifact_facts=artifact_facts,
+        result_binding=binding,
         reason=reason,
     )
 
@@ -5608,6 +5672,9 @@ def _attempt_from_row(row: sqlite3.Row, *, conn: sqlite3.Connection) -> StageAtt
         revision=_revision_for(conn, cast(int, row["revision_sequence"])),
         created_at=cast(str, row["created_at"]),
         owner=cast(str | None, row["owner_id"]),
+        input_bindings=decode_bindings(None if row["input_bindings_json"] is None else _json_loads(row["input_bindings_json"])),
+        start_confirmed=None if row["start_confirmed"] is None else bool(row["start_confirmed"]),
+        start_confirmed_at=row["start_confirmed_at"],
         reason=_reason_from_json(cast(str | None, row["reason_json"])),
     )
 
@@ -5918,80 +5985,57 @@ def _recovery_records(
     )
 
 
-def _audit_event_from_row(row: sqlite3.Row, *, run_uri: str) -> PipelineEventRecord:
-    if "event_json" in row.keys() and row["event_json"] is not None:
-        return PipelineEventRecord.from_dict(_json_loads(cast(str, row["event_json"])))
-    payload = _json_loads(cast(str, row["payload_json"]))
-    if not isinstance(payload, Mapping):
-        raise AuthorityRepositoryError("stored audit event payload must be a mapping")
-    return PipelineEventRecord(
-        run_uri=run_uri,
-        sequence=cast(int, row["sequence"]),
-        timestamp=cast(str, row["timestamp"]),
-        scope=EventScope.from_dict(_json_loads(cast(str, row["scope_json"]))),
-        event_type=cast(str, row["event_type"]),
-        payload=cast(Mapping[str, PlainData], payload),
-    )
+def _audit_event_from_row(row: sqlite3.Row) -> PipelineEventRecord:
+    if row["event_json"] is None:
+        raise AuthorityRepositoryError("stored audit event requires current event_json")
+    return PipelineEventRecord.from_dict(_json_loads(cast(str, row["event_json"])))
 
 
-def _ensure_audit_event_json_column(conn: sqlite3.Connection) -> None:
-    table_info = tuple(conn.execute("PRAGMA table_info(audit_events)"))
-    columns = {cast(str, row["name"]) for row in table_info}
-    if "event_json" not in columns:
-        conn.execute("ALTER TABLE audit_events ADD COLUMN event_json TEXT")
-        columns.add("event_json")
-    pk_columns = {cast(str, row["name"]) for row in table_info if row["pk"]}
-    if pk_columns != {"run_uri", "sequence"}:
-        _migrate_audit_events_to_per_run_primary_key(conn)
+def _prepared_binding_row(
+    conn: sqlite3.Connection, run_uri: str, assignment_id: str, attempt_id: str,
+) -> sqlite3.Row:
+    return conn.execute(
+        """
+        SELECT binding.attempt_id AS bound_attempt, binding.state AS binding_state, binding.fence,
+               receipt.attempt_id AS receipt_attempt, attempt.status AS attempt_status,
+               attempt.reason_json, attempt.stage_name, owner.assignment_id AS owner,
+               CASE WHEN receipt.attempt_id IS NOT NULL AND owner.assignment_id IS NULL
+                      AND attempt.status = 'FAILED'
+                      AND json_extract(attempt.reason_json, '$.detail.assignment_id') IS NULL THEN EXISTS (
+                    SELECT 1 FROM managed_attempt_unbind_receipts AS other
+                    WHERE other.attempt_id = :attempt_id AND other.assignment_id != :assignment_id AND other.run_uri = :run_uri
+               ) END AS other_receipt
+        FROM (SELECT 1)
+        LEFT JOIN managed_attempt_bindings AS binding
+            ON binding.assignment_id = :assignment_id AND binding.run_uri = :run_uri
+        LEFT JOIN managed_attempt_unbind_receipts AS receipt
+            ON receipt.assignment_id = :assignment_id AND receipt.run_uri = :run_uri
+        LEFT JOIN stage_attempts AS attempt
+            ON attempt.attempt_id = :attempt_id AND attempt.run_uri = :run_uri
+        LEFT JOIN managed_attempt_bindings AS owner
+            ON owner.attempt_id = :attempt_id AND owner.run_uri = :run_uri
+        """,
+        {"run_uri": run_uri, "assignment_id": assignment_id, "attempt_id": attempt_id},
+    ).fetchone()
 
 
-def _migrate_audit_events_to_per_run_primary_key(conn: sqlite3.Connection) -> None:
-    conn.execute("DROP INDEX IF EXISTS idx_audit_events_run")
-    conn.execute("ALTER TABLE audit_events RENAME TO audit_events_legacy_migration")
-    conn.execute(
-        """
-        CREATE TABLE audit_events (
-            sequence INTEGER NOT NULL,
-            run_uri TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            scope_json TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            event_json TEXT,
-            revision_sequence INTEGER NOT NULL,
-            PRIMARY KEY(run_uri, sequence)
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO audit_events (
-            sequence, run_uri, timestamp, scope_json, event_type, payload_json,
-            event_json, revision_sequence
-        )
-        SELECT sequence, run_uri, timestamp, scope_json, event_type, payload_json,
-            event_json, revision_sequence
-        FROM audit_events_legacy_migration
-        """
-    )
-    conn.execute("DROP TABLE audit_events_legacy_migration")
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_audit_events_run
-            ON audit_events(run_uri, sequence)
-        """
-    )
+def _repository_cancellation_covers(conn: sqlite3.Connection, run_uri: str, attempt_id: str | None) -> bool:
+    if conn.execute("SELECT 1 FROM cancellation_epochs WHERE run_uri = ?", (run_uri,)).fetchone() is None:
+        return False
+    return attempt_id is None or conn.execute(
+        "SELECT 1 FROM action_producers WHERE run_uri = ? AND attempt_id = ? AND active = 1",
+        (run_uri, attempt_id),
+    ).fetchone() is None
 
 
 def _require_no_repository_cancellation_epoch(
-    conn: sqlite3.Connection, run_uri: str
+    conn: sqlite3.Connection, run_uri: str, *, attempt_id: str | None = None,
 ) -> None:
     """Fence lifecycle creation while effective cancellation settles."""
 
-    if conn.execute(
-        "SELECT 1 FROM cancellation_epochs WHERE run_uri = ?", (run_uri,)
-    ).fetchone():
+    if _repository_cancellation_covers(conn, run_uri, attempt_id):
         raise AuthorityRepositoryError("run cancellation epoch is effective")
+
 
 
 def _managed_terminal_digest(
@@ -6127,3 +6171,12 @@ __all__ = [
     "generate_service_generation",
     "initialize_authority_repository",
 ]
+
+
+def _latest_stage_commit_id(conn: sqlite3.Connection, run_uri: str, stage_name: str) -> str | None:
+    """Resolve the stage's original commit through its native result binding."""
+    binding = conn.execute("SELECT binding_json FROM action_result_bindings WHERE run_uri = ? AND stage_name = ?", (run_uri, stage_name)).fetchone()
+    if binding is not None:
+        return ActionResultBinding.from_dict(_json_loads(str(binding["binding_json"]))).commit.commit_id
+    row = conn.execute("SELECT commit_id FROM output_commits WHERE run_uri = ? AND stage_name = ? ORDER BY revision_sequence DESC LIMIT 1", (run_uri, stage_name)).fetchone()
+    return None if row is None else str(row["commit_id"])

@@ -64,6 +64,21 @@ def test_sdk_registers_native_tool_names_and_forwards_guard() -> None:
         "loom_list_jobs",
         "loom_get_job",
         "loom_inspect_run",
+        "loom_run_context",
+        "loom_patch_run_annotations",
+        "loom_append_run_note",
+        "loom_list_run_notes",
+        "loom_search_runs",
+        "loom_search_submissions",
+        "loom_search_jobs",
+        "loom_query_fields",
+        "loom_select_outputs",
+        "loom_trace_lineage",
+        "loom_describe_artifact",
+        "loom_read_artifact",
+        "loom_fetch_artifacts",
+        "loom_tag_keys",
+        "loom_tag_values",
         "loom_list_agents",
         "loom_get_agent",
         "loom_submit_run",
@@ -229,6 +244,79 @@ def test_invalid_mutation_keeps_native_not_applied_outcome() -> None:
     assert detail["mutation_outcome"] == "not_applied"
 
 
+@pytest.mark.parametrize("budget", [1, 2, 3, 4, 6, 30])
+def test_fetch_shares_deadline_across_pages_chunks_and_items(download_root, monkeypatch, budget):
+    import base64
+    from types import SimpleNamespace
+    from loom import _artifact_fetch
+    from loom.coordinator import CoordinatorClient
+    from loom.mcp import _server
+
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(_server, "time", clock)
+    monkeypatch.setattr(_artifact_fetch, "time", clock)
+    monkeypatch.setattr(_server, "REQUEST_BUDGET_SECONDS", budget)
+    calls = []
+
+    class Client(CoordinatorClient):
+        def __init__(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _native_call(self, operation, payload, expected=None, *, deadline=None, **kwargs):
+            assert deadline is not None
+            assert now[0] < deadline
+            assert expected == "owner-one"
+            calls.append((operation, deadline))
+            now[0] += 1
+            declaration = ("a" if payload["locator"]["commit_id"] == "first" else "b") * 64
+            if operation == "describe_artifact":
+                return {
+                    "outcome": "available", "declaration": declaration,
+                    "primary": "data", "verification": "original_integrity_unverified",
+                    "members": [] if payload["cursor"] else [
+                        {"path": "data", "size_bytes": 256 * 1024 + 1, "digest": None}
+                    ],
+                    "next_cursor": None if payload["cursor"] else 1,
+                }
+            assert operation == "read_artifact_chunk"
+            return {
+                "outcome": "available", "declaration": declaration,
+                "offset": payload["offset"], "member": payload["member"], "locator": payload["locator"],
+                "data": base64.b64encode(b"x" * payload["length"]).decode(),
+            }
+
+    destination = download_root / "fetch"
+    selections = [
+        {"locator": {"run_uri": "file:///run", "stage_name": "produce",
+                     "commit_id": commit, "output_name": "out"}}
+        for commit in ("first", "second")
+    ]
+    response = asyncio.run(create_server(client=Client()).call_tool(
+        "loom_fetch_artifacts", {"selections": selections, "destination": str(destination),
+                                 "expected_coordinator_id": "owner-one"}))
+    assert not getattr(response, "is_error")
+    result = getattr(response, "structured_content")
+    successes = 2 if budget == 30 else int(budget > 4)
+    assert result["complete"] is True
+    assert result["success_count"] == successes
+    assert result["failure_count"] == 2 - successes
+    assert [item["outcome"] for item in result["items"]] == (
+        ["available"] * successes + ["failed"] * (2 - successes)
+    )
+    assert all(deadline == 100 + budget for _, deadline in calls)
+    assert len(calls) == min(budget, 8)
+    assert list(destination.glob(".loom-fetch-*")) == []
+    assert destination.exists() is (budget > 2)
+    for index, commit in enumerate(("a" * 64, "b" * 64)):
+        assert (destination / commit).exists() is (index < successes)
+        if index < successes:
+            assert (destination / commit / "data").read_bytes() == b"x" * (256 * 1024 + 1)
+
+
 def create_server(*, client):
     """Substitute native resolution only; public deployment binding has real tests."""
     from contextlib import contextmanager
@@ -264,10 +352,12 @@ def test_public_deployment_discovery_is_inert_and_has_no_override(tmp_path, monk
         assert tool.annotations.read_only_hint == (tool.name not in {
             "loom_run", "loom_submit_run", "loom_prepare_run", "loom_cancel_job",
             "loom_cancel_preparation", "loom_cancel_run_operation",
+            "loom_patch_run_annotations", "loom_append_run_note", "loom_fetch_artifacts",
         })
 
 
-def test_run_delegates_complete_native_intent_and_absolute_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fresh", [False, True])
+def test_run_delegates_complete_native_intent_and_absolute_deadline(tmp_path, monkeypatch, fresh):
     from loom.mcp import create_server as public_server
     from loom.mcp import _server
     from tests.contracts.test_mcp_tools import PREPARE
@@ -276,6 +366,9 @@ def test_run_delegates_complete_native_intent_and_absolute_deadline(tmp_path, mo
     request = {"preparation": {**PREPARE, "overlays": ["a.yaml", "b.yaml"],
                               "overrides": ["x=1", "x=2"], "run_options": {"tags": {"trial": "mcp-check"}}},
                "queue_item_id": "queue-one"}
+
+    if fresh:
+        request["fresh_stages"] = ["author", "reader"]
 
     def run(native, **kwargs):
         captured.append((native.to_dict(), kwargs))
@@ -377,3 +470,56 @@ def test_cancelled_sdk_call_holds_capacity_until_native_completion(monkeypatch):
     finally:
         release.set()
         capacity.close()
+
+
+def test_inspection_text_uses_shared_explanation_preserving_raw_union() -> None:
+    from loom.mcp._server import _result
+    from loom.diagnostics.run_explanation import explain_run
+    from tests.integration.diagnostics.test_run_explanation import _inspection, _fact
+    value = _inspection(_fact())
+    result = _result(explain_run(value), "unused generic summary")
+    from mcp.types import TextContent
+    assert isinstance(result.content[0], TextContent)
+    assert result.structured_content == value.to_dict()
+    assert result.content[0].text == explain_run(value).format_text()
+
+
+@pytest.mark.parametrize("detail_code", [None, "unavailable", "unauthorized"])
+def test_inspection_supplement_uses_same_deadline_owner_and_preserves_raw(detail_code):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from loom.mcp._server import _Adapter, _result
+    from loom.diagnostics.run_explanation import explain_run
+    from loom.queue._coordinator_control import control_error
+    from loom.queue.local_daemon import LocalDaemonAdmissionDetail
+    from tests.integration.diagnostics.test_run_explanation import _inspection, _admission, _observation
+    inspection = replace(_inspection(), admission_id="a")
+    detail = LocalDaemonAdmissionDetail(_admission(), {}, {"execution": {
+        "owner": "agent", "availability": "available", "state": "populated", "freshness": "stale",
+        "journal": [{"state": "result_durable"}],
+    }})
+    calls = []
+    class Client:
+        _last_connection = _observation("applied").connection
+        def _native_call(self, operation, payload, owner, *, deadline):
+            calls.append((operation, owner, deadline))
+            if operation == "inspect_run":
+                return inspection.to_dict()
+            if detail_code is not None:
+                raise control_error(detail_code, operation, payload)
+            return detail
+    @contextmanager
+    def connect():
+        yield Client()
+    adapter = _Adapter("/unused")
+    adapter._connect = connect
+    try:
+        explanation = adapter._inspect_run(inspection.run_uri, None, 123.0)
+        result = _result(explanation, "unused")
+        from mcp.types import TextContent
+        assert isinstance(result.content[0], TextContent)
+        assert result.structured_content == inspection.to_dict()
+        assert calls == [("inspect_run", None, 123.0), ("admission", "owner", 123.0)]
+        assert result.content[0].text == explain_run(inspection, detail=detail if detail_code is None else None, error_code=detail_code).format_text()
+    finally:
+        adapter.close()

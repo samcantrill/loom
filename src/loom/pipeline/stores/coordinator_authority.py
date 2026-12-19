@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import ssl
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 from urllib import request
 
+from loom._sqlite_policy import SQLitePolicy
 from loom.artifacts import ArtifactRef
 from loom.pipeline.events import PipelineEvent, PipelineEventRecord
 from loom.pipeline.event_sinks import EventSinkFailureRecord, EventObserverLinkRecord
@@ -24,8 +27,11 @@ from loom.pipeline.reliability import (
 from loom.pipeline.status import RunStatus, StageStatus
 from loom.pipeline.transition_policy import TransitionIntent
 from loom.serialization import PlainData
+from loom.runs.context import RunAnnotations, SubmissionContext
+from loom.runs.annotations import AnnotationConflictError, AnnotationValidationError, RunNote, RunNotePage, _UnrepresentableRunNoteError
 
 from .authority import (
+    ActionProducerBinding,
     AuthorityStoreError,
     CancellationEpochReceipt,
     CancellationEpochRequest,
@@ -33,12 +39,16 @@ from .authority import (
     CoordinatorAdmissionRequest,
     ExecutionFence,
     OutputCommit,
+    PreparedAttemptBindRejected,
     PreparedAttemptReceipt,
     PreparedAttemptRequest,
+    PreparedBindingObservation,
     StatusTransition,
 )
 from .authority_client import AuthorityClient
+from .capabilities import BackendCapability, CapabilityScope
 from .authority_protocol import (
+    PREPARED_BINDING_READ_CAPABILITY,
     AuthorityProtocolErrorCategory,
     AuthorityProtocolMetadata,
     AuthorityProtocolOperationKind,
@@ -47,6 +57,7 @@ from .authority_protocol import (
     AuthorityProtocolResult,
 )
 from .read_models import (
+    ActionResultBinding,
     AuthoritativeRunSnapshot,
     BackendRevision,
     LifecycleReason,
@@ -58,6 +69,10 @@ COORDINATOR_AUTHORITY_ROUTE_PREFIX = "/v1/authority/coordinator"
 COORDINATOR_AUTHORITY_SERVICE_HEADER = "X-Loom-Authority-Service"
 COORDINATOR_PUBLISH_RUN_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/runs/publish"
 COORDINATOR_OPEN_RUN_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/runs/open"
+COORDINATOR_LIST_OUTPUT_COMMITS_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/outputs/list"
+COORDINATOR_BIND_RESULT_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/stages/bind-result"
+COORDINATOR_BIND_PRODUCER_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/actions/bind-producer"
+COORDINATOR_RELEASE_PRODUCER_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/actions/release-producer"
 COORDINATOR_TRANSITION_RUN_PATH = (
     f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/runs/transition"
 )
@@ -83,6 +98,7 @@ COORDINATOR_BIND_ATTEMPT_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/
 COORDINATOR_UNBIND_ATTEMPT_PATH = (
     f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/unbind"
 )
+COORDINATOR_READ_BINDING_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/read-binding"
 COORDINATOR_GRANT_ATTEMPT_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/grant"
 COORDINATOR_START_ATTEMPT_PATH = f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/start"
 COORDINATOR_TERMINAL_ATTEMPT_PATH = (
@@ -160,6 +176,64 @@ class CoordinatorAuthorityTlsConfig:
             object.__setattr__(self, name, value)
 
 
+@dataclass(frozen=True, slots=True)
+class EmbeddedCoordinatorAuthorityFactory:
+    """Bind embedded authority to protected local storage and a deployment owner.
+
+    Both paths are resolved once from protected role configuration. The existing
+    deployment binding retains their digest; public run evidence contains only
+    that digest. The state root must already exist, be owned by this user, and
+    exclude group/other access. Operators qualify its durable local filesystem.
+    Reads never initialize a database; preparation owns explicit creation.
+    """
+
+    state_root: Path
+    deployment_root: Path
+    sqlite_policy: SQLitePolicy | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "state_root", Path(self.state_root).resolve())
+        object.__setattr__(self, "deployment_root", Path(self.deployment_root).resolve())
+        self._validate_root()
+
+    def _validate_root(self) -> None:
+        try:
+            details = self.state_root.stat()
+        except OSError as exc:
+            raise AuthorityStoreError(
+                "embedded authority state root is unavailable"
+            ) from exc
+        if (
+            not stat.S_ISDIR(details.st_mode)
+            or details.st_uid != os.getuid()
+            or stat.S_IMODE(details.st_mode) & 0o077
+        ):
+            raise AuthorityStoreError(
+                "embedded authority state root must be owner-protected"
+            )
+
+    def _store(self, run_uri: str):
+        from .sqlite_authority import SQLitePerRunAuthorityStore
+
+        self._validate_root()
+        owner = hashlib.sha256(str(self.deployment_root).encode()).hexdigest()
+        return SQLitePerRunAuthorityStore(
+            run_uri, state_root=self.state_root / owner, sqlite_policy=self.sqlite_policy
+        )
+
+    def __call__(self, run_uri: str):
+        authority = self._store(run_uri)
+        authority.open_run(run_uri)
+        return authority
+
+
+def is_embedded_coordinator_authority(factory: object) -> bool:
+    """Whether the selected owner supports embedded publication and replay."""
+    return factory is embedded_coordinator_authority or isinstance(
+        factory, EmbeddedCoordinatorAuthorityFactory
+    )
+
+
 def embedded_coordinator_authority(run_uri: str):
     """Open the explicit trusted embedded authority owner for one run."""
 
@@ -170,8 +244,36 @@ def embedded_coordinator_authority(run_uri: str):
     return authority
 
 
+def _embedded_artifact_reader(factory: object):
+    """Select the configured embedded owner for an immediately following exact read."""
+    if factory is embedded_coordinator_authority:
+        from .sqlite_authority import SQLitePerRunAuthorityStore
+
+        return SQLitePerRunAuthorityStore
+    if type(factory) is EmbeddedCoordinatorAuthorityFactory:
+        return factory._store
+    return None
+
+
+def _require_embedded_schema(conn: sqlite3.Connection) -> None:
+    """Validate an existing embedded owner's schema during stopped migration."""
+    from .sqlite_authority import _raise_for_schema
+
+    _raise_for_schema(conn)
+
+
 def coordinator_authority_identity(factory: object) -> dict[str, PlainData]:
     """Return credential-free protected owner identity for preparation recovery."""
+    if isinstance(factory, EmbeddedCoordinatorAuthorityFactory):
+        identity: dict[str, PlainData] = {
+            "family": "embedded",
+            "binding": hashlib.sha256(
+                json.dumps([str(factory.state_root), str(factory.deployment_root)]).encode()
+            ).hexdigest(),
+        }
+        if factory.sqlite_policy is not None:
+            identity["sqlite"] = asdict(factory.sqlite_policy)
+        return identity
     if factory is embedded_coordinator_authority:
         return {"family": "embedded"}
     if isinstance(factory, _AuthenticatedCoordinatorAuthorityFactory):
@@ -190,10 +292,14 @@ def publish_prepared_run(
 ) -> None:
     """Reconcile exact idempotent creation and publication at the selected owner."""
     coordinator_authority_identity(factory)
-    if factory is embedded_coordinator_authority:
+    if is_embedded_coordinator_authority(factory):
         from .sqlite_authority import SQLitePerRunAuthorityStore
 
-        authority = SQLitePerRunAuthorityStore(run_uri)
+        authority = (
+            factory._store(run_uri)
+            if isinstance(factory, EmbeddedCoordinatorAuthorityFactory)
+            else SQLitePerRunAuthorityStore(run_uri)
+        )
         try:
             authority.create_run(run_uri, idempotency_key=publication_digest)
         except sqlite3.DatabaseError as exc:
@@ -260,6 +366,7 @@ def authenticated_coordinator_authority_factory(
     service_id: str,
     workspace_id: str,
     service_generation: str,
+    supports_prepared_binding_reads: bool | None = None,
 ) -> Callable[[str], "AuthenticatedCoordinatorAuthority"]:
     """Bind a pinned client identity into run-scoped authority views."""
 
@@ -268,7 +375,17 @@ def authenticated_coordinator_authority_factory(
         service_id=_non_empty(service_id, "service_id"),
         workspace_id=_non_empty(workspace_id, "workspace_id"),
         service_generation=_non_empty(service_generation, "service_generation"),
+        supports_prepared_binding_reads=supports_prepared_binding_reads,
     )
+
+
+def require_slurm_authority_compatibility(factory: object) -> None:
+    """Check the capability reported when the HTTPS factory pinned its generation."""
+    if (isinstance(factory, _AuthenticatedCoordinatorAuthorityFactory)
+            and factory.supports_prepared_binding_reads is False):
+        raise AuthorityStoreError(
+            "upgrade the authority service to support prepared binding reads before enabling Slurm recovery"
+        )
 
 
 def https_coordinator_authority_factory(
@@ -298,6 +415,13 @@ def https_coordinator_authority_factory(
         raise AuthorityStoreError(
             "authenticated authority service generation is unavailable"
         )
+    supports_prepared_binding_reads = readiness.capabilities is not None and any(
+        record.capability is BackendCapability.FENCING_TOKENS
+        and record.scope is CapabilityScope.PER_RUN
+        and record.supported
+        and record.detail.get(PREPARED_BINDING_READ_CAPABILITY) is True
+        for record in readiness.capabilities.records
+    )
     return authenticated_coordinator_authority_factory(
         AuthorityClient(
             endpoint=endpoint,
@@ -307,6 +431,7 @@ def https_coordinator_authority_factory(
         service_id=service_id,
         workspace_id=workspace_id,
         service_generation=readiness.service_generation,
+        supports_prepared_binding_reads=supports_prepared_binding_reads,
     )
 
 
@@ -316,6 +441,7 @@ class _AuthenticatedCoordinatorAuthorityFactory:
     service_id: str
     workspace_id: str
     service_generation: str
+    supports_prepared_binding_reads: bool | None
 
     def __call__(self, run_uri: str) -> "AuthenticatedCoordinatorAuthority":
         return AuthenticatedCoordinatorAuthority(
@@ -369,6 +495,45 @@ class AuthenticatedCoordinatorAuthority:
             if published
             else None
         )
+
+    def initialize_run_annotations(self, run_uri: str, context: SubmissionContext,
+                                   operation_id: str | None, coordinator_id: str | None) -> RunAnnotations:
+        result = self._call(f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/annotations/initialize", run_uri,
+                            body={"context": context.to_dict(), "operation_id": operation_id,
+                                  "coordinator_id": coordinator_id})
+        return RunAnnotations.from_dict(_mapping(_body_required(result, "annotations"), "annotations"))
+
+    def read_run_annotations(self, run_uri: str) -> RunAnnotations | None:
+        result = self._call(f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/annotations/read", run_uri)
+        value = _body_required(result, "annotations")
+        return None if value is None else RunAnnotations.from_dict(_mapping(value, "annotations"))
+
+    def mutate_run_annotations(self, run_uri: str, principal: str, mutation_id: str,
+                               operation: str, change: Mapping[str, object]) -> RunAnnotations | RunNote:
+        try:
+            response = self._call(f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/annotations/mutate", run_uri,
+                body={"principal": principal, "mutation_id": mutation_id, "operation": operation,
+                      "change": dict(cast(Mapping[str, PlainData], change))})
+        except AuthenticatedCoordinatorAuthorityError as exc:
+            if exc.category == AuthorityProtocolErrorCategory.VALIDATION:
+                raise AnnotationValidationError(str(exc)) from exc
+            raise
+        value = _mapping(_body_required(response, "result"), "result")
+        if "conflict" in value:
+            raise AnnotationConflictError(str(value["conflict"]), cast(int | None, value.get("current_revision")))
+        return RunAnnotations.from_dict(value) if operation == "patch_run_annotations" else RunNote.from_dict(value)
+
+    def list_run_notes(self, run_uri: str, limit: int = 50, cursor: str | None = None) -> RunNotePage:
+        response = self._call(f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/annotations/notes", run_uri,
+            body={"limit": limit, "cursor": cursor})
+        value = _mapping(_body_required(response, "result"), "result")
+        if "unrepresentable_note_id" in value:
+            raise _UnrepresentableRunNoteError(cast(str, value["unrepresentable_note_id"]))
+        return RunNotePage.from_dict(value)
+
+    def list_output_commits(self, run_uri: str, *, stage_name: str | None = None) -> tuple[OutputCommit, ...]:
+        """Read retained exact commits through the existing scoped authority owner."""
+        return self._call(COORDINATOR_LIST_OUTPUT_COMMITS_PATH, run_uri, stage_name=stage_name).output_commits
 
     def open_run(self, run_uri: str) -> AuthoritativeRunSnapshot:
         result = self._call(COORDINATOR_OPEN_RUN_PATH, run_uri)
@@ -436,6 +601,21 @@ class AuthenticatedCoordinatorAuthority:
         )
         return CoordinatorAdmissionReceipt.from_dict(_body_required(result, "receipt"))
 
+    def bind_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        self._call(COORDINATOR_BIND_PRODUCER_PATH, run_uri, body={"binding": binding.to_dict()})
+
+    def release_action_producer(self, run_uri: str, binding: ActionProducerBinding) -> None:
+        self._call(COORDINATOR_RELEASE_PRODUCER_PATH, run_uri, body={"binding": binding.to_dict()})
+
+    def bind_action_result(
+        self, run_uri: str, stage_name: str, binding: ActionResultBinding,
+        *, expected_revision: BackendRevision | None = None,
+    ) -> BackendRevision:
+        result = self._call(COORDINATOR_BIND_RESULT_PATH, run_uri,
+                            stage_name=stage_name, expected_revision=expected_revision,
+                            body={"binding": binding.to_dict()})
+        return BackendRevision.from_dict(_body_required(result, "revision"))
+
     def install_cancellation_epoch(
         self, run_uri: str, request_value: CancellationEpochRequest
     ) -> CancellationEpochReceipt:
@@ -478,11 +658,20 @@ class AuthenticatedCoordinatorAuthority:
         return PreparedAttemptReceipt.from_dict(_body_required(result, "receipt"))
 
     def bind_prepared_attempt(
-        self, run_uri: str, *, assignment_id: str, attempt_id: str
+        self, run_uri: str, *, assignment_id: str, attempt_id: str,
+        expected_revision: BackendRevision | None = None,
     ) -> None:
-        self._attempt_pair(
-            COORDINATOR_BIND_ATTEMPT_PATH, run_uri, assignment_id, attempt_id
-        )
+        body = _attempt_pair_body(assignment_id, attempt_id)
+        if expected_revision is not None:
+            # Older authorities must refuse the conditional shape before mutation.
+            body = {"decision": body}
+        try:
+            self._call(COORDINATOR_BIND_ATTEMPT_PATH, run_uri,
+                       body=body, expected_revision=expected_revision)
+        except AuthenticatedCoordinatorAuthorityError as error:
+            if error.code == "prepared_attempt_bind_rejected":
+                raise PreparedAttemptBindRejected(str(error)) from error
+            raise
 
     def unbind_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
@@ -490,6 +679,29 @@ class AuthenticatedCoordinatorAuthority:
         self._attempt_pair(
             COORDINATOR_UNBIND_ATTEMPT_PATH, run_uri, assignment_id, attempt_id
         )
+
+    def fail_prepared_attempt(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str, reason: LifecycleReason,
+    ) -> bool:
+        result = self._call(
+            f"{COORDINATOR_AUTHORITY_ROUTE_PREFIX}/attempts/fail-unstarted", run_uri,
+            body={**_attempt_pair_body(assignment_id, attempt_id), "reason": reason.to_dict()},
+        )
+        failed = _body_required(result, "failed")
+        if type(failed) is not bool:
+            raise ValueError("invalid unstarted failure receipt")
+        return failed
+
+    def read_prepared_binding(
+        self, run_uri: str, *, assignment_id: str, attempt_id: str
+    ) -> PreparedBindingObservation:
+        result = self._call(
+            COORDINATOR_READ_BINDING_PATH, run_uri, body=_attempt_pair_body(assignment_id, attempt_id)
+        )
+        observation = PreparedBindingObservation.from_dict(_body_required(result, "observation"))
+        if observation.assignment_id != assignment_id or observation.attempt_id != attempt_id:
+            raise AuthorityStoreError("prepared binding observation identity conflicts")
+        return observation
 
     def grant_prepared_attempt(
         self, run_uri: str, *, assignment_id: str, attempt_id: str
@@ -996,6 +1208,8 @@ __all__ = [
     "CoordinatorAuthorityTlsConfig",
     "authenticated_coordinator_authority_factory",
     "embedded_coordinator_authority",
+    "EmbeddedCoordinatorAuthorityFactory",
+    "is_embedded_coordinator_authority",
     "coordinator_authority_identity",
     "publish_prepared_run",
     "https_coordinator_authority_factory",

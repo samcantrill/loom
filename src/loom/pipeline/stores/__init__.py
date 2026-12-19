@@ -1,6 +1,7 @@
 """Pipeline store protocols, implementations, and filesystem helpers."""
 
 from .artifact_store import ArtifactStore, RunArtifactStore, StageArtifactStore
+from .input_lineage import AttemptInputBinding
 from .artifact_backends import (
     ARTIFACT_STORE_BACKEND_CONTRACT_VERSION,
     ArtifactStoreBackendDescriptor,
@@ -311,7 +312,6 @@ from .run_uri import (
     validate_run_uri,
 )
 from .run_store import (
-    LegacyRunStore,
     LocalRunStorePaths,
     RunArtifactIndexStore,
     RunConfigStore,
@@ -348,6 +348,7 @@ from .schema_policy import (
 from .service_coordination import ServiceWorkspaceCoordinationStore
 
 __all__ = [
+    "AttemptInputBinding",
     "ArtifactStore",
     "RunArtifactStore",
     "StageArtifactStore",
@@ -573,7 +574,6 @@ __all__ = [
     "DeferredReconciliationResult",
     "DeferredResultEnvelope",
     "reconcile_deferred_result",
-    "LegacyRunStore",
     "RunLifecycleStore",
     "RunDocumentStore",
     "RunFreshnessStore",

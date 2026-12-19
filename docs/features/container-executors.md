@@ -44,6 +44,46 @@ absolute runtime command and installed absolute SIF reference, and a null
 `daemon_endpoint`. Its foreground PID-namespace init is observed through the
 existing namespace owner; missing namespace evidence cannot release capacity.
 
+Resident Apptainer startup is resumable. Each supervisor observation probes the
+namespace once; a continuously owned launcher whose namespace is not yet visible
+remains `STARTING` without a total startup deadline. Repeated launch/query calls
+retain the same root. The worker's execution gate opens only after the namespace
+init has been verified. A stop accepted by the supervisor before gate publication
+keeps that gate closed; later namespace discovery is used for containment only.
+Service waits yield through cooperative progress rather than occupying external
+worker threads. Short IPC and cleanup observation budgets do not determine the
+outcome of an accepted operation.
+
+A reaped/lost creation-owned root, a failed execution-gate write, or supervisor
+continuity loss remains conservative uncertainty. A stored PID is never adopted.
+Root exit without namespace proof cannot establish descendant containment. Claims
+remain held until containment is positively proved. Pre-cleanup success evidence
+is retained across incomplete cleanup observations, so the supervisor's own
+signals do not retrospectively turn successful execution into worker failure.
+
+Private supervisor receipts expose `launch_reason` and, during a pending namespace
+handshake, `startup_elapsed_seconds` from that supervisor's monotonic clock.
+Reasons distinguish namespace readiness, accepted startup stop, unavailable gate,
+pending containment, and unknown ownership. Agent logs report these observations on reason changes or
+after 30 seconds; unknown ownership explicitly reports its admission hold.
+These observations do not infer transport health. Upgrade the resident supervisor
+and agent together after settlement; replacing files cannot transfer a live
+supervisor's process handles. The workload worker contract is unchanged.
+
+Delivery for a resident submitted-container v3 worker verifies the selected root
+qualifications and each selected location before retaining the request. The
+supervisor walks the selected trees before a new launch to reject unsupported
+entries, and verifies the selected image and artifact references. Its
+`input_validation_progress` log reports entries examined and elapsed time at the
+start, at most every five seconds during the walk, and on successful completion.
+An accepted stop is checked between filesystem operations. A filesystem call
+already in progress must return before the next cancellation check.
+
+The contained worker validates the same scope in its own filesystem view before
+running project code, then reuses that verified binding for input materialization,
+preparation, and recovery in that invocation. Retained worker timings record
+`worker_input_qualification` separately. A new launch checks live storage again.
+
 The worker workspace is mounted read/write at the identical absolute path;
 installed project and configured shared preparation roots are read-only mounts.
 Conflicting mounts are rejected. Existing container command builders own resource
@@ -68,7 +108,7 @@ removal, so removal/result-reply loss cannot erase the completion proof.
 
 Readiness probes use the selected environment. Uncertain probe containment keeps
 its evidence and blocks qualification. Public reports retain safe executor,
-resource and container metadata through the existing report-v3 redaction owner;
+resource and container metadata through the current terminal-report redaction owner;
 raw environment values and host paths are not a public execution interface.
 
 The Docker and Apptainer examples exercise complete public runs using explicit
@@ -92,6 +132,17 @@ Singularity `--nv`. For a positive request, direct execution requires exactly
 that many unique opaque `CUDA_VISIBLE_DEVICES` tokens on the invoking host and
 passes the validated value through `--cleanenv`. Project container options must
 not author `CUDA_VISIBLE_DEVICES` for that managed request.
+
+For resident managed Apptainer workers, the scheduler first matches exclusive GPU
+constraints (such as `models`) to provider claims. Container construction uses
+the exact active provider binding and checks its device count; the retained
+launch carries that same binding for replay. The original constraints remain in
+the assignment's runtime/provenance, and resource-control evidence still reports
+the container's CUDA visibility mechanism. This does not extend the direct
+GPU-count helper to scheduling constraints. Container-option errors established
+before supervisor submission produce a durable failed-before-start result and
+normal claim release, while other assignments continue. An uncertain submitted
+launch retains its claims until reconciled under its original launch identity.
 
 For SLURM `afterok` jobs, the same per-stage resource produces `--gres=gpu:N`
 and `--nv`. The generated script performs the visibility check only inside the
@@ -751,3 +802,42 @@ advanced GPU mapping
 
 Container execution should remain optional until local and SLURM execution are
 stable.
+
+### Named read-only roots
+
+Resolved container configuration may supply a `read_only_roots` mapping. Each
+value becomes an ordinary read-only bind at the same absolute host and container
+path. Labels organize the input declaration; they do not look up filesystem
+locations or grant native shared-storage access.
+
+```yaml
+deployment:
+  input_roots:
+    first: /host/datasets/first
+    second: /host/datasets/second
+runtime_profiles:
+  singularity:
+    executor: singularity
+    adapter_options:
+      container:
+        image: {reference: /images/workload.sif}
+        read_only_roots: ${deployment.input_roots}
+        mounts:
+        - {source: /host/cache, target: /host/cache, mode: rw}
+```
+
+`ContainerOptions.from_dict` expands the final values after composition,
+interpolation and ordinary overrides. Changing a root or the set of roots thus
+changes mounts without rebuilding the image. The result serializes through the
+existing `mounts` list; executor projections, identity and replay use that same
+representation. Existing validation rejects relative/unresolved paths and
+conflicting duplicate targets, including attempts to add a writable mount over
+one of these roots. The parser performs no directory creation or fallback lookup.
+Native submitted-container workers continue to use their published storage
+policy; this option does not replace native storage qualification.
+
+Fleet GPU capability checks bind the current availability-qualified container
+policy advertised by the agent. Unavailable optional input directories are
+omitted using the same policy owner as capacity offers; protected runtime, image
+and output roots remain required. The probe retains that exact selected
+capability in its launch and result, and refuses stale selections.
