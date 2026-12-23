@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -98,8 +98,13 @@ def register_subparser(
     )
     run.add_argument("--deployment", required=True, metavar="CONFIG")
     run.add_argument("--no-wait", action="store_true")
-    run.add_argument("--max-in-flight", type=int, default=1, metavar="N",
-                     help="maximum outstanding trials for a waiting sweep (default 1)")
+    run.add_argument(
+        "--max-in-flight",
+        type=int,
+        default=1,
+        metavar="N",
+        help="maximum outstanding trials for a waiting sweep (default 1)",
+    )
     run.add_argument("--timeout", type=float, default=None)
     _add_output_options(run)
     run.set_defaults(handler=handle_run)
@@ -119,6 +124,18 @@ def register_subparser(
         action="store_true",
         help="include explicit unsupported extraction diagnostics per trial",
     )
+    for action in (plan, run, status, collect):
+        action.add_argument(
+            "--indexed",
+            action="store_true",
+            help="use the indexed definition and sparse dispatch format",
+        )
+    for action in (plan, run):
+        action.add_argument(
+            "--positions",
+            metavar="FILE",
+            help="indexed selection, one increasing zero-based position per line",
+        )
     _add_output_options(collect)
     collect.set_defaults(handler=handle_collect)
 
@@ -126,6 +143,10 @@ def register_subparser(
 def handle_plan(namespace: argparse.Namespace) -> int:
     """Handle ``loom sweep plan``."""
 
+    if getattr(namespace, "indexed", False):
+        return _handle_indexed(namespace)
+    if getattr(namespace, "positions", None) is not None:
+        raise _sweep_cli_error(ValueError("--positions requires --indexed"))
     result = build_sweep_plan_result(
         namespace.spec,
         namespace.sweep_dir,
@@ -150,6 +171,10 @@ def handle_plan(namespace: argparse.Namespace) -> int:
 def handle_run(namespace: argparse.Namespace) -> int:
     """Handle ``loom sweep run``."""
 
+    if getattr(namespace, "indexed", False):
+        return _handle_indexed(namespace)
+    if getattr(namespace, "positions", None) is not None:
+        raise _sweep_cli_error(ValueError("--positions requires --indexed"))
     result = build_sweep_run_result(
         namespace.spec,
         config_path=namespace.config,
@@ -182,6 +207,8 @@ def handle_run(namespace: argparse.Namespace) -> int:
 def handle_status(namespace: argparse.Namespace) -> int:
     """Handle ``loom sweep status``."""
 
+    if getattr(namespace, "indexed", False):
+        return _handle_indexed(namespace)
     result = build_sweep_status_result(
         namespace.sweep_dir,
         deployment=namespace.deployment,
@@ -205,6 +232,8 @@ def handle_status(namespace: argparse.Namespace) -> int:
 def handle_collect(namespace: argparse.Namespace) -> int:
     """Handle ``loom sweep collect``."""
 
+    if getattr(namespace, "indexed", False):
+        return _handle_indexed(namespace)
     result = build_sweep_collect_result(
         namespace.sweep_dir,
         include_unsupported_extraction=bool(namespace.include_unsupported_extraction),
@@ -223,6 +252,135 @@ def handle_collect(namespace: argparse.Namespace) -> int:
     else:
         sys.stdout.write(_format_sweep_collect_text(result) + "\n")
     return int(ExitCode.SUCCESS)
+
+
+def _template(
+    deployment: str | Path,
+    config_path: str | Path,
+    overlays: Sequence[str | Path],
+    overrides: Sequence[str],
+):
+    from loom.coordinator import RunRequest
+    from loom.deployment import load_deployment
+    from loom.queue.preparation import PrepareRunRequest
+
+    selection = load_deployment(deployment)
+    return RunRequest(
+        PrepareRunRequest(
+            "sweep-template",
+            "sweep-template",
+            selection.source,
+            str(config_path),
+            selection.preparation_profile,
+            tuple(map(str, overlays)),
+            tuple(overrides),
+        ),
+        "sweep-template",
+    )
+
+
+def _handle_indexed(namespace: argparse.Namespace) -> int:
+    """Emit a bounded summary, followed by one envelope per retained result for collect."""
+    from loom.pipeline.sweep import (
+        Selection,
+        create_dispatch,
+        plan_sweep_indexed,
+        read_dispatch,
+    )
+    from loom.serialization import json_loads
+
+    action = namespace.sweep_action
+    as_json = output_format_from_namespace(namespace) is OutputFormat.JSON
+
+    def emit(kind: str, data: Mapping[str, object], ok: bool = True) -> None:
+        if as_json:
+            sys.stdout.write(
+                format_json_envelope(
+                    schema_version=f"loom.cli.sweep.indexed.{kind}.v1",
+                    ok=ok,
+                    warnings=[],
+                    payload_name="result",
+                    payload=data,
+                )
+            )
+        else:
+            print(
+                " ".join(
+                    f"{name}={value}"
+                    for name, value in data.items()
+                    if name != "observation"
+                )
+            )
+
+    try:
+        if action in ("plan", "run"):
+            spec = json_loads(Path(namespace.spec).read_text(encoding="utf-8"))
+            if not isinstance(spec, Mapping):
+                raise ValueError("sweep spec must be a JSON object")
+            plan = plan_sweep_indexed(spec, run_uri_root=namespace.run_uri_root)
+            selected = None
+            if namespace.positions is not None:
+                with Path(namespace.positions).open(encoding="utf-8") as positions:
+                    selected = Selection.from_positions(
+                        (int(line) for line in positions), count=plan.count
+                    )
+            if action == "run" and (namespace.no_wait or namespace.max_in_flight != 1):
+                raise ValueError("indexed dispatch requires serial waiting execution")
+            session = create_dispatch(
+                plan, selection=selected, directory=namespace.sweep_dir
+            )
+        else:
+            if action == "status" and namespace.deployment:
+                raise ValueError(
+                    "indexed status is read-only, use indexed run to reconcile"
+                )
+            if action == "collect" and namespace.include_unsupported_extraction:
+                raise ValueError("indexed collection only exports retained results")
+            session = read_dispatch(namespace.sweep_dir)
+
+        if action == "run":
+            summary = session.run(
+                request_template=_template(
+                    namespace.deployment,
+                    namespace.config,
+                    namespace.overlay or (),
+                    namespace.override or (),
+                ),
+                deployment=namespace.deployment,
+                timeout_seconds=namespace.timeout,
+            )
+        else:
+            summary = session.summary()
+        failed = action == "run" and summary.succeeded_count != summary.selected_count
+        emit(
+            "summary",
+            {
+                "sweep_id": session.plan.sweep_id,
+                "generation": session.generation,
+                "definition_digest": session.plan.definition_digest,
+                "selection_digest": session.selection.digest,
+                **asdict(summary),
+            },
+            not failed,
+        )
+        if action == "collect":
+            for row in session.iter_results(revision=summary.revision):
+                emit(
+                    "result",
+                    {
+                        "position": row.position,
+                        "trial_id": row.trial_id,
+                        "run_uri": row.run_uri,
+                        "state": row.state,
+                        "revision": row.revision,
+                        "observation": row.observation,
+                        "cleanup": row.cleanup,
+                        "error": row.error,
+                    },
+                )
+        return int(ExitCode.RUN_FAILED if failed else ExitCode.SUCCESS)
+    except Exception as exc:
+        raise _sweep_cli_error(exc) from exc
 
 
 def build_sweep_plan_result(
@@ -258,25 +416,10 @@ def build_sweep_run_result(
 ) -> SweepRunCliResult:
     """Compose serialized trial intent; preparation happens at the selected service."""
     try:
-        from loom.coordinator import RunRequest
-        from loom.deployment import load_deployment
-        from loom.queue.preparation import PrepareRunRequest
         from loom.pipeline.sweep import plan_sweep_from_file, run_sweep
 
-        selection = load_deployment(deployment)
         plan = plan_sweep_from_file(spec_path, run_uri_root=run_uri_root)
-        template = RunRequest(
-            PrepareRunRequest(
-                "sweep-template",
-                "sweep-template",
-                selection.source,
-                str(config_path),
-                selection.preparation_profile,
-                tuple(map(str, overlays)),
-                tuple(overrides),
-            ),
-            "sweep-template",
-        )
+        template = _template(deployment, config_path, overlays, overrides)
         result = run_sweep(
             plan,
             request_template=template,
@@ -374,7 +517,8 @@ def build_sweep_collect_result(
                 raise ValueError("native artifact authority is unavailable")
             artifacts = cast(dict[str, Any], detail.authority["artifacts"])
             return {
-                key: ArtifactRef.from_dict(thaw_plain_data(value)) for key, value in artifacts.items()
+                key: ArtifactRef.from_dict(thaw_plain_data(value))
+                for key, value in artifacts.items()
             }
 
         return collect_sweep_results(
