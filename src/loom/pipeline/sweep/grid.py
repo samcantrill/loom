@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from itertools import product
+from collections.abc import Mapping, Sequence
+from math import prod
+
+from loom.serialization import PlainData
 
 from .providers import SweepProviderContext, SweepProviderIdentity, TrialProposal
-from .spec import GridSweepSpec
+from .spec import GridSweepSpec, _integer_range
 
 
 class GridSweepProposalProvider:
@@ -13,6 +16,11 @@ class GridSweepProposalProvider:
 
     def __init__(self, spec: GridSweepSpec) -> None:
         self.spec = spec
+        self._axes: tuple[tuple[Sequence[PlainData], int], ...] = tuple(
+            _integer_range(v, name) if isinstance(v, Mapping) else (v, len(v))
+            for name, v in spec.grid.items()
+        )
+        self._count = prod(count for _, count in self._axes)
 
     @property
     def identity(self) -> SweepProviderIdentity:
@@ -27,29 +35,25 @@ class GridSweepProposalProvider:
         )
 
     def __len__(self) -> int:
-        count = 1
-        for values in self.spec.grid.values():
-            count *= len(values)
-        return count
+        return self._count
+
+    def _proposal_at(self, index: int) -> TrialProposal:
+        if not 0 <= index < self._count:
+            raise IndexError(index)
+        values = []
+        position = index
+        for axis, count in reversed(self._axes):
+            position, offset = divmod(position, count)
+            values.append(axis[offset])
+        return TrialProposal(
+            provider_trial_id=f"grid-{index + 1:04d}",
+            trial_index=index,
+            overrides=dict(zip(self.spec.grid, reversed(values), strict=True)),
+            metadata={"mode": "grid", "axis_order": list(self.spec.grid)},
+        )
 
     def proposals(self, context: SweepProviderContext) -> tuple[TrialProposal, ...]:
-        axis_names = tuple(self.spec.grid)
-        axis_values = tuple(self.spec.grid[name] for name in axis_names)
-        proposals: list[TrialProposal] = []
-        for index, values in enumerate(product(*axis_values)):
-            overrides = dict(zip(axis_names, values, strict=True))
-            proposals.append(
-                TrialProposal(
-                    provider_trial_id=f"grid-{index + 1:04d}",
-                    trial_index=index,
-                    overrides=overrides,
-                    metadata={
-                        "mode": "grid",
-                        "axis_order": list(axis_names),
-                    },
-                )
-            )
-        return tuple(proposals)
+        return tuple(self._proposal_at(i) for i in range(self._count))
 
 
 __all__ = [

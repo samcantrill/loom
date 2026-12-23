@@ -128,7 +128,9 @@ def test_trials_manifest_compatibility_reports_schema_and_sweep_id_mismatch() ->
     assert "trial_id" not in diagnostics[0].detail
 
 
-def test_planned_grid_manifests_preserve_phase_one_schema_shape() -> None:
+def test_grid_manifest_preserves_logical_id_and_qualifies_placement() -> None:
+    from hashlib import sha256
+
     plan = plan_sweep(
         {
             "schema_version": SWEEP_SPEC_SCHEMA_VERSION,
@@ -149,4 +151,8 @@ def test_planned_grid_manifests_preserve_phase_one_schema_shape() -> None:
     assert trials_payload["schema_version"] == TRIALS_MANIFEST_SCHEMA_VERSION
     assert provider_payload["provider_type"] == "loom.grid"
     assert trial_payloads[0]["trial_id"] == "trial-0001"
-    assert trial_payloads[0]["run_uri"] == "file:///tmp/contract-grid/trial-0001"
+    prefix = sha256(b"contract-grid").hexdigest()
+    assert (
+        trial_payloads[0]["run_uri"]
+        == f"file:///tmp/contract-grid/s-{prefix}-trial-0001"
+    )

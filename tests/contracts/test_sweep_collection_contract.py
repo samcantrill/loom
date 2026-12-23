@@ -31,10 +31,12 @@ def test_sweep_collection_contract_preserves_metadata_only_shape() -> None:
         ),
         created_at="2026-05-14T00:00:00Z",
     )
+    run_uri = plan.trials[0].run_uri
+    assert run_uri is not None
     result = collect_sweep_results(
         plan,
         run_statuses={
-            "file:///tmp/collection-contract/trial-0001": SimpleNamespace(
+            run_uri: SimpleNamespace(
                 status=RunStatus.SUCCEEDED,
                 metadata={},
             )
@@ -42,7 +44,7 @@ def test_sweep_collection_contract_preserves_metadata_only_shape() -> None:
         artifact_reader=lambda _run_uri: {
             "build.out": ArtifactRef(
                 artifact_id="build/out",
-                uri="file:///tmp/collection-contract/trial-0001/artifacts/out.json",
+                uri=f"{run_uri}/artifacts/out.json",
                 artifact_type="json",
                 metadata={"label": "generic"},
             )

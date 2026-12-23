@@ -16,12 +16,13 @@ from uuid import uuid4
 
 from loom.serialization import PlainData, thaw_plain_data
 
-from .errors import SweepProtocolError
-from .manifest import SWEEP_MANIFEST_FILE_NAME, read_sweep_manifest
+from . import _state
+from ._state import occupies_slot as _occupies_slot, terminal as _terminal
+from .errors import SweepManifestError, SweepProtocolError
+from .manifest import SWEEP_MANIFEST_FILE_NAME, read_sweep_manifest, _read_header
 from .runner import (
     _sweep_lock,
-    check_existing_sweep_plan,
-    trial_override_expressions,
+    _physical_run_name,
     write_sweep_plan,
 )
 from .status import SweepStatusSummary, build_sweep_status
@@ -33,7 +34,24 @@ if TYPE_CHECKING:
     from .trials import SweepTrialRecord
 
 
-def _update_state[T](root: Path, update: Callable[[dict[str, Any]], T], *, skip_none: bool = False) -> T:
+def _update_state[T](
+    root: Path,
+    trial_id: str,
+    update: Callable[[dict[str, Any]], T],
+    *,
+    waiting: bool = False,
+) -> T | None:
+    manifest = _read_header(root / SWEEP_MANIFEST_FILE_NAME)
+    if manifest.schema_version == 2:
+        return _state.update(
+            root, manifest, trial_id, lambda rows, _: update(rows), waiting=waiting
+        )
+    return _update_legacy(root, update, skip_none=waiting)
+
+
+def _update_legacy[T](
+    root: Path, update: Callable[[dict[str, Any]], T], *, skip_none: bool = False
+) -> T:
     # Lock only manifest read/modify/write, never workers or network observation.
     root.mkdir(parents=True, exist_ok=True)
     with _sweep_lock(root):
@@ -62,13 +80,21 @@ def _update_state[T](root: Path, update: Callable[[dict[str, Any]], T], *, skip_
 
 
 def _retain_trial(
-    runs: dict[str, Any], trial: SweepTrialRecord, request_template: RunRequest,
+    runs: dict[str, Any],
+    trial: SweepTrialRecord,
+    request_template: RunRequest,
     deployment: str | Path,
 ) -> RunRequest:
     from loom.coordinator import RunRequest
 
     if trial.run_uri is None:
         raise SweepProtocolError("native sweep requires a planned trial run_uri")
+    run_name = trial.run_uri.rsplit("/", 1)[-1]
+    if run_name not in (
+        trial.trial_id,
+        _physical_run_name(trial.sweep_id, trial.trial_id),
+    ):
+        raise SweepProtocolError("Unexpected planned sweep target")
     options = cast(
         dict[str, PlainData],
         thaw_plain_data(request_template.preparation.run_options),
@@ -78,9 +104,8 @@ def _retain_trial(
     options["run_uri"] = trial.run_uri
     preparation = replace(
         request_template.preparation,
-        run_name=trial.trial_id,
-        overrides=request_template.preparation.overrides
-        + trial_override_expressions(trial.proposal_overrides),
+        run_name=run_name,
+        overrides=request_template.preparation.overrides + trial._expressions(),
         run_options=options,
     )
     old = runs.get(trial.trial_id)
@@ -99,12 +124,8 @@ def _retain_trial(
         "request": request.to_dict(),
         "deployment": str(Path(deployment).resolve()),
     }
-    if old is not None and any(
-        old[key] != value for key, value in intent.items()
-    ):
-        raise SweepProtocolError(
-            "native trial intent conflicts with retained request"
-        )
+    if old is not None and any(old[key] != value for key, value in intent.items()):
+        raise SweepProtocolError("native trial intent conflicts with retained request")
     if old is None:
         runs[trial.trial_id] = intent
     return request
@@ -123,28 +144,23 @@ def _reserve_trial(runs, trial, template, deployment):
     return request
 
 
-def _terminal(observation: dict[str, Any]) -> bool:
-    return (
-        (observation.get("admission") or {}).get("state") in {"SUCCEEDED", "FAILED", "CANCELLED"}
-        or (observation.get("operation") or {}).get("state") in {"failed", "cancelled", "conflict"}
-    )
-
-
-def _occupies_slot(record: dict[str, Any]) -> bool:
-    return not record.get("dispatch_failed") and not _terminal(record.get("observation") or {})
-
-
 def _accepted(record) -> bool:
     observation = record.get("observation") or {}
-    return bool(observation.get("operation") or observation.get("admission") or record.get("cancellation_operation_id"))
+    return bool(
+        observation.get("operation")
+        or observation.get("admission")
+        or record.get("cancellation_operation_id")
+    )
 
 
 def _record_failure(record, error: Exception) -> bool:
     from loom.coordinator import CoordinatorClientError
 
     uncertain = isinstance(error, (ConnectionError, TimeoutError)) or (
-        isinstance(error, CoordinatorClientError) and (
-            error.mutation_outcome in {"unknown", "applied"} or error.code in {"unavailable", "deadline_exceeded"}
+        isinstance(error, CoordinatorClientError)
+        and (
+            error.mutation_outcome in {"unknown", "applied"}
+            or error.code in {"unavailable", "deadline_exceeded"}
         )
     )
     if _accepted(record):
@@ -162,8 +178,10 @@ def _record_observation(record, observation, cleanup=None):
     current = observation.get("admission") or {}
     if prior and (not current or prior.get("revision", 0) > current.get("revision", 0)):
         return
-    if _terminal(previous) and not _terminal(observation) and not (
-        current and current.get("revision", 0) > prior.get("revision", 0)
+    if (
+        _terminal(previous)
+        and not _terminal(observation)
+        and not (current and current.get("revision", 0) > prior.get("revision", 0))
     ):
         return
     if cleanup is None and _terminal(observation) and not _terminal(previous):
@@ -185,14 +203,16 @@ def run_sweep(
     wait: bool = True,
     max_in_flight: int = 1,
     timeout_seconds: float | None = None,
+    stop_on_failure: bool = False,
 ) -> SweepStatusSummary:
     """Dispatch trials in order through :func:`loom.run`, continuing after failures.
 
     The exact-mode native template selects importable project config, overlays,
     sparse run options and source/profile. Trial overrides follow base overrides. Each planned
-    run URI must match the deployment's protected run root plus its trial ID;
+    run URI must match the deployment's protected run root plus its planned run name;
     conflicting placement fails at native preparation without relocating outputs.
-    Exact requests and IDs are persisted in sweep-manifest metadata before send.
+    Requests and IDs are committed before send. With stop_on_failure=True,
+    serial dispatch stops on the first unsuccessful or uncertain trial.
     Timeout detaches observation; KeyboardInterrupt stops selecting further trials.
     A waiting window above one admits independent trials before terminal observation.
     Its timeout covers the invocation. An uncertain request continues to occupy a slot.
@@ -207,33 +227,40 @@ def run_sweep(
         raise SweepProtocolError("native sweeps require exact run intent")
     if type(max_in_flight) is not int or max_in_flight < 1:
         raise SweepProtocolError("max_in_flight must be a positive integer")
+    if type(stop_on_failure) is not bool or (
+        stop_on_failure and (not wait or max_in_flight != 1)
+    ):
+        raise SweepProtocolError("stop_on_failure requires serial waiting dispatch")
     root = Path(sweep_dir)
-    compatibility = check_existing_sweep_plan(root, expected_plan=plan)
-    if compatibility.diagnostics:
-        raise SweepProtocolError(
-            "incompatible existing sweep plan: "
-            + ", ".join(item.code for item in compatibility.diagnostics)
-        )
-    if compatibility.sweep_manifest is None:
+    try:
+        # Check and publish the initial plan under one lock, even if two
+        # submitters arrive before either has finished publishing the header.
         write_sweep_plan(plan, root)
+    except SweepManifestError as exc:
+        raise SweepProtocolError(str(exc)) from exc
     if wait and max_in_flight > 1:
         from ._window import run_waiting_window
 
-        run_waiting_window(plan, request_template, deployment, root, max_in_flight, timeout_seconds)
+        run_waiting_window(
+            plan, request_template, deployment, root, max_in_flight, timeout_seconds
+        )
         manifest = read_sweep_manifest(root / SWEEP_MANIFEST_FILE_NAME)
         return build_sweep_status(replace(plan, sweep_manifest=manifest))
 
     for trial in plan.trials:
+
         def retain(runs):
             row = runs.get(trial.trial_id)
-            if wait and (row is None or row.get("dispatch_failed")) and any(
-                _occupies_slot(other) for other in runs.values()
+            if (
+                wait
+                and (row is None or row.get("dispatch_failed"))
+                and any(_occupies_slot(other) for other in runs.values())
             ):
                 return None
             request = _reserve_trial(runs, trial, request_template, deployment)
             return request, _observed_owner(runs[trial.trial_id])
 
-        retained = _update_state(root, retain, skip_none=True)
+        retained = _update_state(root, trial.trial_id, retain, waiting=wait)
         if retained is None:
             break
         request, owner = retained
@@ -245,17 +272,30 @@ def run_sweep(
                 timeout_seconds=timeout_seconds,
                 expected_coordinator_id=owner,
             )
-            observation = cast(dict[str, Any], outcome.observation.to_dict())
-            _update_state(
-                root,
-                lambda runs: _record_observation(runs[trial.trial_id], observation, outcome.cleanup),
-            )
-            if wait and not _terminal(observation):
-                break
         except Exception as exc:  # A failed trial must not discard later experiments.
-            uncertain = _update_state(root, lambda runs, error=exc: _record_failure(runs[trial.trial_id], error))
-            if wait and uncertain:
+            uncertain = _update_state(
+                root,
+                trial.trial_id,
+                lambda runs, error=exc: _record_failure(runs[trial.trial_id], error),
+            )
+            if stop_on_failure or (wait and uncertain):
                 break
+            continue
+        observation = cast(dict[str, Any], outcome.observation.to_dict())
+        _update_state(
+            root,
+            trial.trial_id,
+            lambda runs: _record_observation(
+                runs[trial.trial_id], observation, outcome.cleanup
+            ),
+        )
+        if (
+            stop_on_failure
+            and (observation.get("admission") or {}).get("state") != "SUCCEEDED"
+        ):
+            break
+        if wait and not _terminal(observation):
+            break
     manifest = read_sweep_manifest(root / SWEEP_MANIFEST_FILE_NAME)
     return build_sweep_status(replace(plan, sweep_manifest=manifest))
 
@@ -300,6 +340,7 @@ def observe_sweep(
             raise
         _update_state(
             root,
+            trial_id,
             lambda runs: _record_observation(runs[trial_id], observation),
         )
     return build_sweep_status(
@@ -324,6 +365,7 @@ def cancel_sweep_trial(
     )
     _update_state(
         root,
+        trial_id,
         lambda runs: runs[trial_id].update(
             cancellation_operation_id=control.operation_id
         ),
@@ -359,12 +401,16 @@ def retry_sweep_trial(
         record["retry_request"] = request.to_dict()
         return request, _observed_owner(record)
 
-    request, owner = _update_state(root, retain)
+    retained = _update_state(root, trial_id, retain)
+    assert retained is not None
+    request, owner = retained
     return client.submit(request, expected_coordinator_id=owner)
 
 
 def _observed_owner(record: dict[str, Any]) -> str | None:
-    return record.get("coordinator_id") or (record.get("observation") or {}).get("connection", {}).get("coordinator_id")
+    return record.get("coordinator_id") or (record.get("observation") or {}).get(
+        "connection", {}
+    ).get("coordinator_id")
 
 
 __all__ = ["run_sweep", "observe_sweep", "cancel_sweep_trial", "retry_sweep_trial"]

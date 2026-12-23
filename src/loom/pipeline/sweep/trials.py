@@ -8,6 +8,7 @@ from loom.serialization import (
     PlainData,
     PlainDataError,
     freeze_plain_data,
+    stable_json_dumps,
     thaw_plain_data,
 )
 
@@ -88,6 +89,39 @@ class SweepTrialRecord:
             "metadata",
             _plain_mapping(self.metadata, field="metadata"),
         )
+        # Older JSON writers sorted mapping keys. Reconstruct the original
+        # update order and verify every value against the retained expressions.
+        expressions = self.metadata.get("override_expressions")
+        if "override_expressions" in self.metadata:
+            expected = {
+                f"{path}={stable_json_dumps(value)}": path
+                for path, value in self.proposal_overrides.items()
+            }
+            if (
+                not isinstance(expressions, tuple)
+                or any(not isinstance(item, str) for item in expressions)
+                or len(expressions) != len(self.proposal_overrides)
+                or set(expressions) != set(expected)
+            ):
+                raise SweepProtocolError("Conflicting trial override expressions")
+            paths = [expected[str(item)] for item in expressions]
+            if self.metadata.get("mode") == "grid" and tuple(
+                paths
+            ) != self.metadata.get("axis_order"):
+                raise SweepProtocolError("Grid axes disagree with override order")
+            if paths != list(self.proposal_overrides):
+                ordered = {path: self.proposal_overrides[path] for path in paths}
+                object.__setattr__(
+                    self,
+                    "proposal_overrides",
+                    _plain_mapping(ordered, field="proposal_overrides"),
+                )
+
+    def _expressions(self) -> tuple[str, ...]:
+        raw = self.metadata.get("override_expressions")
+        if not isinstance(raw, tuple):
+            raise SweepProtocolError("Missing ordered trial overrides")
+        return tuple(str(item) for item in raw)
 
     def to_dict(self) -> dict[str, PlainData]:
         return {
