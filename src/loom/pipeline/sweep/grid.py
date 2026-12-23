@@ -37,8 +37,9 @@ class GridSweepProposalProvider:
     def __len__(self) -> int:
         return self._count
 
-    def _proposal_at(self, index: int) -> TrialProposal:
-        if not 0 <= index < self._count:
+    def proposal_at(self, index: int) -> TrialProposal:
+        """Return one proposal by zero-based position without visiting its prefix."""
+        if type(index) is not int or not 0 <= index < self._count:
             raise IndexError(index)
         values = []
         position = index
@@ -52,8 +53,10 @@ class GridSweepProposalProvider:
             metadata={"mode": "grid", "axis_order": list(self.spec.grid)},
         )
 
+    _proposal_at = proposal_at
+
     def proposals(self, context: SweepProviderContext) -> tuple[TrialProposal, ...]:
-        return tuple(self._proposal_at(i) for i in range(self._count))
+        return tuple(self.proposal_at(i) for i in range(self._count))
 
 
 __all__ = [

@@ -184,5 +184,132 @@ floats, empty ranges, unknown fields and zero steps are invalid.
 
 The Cartesian product size is checked against `max_generated_trials`
 (default 100) before expansion. The authored representation stays compact.
-The resulting ordered trial manifest still materializes all admitted trials.
+The eager ordered trial manifest still materializes all planned trials.
 A list of objects such as different shard revisions remains an explicit list.
+
+## Indexed planning and serial execution
+
+Use `plan_sweep_indexed` to open a finite grid without generating any trial
+records. It applies the same guard and rejects counts above the signed SQLite
+integer limit. The definition digest starts with `indexed-v1:` and covers the
+ordered axes or manual overrides, provider version, rendering, cardinality and
+placement. Keep the eager manifest readers for existing sweep directories.
+
+```python
+from loom.pipeline.sweep import (
+    GridSweepSpec, Selection, create_dispatch, plan_sweep_indexed, read_dispatch,
+)
+
+spec = GridSweepSpec(
+    sweep_id="run-42",
+    grid={"seed": {"range": {"stop": 1_000_000}}},
+    max_generated_trials=1_000_000,
+    run_uri_root="file:///private/runs",
+)
+indexed = plan_sweep_indexed(spec)
+chosen = Selection.from_positions([17, 64], count=indexed.count)
+assert [trial.trial_id for trial in indexed.iter_trials(chosen)] == [
+    "trial-0018", "trial-0065",
+]
+session = create_dispatch(indexed, selection=chosen, directory="run-42")
+assert session.summary().selected_count == 2
+# Use an exact native template and the matching protected run root.
+summary = session.run(request_template=template, deployment="deployment.json")
+for row in session.iter_results(revision=summary.revision):
+    print(row.position, row.run_uri, row.state)
+```
+
+Positions are zero-based. `Selection.all(count)` is the default. An explicit
+empty selection sends nothing. `Selection.from_intervals([(10, 20)], count=n)`
+uses half-open intervals. `Selection.from_masks([(10, 5)], count=n)` selects
+10 and 12. Supply increasing, distinct positions. `chosen.stride(rank, workers)`
+assigns selected **ordinals** to a worker and preserves their original positions.
+Users of separate worker assignments must fence prior workers before changing
+the assignment. A running dispatch keeps its original selection throughout.
+
+Regular progressions use constant space. Irregular positions stream into a
+private fixed-width disk index with direct lookup by ordinal. The dispatch
+directory retains the irregular index as `positions.bin`. No rows are inserted
+for pending or excluded positions. `iter_status(after_position=17, limit=64)`
+includes selected pending positions. `iter_results()` streams reservations only,
+including uncertain and failed results. A revision change between pages fails
+the export. Restart from a fresh summary for a consistent export. Each page
+releases its transaction before returning results to the consumer.
+
+### Manual bindings
+
+A manual list uses memory proportional to the authored settings. Projects that
+already keep verified pages can provide a trusted in-process renderer to
+`plan_sweep_indexed(spec, proposal_at=render, provider_digest=digest)`. The
+spec supplies the position count and placement. The renderer replaces the
+built-in proposal for that position. It must return a `TrialProposal` with
+`trial_index=position` and valid ordered overrides. Bind the digest to the
+immutable input and rendering version. Check the page hash, original position
+and inputs when rendering. Loom never imports a callable from saved artifacts.
+
+The serial dispatcher renders only new reservations. Recovery uses the exact
+saved request even when the calling process has changed. Use
+`indexed.run_uri_at(position)` to check placement without invoking a renderer.
+Unselected positions carry no success claim. The consuming project verifies
+scientific output pins and coverage, including reusable outputs.
+
+### Recovery and storage
+
+Indexed dispatch supports one active native operation. For the existing
+multi-operation window use the eager API. One controller at a time holds the
+local sweep lock. `read_dispatch("run-42")` inspects the last committed
+projection without a controller or a live coordinator. Keep this state on
+qualified local storage with file locks, durable atomic replacement and SQLite
+rollback journals. Use separate directories for eager and indexed formats.
+
+The indexed header, versioned as `loom.indexed.dispatch.v1`, binds a generation,
+definition and selection. The SQLite cursor advances in the same transaction as
+the retained request. Loom checks the deployment, template and coordinator
+owner, observes a retained operation before sending, and allows a resend only
+for the original exact intent if that operation was never known accepted and
+the coordinator reports that exact operation missing. Uncertainty, including
+incomplete cleanup, blocks further reservations. Settled admissions with
+matching evidence require no further coordinator call. A failed or cancelled
+admission stops the default run. Setting `stop_on_failure=False` permits later
+independent work. Replay never authorizes failed admission retry. For eligible
+failed work explicitly plan a new sweep ID and generation. A controller
+interrupt leaves any reservation available for reconciliation.
+
+Store `session.generation`, `indexed.definition_digest` and
+`chosen.digest` independently before the first run. Pass the recorded
+`generation=` on resume to require existing state. The progress witness defaults
+to a sibling file named `.run-42.witness` in this example. Pass `witness=` to
+both creation and inspection to use another local path outside the dispatch
+directory. Retain it independently of any restore of that directory. An older
+database, lost row, missing witness or changed selection blocks dispatch.
+Cold recovery scans the reserved rows with bounded memory. A simultaneous
+rollback of the database **and** its independent witness cannot be detected
+locally. After such a restore reconcile against execution authority before
+allowing submissions.
+
+### Indexed CLI
+
+The opt-in commands use a file with one increasing global position per line.
+Pass the same selection at planning and execution. Omit the file in both
+commands to select all positions.
+
+```sh
+printf '17\n64\n' > positions.txt
+loom sweep plan spec.json --indexed --positions positions.txt --sweep-dir run-42
+loom sweep run spec.json --indexed --positions positions.txt --sweep-dir run-42 \
+  --config pipeline.yaml --deployment deployment.json
+loom sweep status run-42 --indexed --format json
+loom sweep collect run-42 --indexed --format json > results.jsonl
+```
+
+Indexed status emits a summary. Indexed collection emits that summary followed
+by one JSON line per reservation with its original position, run URI, state,
+observation and cleanup. Check the command's exit status before using the
+output. Indexed collection exports retained evidence and leaves artifact
+validation to the consuming project.
+
+Run `uv run python -m tools.benchmark_indexed_sweep` to check opening costs
+and the last 64 proposals for two grid sizes. Add `--recover 10000` for a
+synthetic 9,999-success prefix and one lost reply. The probe uses temporary
+local storage and synthetic responses. It reports Python allocation peaks,
+Linux process RSS samples and file sizes separately.

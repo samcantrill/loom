@@ -418,3 +418,41 @@ def test_separate_sweeps_share_one_deployment_and_recover_admissions(tmp_path):
         admission = result.trials[0].metadata["admission_id"]
         assert admissions.setdefault(name, admission) == admission
     assert len(set(admissions.values())) == 2
+
+
+def test_indexed_lost_reply_observes_original_without_resending(tmp_path, monkeypatch):
+    import loom
+    from loom import _run
+    from loom.pipeline.sweep import GridSweepSpec, Selection, create_dispatch, plan_sweep_indexed
+
+    selection = _selection(tmp_path)
+    plan = plan_sweep_indexed(GridSweepSpec(
+        sweep_id="indexed-lost", run_uri_root=(tmp_path / "runs").as_uri(),
+        grid={"pipeline.name": ["first", "last"]},
+    ))
+    directory = tmp_path / "sweep"
+    chosen = Selection.from_positions([1], count=2)
+    session = create_dispatch(plan, directory=directory, selection=chosen)
+    native_run = loom.run
+    lost = []
+
+    def lose_response(request, **kwargs):
+        result = native_run(request, **kwargs)
+        assert result.observation.admission is not None
+        lost.append(result.observation.admission.admission_id)
+        raise ConnectionError("reply lost")
+
+    monkeypatch.setattr(loom, "run", lose_response)
+    kwargs: Any = {"request_template": RunRequest(_request(), "template"), "deployment": selection}
+    assert session.run(**kwargs).uncertain_count == 1
+    monkeypatch.setattr(loom, "run", native_run)
+    monkeypatch.setattr(_run, "_start_exact", lambda *a, **k: pytest.fail("duplicate start"))
+    resumed = create_dispatch(plan, directory=directory, selection=chosen,
+                              generation=session.generation)
+    assert resumed.run(**kwargs).succeeded_count == 1
+    row, = resumed.iter_results()
+    assert row.position == 1 and row.observation
+    assert row.observation["admission"]["admission_id"] == lost[0]
+    assert row.cleanup and row.cleanup["coordinator"]["state"] == "stopped"
+    monkeypatch.setattr(loom, "run", lambda *a, **k: pytest.fail("settled contacted"))
+    assert resumed.run(**kwargs).succeeded_count == 1

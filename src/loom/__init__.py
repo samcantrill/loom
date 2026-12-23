@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from collections.abc import Callable
     from loom._run import RunOutcome
     from loom.queue.run import RunRequest
 
@@ -26,6 +27,8 @@ def run(
     wait: bool = True,
     timeout_seconds: float | None = None,
     expected_coordinator_id: str | None = None,
+    _on_owner: "Callable[[str], None] | None" = None,
+    _recover_accepted: bool | None = None,
 ) -> "RunOutcome":
     """Start selected services, optionally pinning their owner, and observe the exact run."""
     from loom._run import run as managed_run
@@ -33,6 +36,7 @@ def run(
     return managed_run(
         request, deployment=deployment, wait=wait, timeout_seconds=timeout_seconds,
         expected_coordinator_id=expected_coordinator_id,
+        _on_owner=_on_owner, _recover_accepted=_recover_accepted,
     )
 
 

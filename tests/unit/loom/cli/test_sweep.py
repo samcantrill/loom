@@ -216,3 +216,44 @@ def test_sweep_run_passes_waiting_window_to_dispatcher(tmp_path, monkeypatch):
             "--config", "pipeline.yaml", "--sweep-dir", str(tmp_path / "sweep"), "--max-in-flight", "2"]
     assert main(args, stdout=io.StringIO(), stderr=io.StringIO()) == 0
     assert calls == [(True, 2)]
+
+
+def test_indexed_cli_bound_summary_and_streamed_selection(tmp_path, monkeypatch):
+    import loom
+    from loom import deployment
+    from tests.unit.loom.pipeline.sweep.test_native_dispatch import _outcome, _template
+    from types import SimpleNamespace
+
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({
+        "mode": "grid", "sweep_id": "large", "max_generated_trials": 1000000,
+        "grid": {"position": {"range": {"stop": 1000000}}},
+    }))
+    positions = tmp_path / "selected"
+    positions.write_text("17\n64\n999999\n")
+    root = str(tmp_path / "state")
+    source = [str(spec), "--sweep-dir", root, "--positions", str(positions)]
+
+    def invoke(action, *options):
+        out = io.StringIO()
+        assert main(
+            ["sweep", action, "--indexed", "--format", "json", *options],
+            stdout=out, stderr=io.StringIO(),
+        ) == 0
+        return [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+
+    summary, = invoke("plan", *source)
+    assert summary["pending_count"] == 3 and summary["unselected_count"] == 999997
+    assert "trials" not in summary
+    assert not (tmp_path / "state/trials.json").exists()
+    monkeypatch.setattr(loom, "run", lambda request, **kw: _outcome(request))
+    monkeypatch.setattr(deployment, "load_deployment", lambda path: SimpleNamespace(
+        source=_template().preparation.source, preparation_profile="local",
+    ))
+    complete, = invoke("run", *source, "--config", "pipeline.yaml", "--deployment", "selection.json")
+    assert complete["succeeded_count"] == 3
+    assert invoke("status", root) == [complete]
+    header, *results = invoke("collect", root)
+    assert header == complete
+    assert [row["position"] for row in results] == [17,64,999999]
+    assert all(r["revision"] == header["revision"] for r in results)
