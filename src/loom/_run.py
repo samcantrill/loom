@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 import json
 import math
@@ -290,6 +290,8 @@ def run(
     timeout_seconds: float | None = None,
     _deadline: float | None = None,
     expected_coordinator_id: str | None = None,
+    _on_owner: Callable[[str], None] | None = None,
+    _recover_accepted: bool | None = None,
 ) -> RunOutcome:
     """Start/reuse selected roles and accept exactly the supplied native intent.
 
@@ -323,9 +325,35 @@ def run(
         ) from exc
     release_deadline = deadline
     try:
-        observation = _start_exact(
-            available, request, deadline=startup_deadline, expected_coordinator_id=expected_coordinator_id,
-        )
+        owner = available.connection_id
+        if expected_coordinator_id is not None and owner != expected_coordinator_id:
+            raise control_error("conflict", "start_run", {"request": request.to_dict()})
+        if _on_owner is not None:
+            _on_owner(owner)
+        if _recover_accepted is None:
+            observation = _start_exact(
+                available, request, deadline=startup_deadline, expected_coordinator_id=owner,
+            )
+        else:
+            # A retained intent can precede the first send. Only a precise
+            # missing-operation reply can authorize its original exact send.
+            try:
+                observation = available.client.observe_run(
+                    preparation.operation_id, wait=False,
+                    timeout_seconds=max(0.0, startup_deadline - time.monotonic()),
+                    expected_coordinator_id=owner,
+                )
+            except CoordinatorClientError as exc:
+                if (
+                    _recover_accepted
+                    or exc.code != "not_found"
+                    or exc.operation != "operation"
+                    or exc.ids.get("operation_id") != preparation.operation_id
+                ):
+                    raise
+                observation = _start_exact(
+                    available, request, deadline=startup_deadline, expected_coordinator_id=owner,
+                )
         operation = observation.operation
         observation_deadline = deadline
         if selection.wait_seconds is not None:
@@ -343,7 +371,7 @@ def run(
                         else max(0, observation_deadline - time.monotonic())
                     )
                     observation = available.client.observe_run(
-                        preparation.operation_id, timeout_seconds=timeout
+                        preparation.operation_id, timeout_seconds=timeout, expected_coordinator_id=owner,
                     )
                     if observation.operation is None:
                         observation = replace(observation, operation=operation)
@@ -367,8 +395,10 @@ def run(
                         available = ensure_available(
                             selection,
                             attachment_id="observe-" + uuid4().hex,
-                            deadline=observation_deadline, expected_coordinator_id=available.connection_id,
+                            deadline=observation_deadline, expected_coordinator_id=owner,
                         )
+                        if available.connection_id != owner:
+                            raise control_error("conflict", "observe_run", {"operation_id": preparation.operation_id})
                     except CoordinatorClientError as reopen_error:
                         if reopen_error.code in {"unavailable", "deadline_exceeded"}:
                             break

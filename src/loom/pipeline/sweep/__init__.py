@@ -46,6 +46,15 @@ from .feedback import (
     SweepTrialFeedbackRecord,
 )
 from .grid import GridSweepProposalProvider
+from .indexed import IndexedPlan, plan_sweep_indexed
+from .indexed_dispatch import (
+    DispatchStatus,
+    DispatchSummary,
+    IndexedDispatch,
+    create_dispatch,
+    read_dispatch,
+)
+from .selection import Selection
 from .manifest import (
     SWEEP_MANIFEST_FILE_NAME,
     SWEEP_MANIFEST_SCHEMA_VERSION,
@@ -147,6 +156,14 @@ __all__ = [
     "parse_sweep_spec",
     "sweep_spec_to_dict",
     "GridSweepProposalProvider",
+    "IndexedPlan",
+    "plan_sweep_indexed",
+    "Selection",
+    "DispatchStatus",
+    "DispatchSummary",
+    "IndexedDispatch",
+    "create_dispatch",
+    "read_dispatch",
     "ManualSweepProposalProvider",
     "AUTHORED_SWEEP_SPEC_FILE_NAME",
     "SweepPlan",

@@ -494,37 +494,52 @@ def _canonical_trial_records(
     run_uri_root: str,
     provider: SweepProviderIdentity,
 ) -> tuple[SweepTrialRecord, ...]:
-    records: list[SweepTrialRecord] = []
-    for index, proposal in enumerate(proposals):
-        if proposal.trial_index is not None and proposal.trial_index != index:
-            raise SweepProtocolError(
-                "provider proposal trial_index must match proposal order"
-            )
-        trial_id = build_trial_id(index)
-        metadata: dict[str, PlainData] = {
-            "provider": provider.to_dict(),
-            "override_expressions": list(
-                trial_override_expressions(proposal.overrides)
-            ),
-        }
-        if metadata.keys() & proposal.metadata.keys():
-            raise SweepProtocolError(
-                "Provider and override expressions are reserved trial metadata"
-            )
-        metadata.update(dict(proposal.metadata))
-        run_name = _physical_run_name(sweep_id, trial_id) if qualified else trial_id
-        records.append(
-            SweepTrialRecord(
-                trial_id=trial_id,
-                trial_index=index,
-                sweep_id=sweep_id,
-                run_uri=build_trial_run_uri(run_uri_root, run_name),
-                provider_trial_id=proposal.provider_trial_id,
-                proposal_overrides=dict(proposal.overrides),
-                metadata=metadata,
-            )
+    return tuple(
+        _canonical_trial(
+            index,
+            proposal,
+            sweep_id=sweep_id,
+            qualified=qualified,
+            run_uri_root=run_uri_root,
+            provider=provider,
         )
-    return tuple(records)
+        for index, proposal in enumerate(proposals)
+    )
+
+
+def _canonical_trial(
+    index: int,
+    proposal: TrialProposal,
+    *,
+    sweep_id: str,
+    qualified: bool,
+    run_uri_root: str,
+    provider: SweepProviderIdentity,
+) -> SweepTrialRecord:
+    if proposal.trial_index is not None and proposal.trial_index != index:
+        raise SweepProtocolError(
+            "provider proposal trial_index must match proposal order"
+        )
+    trial_id = build_trial_id(index)
+    metadata: dict[str, PlainData] = {
+        "provider": provider.to_dict(),
+        "override_expressions": list(trial_override_expressions(proposal.overrides)),
+    }
+    if metadata.keys() & proposal.metadata.keys():
+        raise SweepProtocolError(
+            "Provider and override expressions are reserved trial metadata"
+        )
+    metadata.update(dict(proposal.metadata))
+    run_name = _physical_run_name(sweep_id, trial_id) if qualified else trial_id
+    return SweepTrialRecord(
+        trial_id=trial_id,
+        trial_index=index,
+        sweep_id=sweep_id,
+        run_uri=build_trial_run_uri(run_uri_root, run_name),
+        provider_trial_id=proposal.provider_trial_id,
+        proposal_overrides=dict(proposal.overrides),
+        metadata=metadata,
+    )
 
 
 def _plan_match_diagnostics(
