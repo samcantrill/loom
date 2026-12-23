@@ -30,7 +30,7 @@ def test_plan_sweep_from_authored_spec_file_writes_and_reads_manifests(
         "mode": "grid",
         "sweep_id": "file-grid",
         "run_uri_root": "file:///tmp/file-grid",
-        "grid": {"pipeline.lr": [0.1], "pipeline.seed": [1, 2]},
+        "grid": {"pipeline.seed": [1, 2], "pipeline.lr": [0.1]},
     }
     spec_path.write_text(json.dumps(authored_payload), encoding="utf-8")
 
@@ -42,6 +42,7 @@ def test_plan_sweep_from_authored_spec_file_writes_and_reads_manifests(
     assert readback.sweep_manifest == plan.sweep_manifest
     assert readback.trials_manifest == plan.trials_manifest
     assert json.loads(paths.authored_spec_path.read_text(encoding="utf-8")) == authored_payload
+    assert plan_sweep_from_file(paths.authored_spec_path).trials == plan.trials
 
 
 def test_incompatible_existing_plan_returns_diagnostics_and_is_not_overwritten(

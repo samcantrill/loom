@@ -12,7 +12,7 @@ A manual specification preserves authored trial order:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "mode": "manual",
   "sweep_id": "comparison",
   "run_uri_root": "file:///absolute/protected/runs",
@@ -30,6 +30,20 @@ order; the rightmost axis varies fastest. Canonical trial IDs are `trial-0001`,
 Provider trial IDs, override expressions and trial metadata remain in the plan;
 no metric ranking or automatic scientific selection is performed.
 
+New specifications default to version 2. A sweep ID identifies one execution
+in a protected run store. Use a fresh ID for an independent experiment and
+`sweep_name` for a reusable description. The generated spec includes
+`axis_order` for grids and `override_order` for each manual trial. Loom checks
+the ordered overrides against the proposal before execution. Use the same
+order for overrides of a parent and its child.
+
+Logical IDs stay local to a sweep. Physical run names in version 2 use
+`s-<SHA-256 of the UTF-8 sweep ID>-<trial ID>` beneath the protected
+root. Version 1 preserves the recorded bare trial names for replay. Give
+legacy sweeps separate roots. For a version 1 spec previously sorted on
+write, use the original authored ordering and verify against both
+manifests before replay.
+
 ## Run and inspect
 
 ```sh
@@ -45,7 +59,7 @@ source, whose closure must include them. Preparation uses the exact selected
 source and preparation profile, including an explicitly configured local policy;
 portable preparation remains the default. Stages must be importable project
 objects and parameters must be serializable. Each planned trial URI must equal
-the selected protected run-store root plus its trial ID. Conflicting roots fail
+the selected protected run-store root plus its planned run name. Conflicting roots fail
 preparation; the adapter never silently relocates existing experiments.
 
 The run CLI supports ordered `--overlay` and `--set` inputs, then applies the
@@ -109,8 +123,24 @@ before sweep state is written or work is sent because they derive their target
 instead of using the sweep's planned trial URI. Their retry policy is never
 silently replaced. Template operation, admission and run-name identifiers are
 replaced per trial.
-The exact resulting native request is stored under the existing sweep manifest's
-`metadata.native_runs` before transmission, with the deployment reference.
+The exact native request and deployment reference are committed before transmission.
+New v2 plans use `dispatch.sqlite` alongside immutable `sweep.json` and `trials.json`.
+SQLite updates one trial at a time and indexes outstanding slots. The coordinator
+remains authoritative for execution. `read_sweep_plan` and `read_sweep_manifest`
+project these records into `metadata.native_runs` for existing consumers.
+V1 plans retain inline JSON and their original run names.
+
+Use a local filesystem supporting durable SQLite transactions and file locks for
+the sweep directory. Keep the directory together and stop writers before copying.
+Missing, mismatched or damaged state blocks dispatch. Restore the full directory
+and reconcile with the coordinator before resuming. A fresh directory loses the
+retained operation IDs. Scientific artifact storage can be remote.
+
+`run_sweep(..., stop_on_failure=True)` stops issuing work after an unsuccessful
+trial. This requires `wait=True` and `max_in_flight=1`. The default continues
+independent trials. Run `uv run python -m tools.benchmark_sweep 32 64 128` from
+a development checkout to compare persistence with immediate simulated replies.
+The reported size is the final footprint, excluding transient journals.
 Responses retain operation/admission references and separate cleanup evidence.
 Replaying the same sweep reuses the exact IDs even if the acceptance response
 was lost. Changed invocation intent conflicts; a failed admission is observed
@@ -143,3 +173,16 @@ uv run --extra config python examples/experiments/deterministic-sweep/run_sweep.
 
 Bayesian optimization, domain-specific metrics and a separate sweep scheduler
 are outside this module's scope.
+
+### Integer ranges
+
+A v2 grid axis accepts a nonempty list or a compact integer range. For
+example, `{"seed":{"range":{"start":0,"stop":100,"step":2}}}` proposes
+the 50 even integers from 0 to 98. Only `stop` is required. `start` defaults
+to 0 and `step` to 1. Descending ranges require a negative step. Booleans,
+floats, empty ranges, unknown fields and zero steps are invalid.
+
+The Cartesian product size is checked against `max_generated_trials`
+(default 100) before expansion. The authored representation stays compact.
+The resulting ordered trial manifest still materializes all admitted trials.
+A list of objects such as different shard revisions remains an explicit list.

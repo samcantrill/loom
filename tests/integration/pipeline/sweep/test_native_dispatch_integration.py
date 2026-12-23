@@ -48,9 +48,7 @@ def test_native_trials_continue_with_preserved_outcomes(
     )
     assert [trial.outcome.value for trial in result.trials] == [expected, "succeeded"]
     assert result.status.value == ("failed" if expected == "failed" else "succeeded")
-    retained = json.loads((tmp_path / "sweep" / "sweep.json").read_text())["metadata"][
-        "native_runs"
-    ]
+    retained = _records(tmp_path / "sweep")
     assert all(r["observation"]["admission"]["admission_id"] for r in retained.values())
     assert all(
         r["cleanup"]["coordinator"]["state"] == "stopped" for r in retained.values()
@@ -132,7 +130,7 @@ def test_cli_observation_skips_unaccepted_request_and_recovers_later_acceptance(
     accepted = []
 
     def lose_response(request, **kwargs):
-        if request.preparation.run_name == "trial-0001":
+        if request.preparation.run_name.endswith("-trial-0001"):
             raise ConnectionError("connection lost before acceptance")
         result = native_run(request, **{**kwargs, "wait": True})
         assert result.observation.admission is not None
@@ -262,7 +260,7 @@ def _records(root) -> dict[str, Any]:
 
     manifest = read_sweep_plan(root).sweep_manifest
     assert manifest is not None
-    return cast(dict[str, Any], manifest.metadata["native_runs"])
+    return cast(dict[str, Any], manifest.metadata.get("native_runs", {}))
 
 
 def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypatch):
@@ -297,7 +295,7 @@ def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypat
     status_entered, allow_status = Event(), Event()
 
     def start(available, request, **kwargs):
-        trial = request.preparation.run_name
+        trial = request.preparation.run_name.split("-", 2)[2]
         if trial == "trial-0001":
             native_call = available.client._native_call
 
@@ -330,7 +328,7 @@ def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypat
             end = time.monotonic() + 65
             while not future.done() and time.monotonic() < end:
                 if (root / "sweep.json").is_file():
-                    rows = json.loads((root / "sweep.json").read_text())["metadata"].get("native_runs", {})
+                    rows = _records(root)
                     if (rows.get("trial-0003", {}).get("observation", {}).get("admission") or {}).get("state") == "SUCCEEDED":
                         break
                 time.sleep(0.05)
@@ -398,3 +396,25 @@ def test_window_recovers_interrupted_send_and_preserves_unsent_trials(tmp_path, 
                               (request["preparation"]["operation_id"],)).fetchone() == (1,)
             assert db.execute("SELECT COUNT(*) FROM managed_admissions WHERE queue_item_id=?",
                               (request["queue_item_id"],)).fetchone() == (1,)
+
+
+def test_separate_sweeps_share_one_deployment_and_recover_admissions(tmp_path):
+    selection = _selection(tmp_path)
+    admissions = {}
+    for name in ("first", "second", "first"):
+        plan = plan_sweep({
+            "mode": "grid",
+            "sweep_id": name,
+            "run_uri_root": (tmp_path / "runs").as_uri(),
+            "grid": {"pipeline.name": [name]},
+        })
+        result = run_sweep(
+            plan,
+            request_template=RunRequest(_request(), "template"),
+            deployment=selection,
+            sweep_dir=tmp_path / name,
+        )
+        assert result.succeeded_count == 1
+        admission = result.trials[0].metadata["admission_id"]
+        assert admissions.setdefault(name, admission) == admission
+    assert len(set(admissions.values())) == 2

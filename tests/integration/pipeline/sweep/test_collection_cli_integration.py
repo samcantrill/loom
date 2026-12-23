@@ -25,7 +25,6 @@ def test_collect_sweep_results_reads_local_run_status_and_artifact_refs(
     tmp_path: Path,
 ) -> None:
     run_root = tmp_path / "runs"
-    run_uri = path_to_run_uri(run_root / "trial-0001")
     plan = plan_sweep(
         ManualSweepSpec(
             sweep_id="collection-integration",
@@ -35,6 +34,8 @@ def test_collect_sweep_results_reads_local_run_status_and_artifact_refs(
         created_at="2026-05-14T00:00:00Z",
     )
     write_sweep_plan(plan, tmp_path / "sweep")
+    run_uri = plan.trials[0].run_uri
+    assert run_uri is not None
     store = LocalRunStore(run_root)
     store.create_run(run_uri)
     store.write_run_status(

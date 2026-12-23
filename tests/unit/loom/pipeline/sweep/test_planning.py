@@ -28,6 +28,7 @@ from loom.pipeline.sweep import (
 
 def test_grid_plan_is_deterministic_and_writes_manifests(tmp_path: Path) -> None:
     spec = GridSweepSpec(
+        schema_version=1,
         sweep_id="sweep-grid",
         sweep_name="grid",
         run_uri_root="file:///tmp/loom/sweeps/sweep-grid",
@@ -213,3 +214,125 @@ def test_write_sweep_plan_rejects_incompatible_existing_plan(tmp_path: Path) -> 
     }
     with pytest.raises(SweepManifestError, match="trial_plan_mismatch"):
         write_sweep_plan(changed, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"mode": "grid", "grid": {"z": [1, 2], "a": [3, 4]}},
+        {
+            "mode": "manual",
+            "trials": [{"overrides": {"model.size": 2, "model": {"size": 3}}}],
+        },
+    ],
+)
+def test_explicit_order_survives_sorted_spec_and_trials(tmp_path, spec):
+    import json
+    from loom.pipeline.sweep import plan_sweep_from_file
+
+    data = {"sweep_id": "ordered", **spec}
+    original = plan_sweep(data)
+    paths = write_sweep_plan(original, tmp_path)
+    path = paths.authored_spec_path
+    path.write_text(json.dumps(json.loads(path.read_text()), sort_keys=True))
+    replay = plan_sweep_from_file(path)
+    assert replay.trials == original.trials
+    assert check_existing_sweep_plan(tmp_path, expected_plan=replay).compatible
+    restored = read_trials_manifest(paths.trials_manifest_path)
+    for a, b in zip(original.trials, restored.trials, strict=True):
+        assert list(a.proposal_overrides) == list(b.proposal_overrides)
+        assert (
+            trial_override_expressions(b.proposal_overrides)
+            == a.metadata["override_expressions"]
+        )
+
+
+def test_order_is_validated(tmp_path):
+    import json
+
+    spec = {"mode": "grid", "grid": {"z": [1, 2], "a": [3, 4]}, "sweep_id": "ordered"}
+    with pytest.raises(SweepProtocolError, match="axis_order"):
+        plan_sweep(dict(spec, axis_order=["z", "z"]))
+    with pytest.raises(SweepProtocolError, match="reserved"):
+        plan_sweep(
+            ManualSweepSpec(
+                "ordered",
+                [ManualTrialSpec({"x": 1}, metadata={"override_expressions": []})],
+            )
+        )
+    path = write_sweep_plan(plan_sweep(spec), tmp_path).trials_manifest_path
+    payload = json.loads(path.read_text())
+    payload["trials"][0]["metadata"]["override_expressions"].reverse()
+    path.write_text(json.dumps(payload))
+    assert not read_sweep_plan(tmp_path).compatible
+
+
+def test_physical_placement_and_legacy_replay():
+    def first(name, version):
+        return plan_sweep(
+            GridSweepSpec(name, {"x": [1]}, schema_version=version),
+            run_uri_root="file:///runs",
+        ).trials[0]
+
+    one, two = first("first", 2), first("second", 2)
+    assert one.trial_id == two.trial_id == "trial-0001"
+    assert one.run_uri != two.run_uri
+    assert one.run_uri == first("first", 2).run_uri
+    assert first("first", 1).run_uri == "file:///runs/trial-0001"
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"stop": True},
+        {"stop": 1.5},
+        {"start": 1},
+        {"stop": 0},
+        {"stop": 4, "step": -1},
+        {"stop": 4, "step": 0},
+        {"stop": 2, "extra": 1},
+        {"stop": "10"},
+    ],
+)
+def test_strict_ranges(bounds):
+    with pytest.raises(SweepProtocolError):
+        plan_sweep(
+            {"mode": "grid", "sweep_id": "range", "grid": {"seed": {"range": bounds}}}
+        )
+
+
+def test_cardinality_guard_before_allocation():
+    with pytest.raises(SweepProtocolError, match="exceeds max_generated_trials"):
+        plan_sweep(
+            {
+                "mode": "grid",
+                "sweep_id": "large",
+                "grid": {
+                    "a": {"range": {"stop": 10**24}},
+                    "b": {"range": {"stop": 10**24}},
+                },
+            }
+        )
+
+
+def test_ranges_equivalent_to_explicit_lists(tmp_path):
+    from loom.pipeline.sweep import plan_sweep_from_file
+
+    def make(seeds):
+        return plan_sweep(
+            {
+                "mode": "grid",
+                "sweep_id": "mixed",
+                "grid": {"seed": seeds, "axis": ["001", None, {"x": True}]},
+            }
+        )
+
+    declared = {"range": {"start": 9, "stop": 0, "step": -2}}
+    compact = make(declared)
+    assert compact.trials == make([9, 7, 5, 3, 1]).trials
+    paths = write_sweep_plan(compact, tmp_path)
+    assert plan_sweep_from_file(paths.authored_spec_path).trials == compact.trials
+    assert compact.authored_spec["grid"] == {
+        "seed": declared,
+        "axis": ("001", None, {"x": True}),
+    }

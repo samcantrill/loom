@@ -16,8 +16,11 @@ from tests.integration.queue.test_service_lifetime import _selection
 pytestmark = pytest.mark.e2e
 
 
-def test_sweep_cli_plan_run_status_collect_native_workflow(tmp_path: Path) -> None:
-    spec = _write_spec(tmp_path)
+@pytest.mark.parametrize("version", [1, 2])
+def test_sweep_cli_plan_run_status_collect_native_workflow(
+    tmp_path: Path, version: int
+) -> None:
+    spec = _write_spec(tmp_path, version)
     selection = _selection(tmp_path)
     config = "pipeline.yaml"
     sweep_dir = tmp_path / "sweep"
@@ -109,12 +112,12 @@ def test_sweep_cli_plan_run_status_collect_native_workflow(tmp_path: Path) -> No
     assert collection["trials"][0]["extraction_result"]["status"] == "unsupported"
 
 
-def _write_spec(tmp_path: Path) -> Path:
+def _write_spec(tmp_path: Path, version: int) -> Path:
     spec = tmp_path / "sweep.json"
     spec.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": version,
                 "mode": "manual",
                 "sweep_id": "e2e-sweep",
                 "run_uri_root": path_to_run_uri(tmp_path / "runs"),
