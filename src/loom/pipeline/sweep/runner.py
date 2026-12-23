@@ -297,11 +297,10 @@ def _write_sweep_plan(
             if authored_spec_payload is not None
             else plan.authored_spec
         )
-        if plan.sweep_manifest.schema_version == 2:
-            # Preserve placement even when the caller supplied run_uri_root
-            # separately from the spec. Execution uses the normalized order.
+        if authored_spec_payload is None and plan.sweep_manifest.schema_version == 2:
+            # Persist effective placement in normalized specs. Explicitly requested
+            # source copies retain the author's exact fields and mapping order.
             payload = {
-                **payload,
                 **plan.authored_spec,
                 "run_uri_root": plan.sweep_manifest.metadata["run_uri_root"],
             }
