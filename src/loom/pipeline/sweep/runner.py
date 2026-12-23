@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import fcntl
+from hashlib import sha256
 from contextlib import contextmanager
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -159,6 +160,7 @@ def plan_sweep(
     trials = _canonical_trial_records(
         sweep_id=parsed_spec.sweep_id,
         proposals=proposals,
+        qualified=parsed_spec.schema_version >= 2,
         run_uri_root=root,
         provider=provider.identity,
     )
@@ -373,6 +375,11 @@ def build_trial_id(index: int) -> str:
     return f"trial-{index + 1:04d}"
 
 
+def _physical_run_name(sweep_id: str, trial_id: str) -> str:
+    """One protected path segment, independent of the worker assignment."""
+    return f"s-{sha256(sweep_id.encode()).hexdigest()}-{trial_id}"
+
+
 def build_trial_run_uri(run_uri_root: str, trial_id: str) -> str:
     """Map a sweep-local trial ID under an explicit run URI root."""
 
@@ -396,6 +403,7 @@ def _canonical_trial_records(
     *,
     sweep_id: str,
     proposals: tuple[TrialProposal, ...],
+    qualified: bool,
     run_uri_root: str,
     provider: SweepProviderIdentity,
 ) -> tuple[SweepTrialRecord, ...]:
@@ -412,13 +420,18 @@ def _canonical_trial_records(
                 trial_override_expressions(proposal.overrides)
             ),
         }
+        if metadata.keys() & proposal.metadata.keys():
+            raise SweepProtocolError(
+                "Provider and override expressions are reserved trial metadata"
+            )
         metadata.update(dict(proposal.metadata))
+        run_name = _physical_run_name(sweep_id, trial_id) if qualified else trial_id
         records.append(
             SweepTrialRecord(
                 trial_id=trial_id,
                 trial_index=index,
                 sweep_id=sweep_id,
-                run_uri=build_trial_run_uri(run_uri_root, trial_id),
+                run_uri=build_trial_run_uri(run_uri_root, run_name),
                 provider_trial_id=proposal.provider_trial_id,
                 proposal_overrides=dict(proposal.overrides),
                 metadata=metadata,
@@ -513,7 +526,10 @@ def _write_plain_json(path: Path, payload: Mapping[str, object]) -> None:
     if not isinstance(plain, dict):
         raise SweepProtocolError("authored sweep spec payload must be a mapping")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json_dumps_pretty(cast(dict[str, object], plain)), encoding="utf-8")
+    path.write_text(
+        json_dumps_pretty(cast(dict[str, object], plain), sort_keys=False),
+        encoding="utf-8",
+    )
 
 
 def _diagnostic(

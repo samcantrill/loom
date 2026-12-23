@@ -18,7 +18,7 @@ from loom.serialization import (
 
 from .errors import SweepProtocolError
 
-SWEEP_SPEC_SCHEMA_VERSION = 1
+SWEEP_SPEC_SCHEMA_VERSION = 2
 DEFAULT_MAX_GENERATED_TRIALS = 100
 
 
@@ -65,7 +65,7 @@ def _optional_text(value: object, field_name: str) -> str | None:
 def _schema_version(value: object) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise SweepProtocolError("schema_version must be an integer")
-    if value != SWEEP_SPEC_SCHEMA_VERSION:
+    if value not in (1, SWEEP_SPEC_SCHEMA_VERSION):
         raise SweepProtocolError(f"unsupported sweep spec schema_version {value}")
     return value
 
@@ -104,6 +104,20 @@ def _axis_values(value: object, field_name: str) -> tuple[PlainData, ...]:
     if not isinstance(normalized, list):
         raise SweepProtocolError(f"{field_name} must be a sequence")
     return tuple(normalized)
+
+
+def _ordered[T](items: Mapping[str, T], spec: Mapping, key: str) -> Mapping[str, T]:
+    if key not in spec:
+        return items
+    order = spec[key]
+    if (
+        not isinstance(order, (list, tuple))
+        or any(not isinstance(name, str) for name in order)
+        or len(order) != len(items)
+        or set(order) != set(items)
+    ):
+        raise SweepProtocolError(f"{key} must name each path exactly once")
+    return {name: items[name] for name in order}
 
 
 def _grid_axes(value: object) -> Mapping[str, Sequence[PlainData]]:
@@ -147,8 +161,11 @@ def _validate_override_paths(overrides: Mapping[str, PlainData]) -> None:
     for path in overrides:
         _non_empty_text(path, "override path")
         normalized_path = path[1:] if path.startswith("+") else path
-        if not normalized_path or any(
-            not segment for segment in normalized_path.split(".")
+        if (
+            "=" in path
+            or path.strip() != path
+            or not normalized_path
+            or any(not segment for segment in normalized_path.split("."))
         ):
             raise SweepProtocolError(f"invalid override path {path!r}")
 
@@ -192,7 +209,7 @@ class ManualTrialSpec:
             raise SweepProtocolError("ManualTrialSpec payload must be a mapping")
         _reject_unknown(
             data,
-            {"name", "provider_trial_id", "overrides", "metadata"},
+            {"name", "provider_trial_id", "overrides", "metadata", "override_order"},
             object_name="ManualTrialSpec",
         )
         return cls(
@@ -200,7 +217,11 @@ class ManualTrialSpec:
             provider_trial_id=_optional_text(
                 data.get("provider_trial_id"), "provider_trial_id"
             ),
-            overrides=_plain_mapping(_required(data, "overrides"), "overrides"),
+            overrides=_ordered(
+                _plain_mapping(_required(data, "overrides"), "overrides"),
+                data,
+                "override_order",
+            ),
             metadata=_plain_mapping(data.get("metadata", {}), "metadata"),
         )
 
@@ -247,6 +268,7 @@ class GridSweepSpec:
             "run_uri_root": self.run_uri_root,
             "max_generated_trials": self.max_generated_trials,
             "grid": thaw_plain_data(self.grid, path="grid"),
+            **({"axis_order": list(self.grid)} if self.schema_version >= 2 else {}),
             "metadata": thaw_plain_data(self.metadata, path="metadata"),
         }
 
@@ -264,6 +286,7 @@ class GridSweepSpec:
                 "run_uri_root",
                 "max_generated_trials",
                 "grid",
+                "axis_order",
                 "metadata",
             },
             object_name="GridSweepSpec",
@@ -280,7 +303,7 @@ class GridSweepSpec:
                 data.get("max_generated_trials", DEFAULT_MAX_GENERATED_TRIALS),
                 "max_generated_trials",
             ),
-            grid=_grid_axes(_required(data, "grid")),
+            grid=_ordered(_grid_axes(_required(data, "grid")), data, "axis_order"),
             metadata=_plain_mapping(data.get("metadata", {}), "metadata"),
         )
 
@@ -326,7 +349,12 @@ class ManualSweepSpec:
             "sweep_name": self.sweep_name,
             "run_uri_root": self.run_uri_root,
             "max_generated_trials": self.max_generated_trials,
-            "trials": [trial.to_dict() for trial in self.trials],
+            "trials": [
+                {**trial.to_dict(), "override_order": list(trial.overrides)}
+                if self.schema_version >= 2
+                else trial.to_dict()
+                for trial in self.trials
+            ],
             "metadata": thaw_plain_data(self.metadata, path="metadata"),
         }
 

@@ -21,7 +21,7 @@ from .manifest import SWEEP_MANIFEST_FILE_NAME, read_sweep_manifest
 from .runner import (
     _sweep_lock,
     check_existing_sweep_plan,
-    trial_override_expressions,
+    _physical_run_name,
     write_sweep_plan,
 )
 from .status import SweepStatusSummary, build_sweep_status
@@ -69,6 +69,9 @@ def _retain_trial(
 
     if trial.run_uri is None:
         raise SweepProtocolError("native sweep requires a planned trial run_uri")
+    run_name = trial.run_uri.rsplit("/", 1)[-1]
+    if run_name not in (trial.trial_id, _physical_run_name(trial.sweep_id, trial.trial_id)):
+        raise SweepProtocolError("Unexpected planned sweep target")
     options = cast(
         dict[str, PlainData],
         thaw_plain_data(request_template.preparation.run_options),
@@ -78,9 +81,9 @@ def _retain_trial(
     options["run_uri"] = trial.run_uri
     preparation = replace(
         request_template.preparation,
-        run_name=trial.trial_id,
+        run_name=run_name,
         overrides=request_template.preparation.overrides
-        + trial_override_expressions(trial.proposal_overrides),
+        + trial._expressions(),
         run_options=options,
     )
     old = runs.get(trial.trial_id)
@@ -190,7 +193,7 @@ def run_sweep(
 
     The exact-mode native template selects importable project config, overlays,
     sparse run options and source/profile. Trial overrides follow base overrides. Each planned
-    run URI must match the deployment's protected run root plus its trial ID;
+    run URI must match the deployment's protected run root plus its planned run name;
     conflicting placement fails at native preparation without relocating outputs.
     Exact requests and IDs are persisted in sweep-manifest metadata before send.
     Timeout detaches observation; KeyboardInterrupt stops selecting further trials.

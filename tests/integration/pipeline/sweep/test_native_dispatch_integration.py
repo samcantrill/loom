@@ -132,7 +132,7 @@ def test_cli_observation_skips_unaccepted_request_and_recovers_later_acceptance(
     accepted = []
 
     def lose_response(request, **kwargs):
-        if request.preparation.run_name == "trial-0001":
+        if request.preparation.run_name.endswith("-trial-0001"):
             raise ConnectionError("connection lost before acceptance")
         result = native_run(request, **{**kwargs, "wait": True})
         assert result.observation.admission is not None
@@ -297,7 +297,7 @@ def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypat
     status_entered, allow_status = Event(), Event()
 
     def start(available, request, **kwargs):
-        trial = request.preparation.run_name
+        trial = request.preparation.run_name.split("-", 2)[2]
         if trial == "trial-0001":
             native_call = available.client._native_call
 
@@ -398,3 +398,25 @@ def test_window_recovers_interrupted_send_and_preserves_unsent_trials(tmp_path, 
                               (request["preparation"]["operation_id"],)).fetchone() == (1,)
             assert db.execute("SELECT COUNT(*) FROM managed_admissions WHERE queue_item_id=?",
                               (request["queue_item_id"],)).fetchone() == (1,)
+
+
+def test_separate_sweeps_share_one_deployment_and_recover_admissions(tmp_path):
+    selection = _selection(tmp_path)
+    admissions = {}
+    for name in ("first", "second", "first"):
+        plan = plan_sweep({
+            "mode": "grid",
+            "sweep_id": name,
+            "run_uri_root": (tmp_path / "runs").as_uri(),
+            "grid": {"pipeline.name": [name]},
+        })
+        result = run_sweep(
+            plan,
+            request_template=RunRequest(_request(), "template"),
+            deployment=selection,
+            sweep_dir=tmp_path / name,
+        )
+        assert result.succeeded_count == 1
+        admission = result.trials[0].metadata["admission_id"]
+        assert admissions.setdefault(name, admission) == admission
+    assert len(set(admissions.values())) == 2

@@ -90,6 +90,7 @@ def test_build_sweep_status_uses_native_admission_and_coordination_when_run_stat
 def _plan():
     return plan_sweep(
         ManualSweepSpec(
+            schema_version=1,
             sweep_id="status",
             run_uri_root="file:///tmp/status",
             trials=(

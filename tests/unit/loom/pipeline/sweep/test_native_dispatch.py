@@ -79,7 +79,7 @@ def test_persist_before_lost_response_and_replay_preserves_intent(
 
     def run(request, **kwargs):
         manifest = json.loads((tmp_path / "sweep.json").read_text())
-        record = manifest["metadata"]["native_runs"][request.preparation.run_name]
+        record = manifest["metadata"]["native_runs"][request.preparation.run_name.split("-", 2)[2]]
         assert record["request"] == request.to_dict()
         sent.append(request)
         if len(sent) == 1:
@@ -271,7 +271,7 @@ def test_explicit_controls_retain_native_references_without_implicit_retry(
     request = retry_sweep_trial(
         tmp_path, "trial-0001", client=client, retry_failed_revision=7
     )
-    assert request.run_uri == "file:///runs/trial-0001"
+    assert request.run_uri == _plan().trials[0].run_uri
     control = cancel_sweep_trial(tmp_path, "trial-0001", client=client)
     records = _records(tmp_path)
     assert records["trial-0001"]["cancellation_operation_id"] == control.operation_id
@@ -354,7 +354,7 @@ def test_definite_submission_failure_is_failed_and_later_trials_continue(
     from loom.queue.errors import QueueConfigError
 
     def run(request, **kwargs):
-        if request.preparation.run_name == "trial-0001":
+        if request.preparation.run_name.endswith("-trial-0001"):
             raise QueueConfigError("selected config is outside source closure")
         return _outcome(request)
 
@@ -614,7 +614,7 @@ def test_two_waiting_callers_count_the_same_uncertain_slot(tmp_path, monkeypatch
                                admission=SimpleNamespace(state=state))
 
     def start(available, request, **kwargs):
-        trial_id = request.preparation.run_name
+        trial_id = request.preparation.run_name.split("-", 2)[2]
         prior = ids.setdefault(trial_id, request)
         assert prior == request
         if trial_id == "trial-0001" and not deliver_a.is_set():
@@ -623,7 +623,7 @@ def test_two_waiting_callers_count_the_same_uncertain_slot(tmp_path, monkeypatch
 
     def read(op, connection, **kwargs):
         request = next(item for item in ids.values() if item.preparation.operation_id == op)
-        if request.preparation.run_name == "trial-0002" and not pending_b.is_set():
+        if request.preparation.run_name.endswith("-trial-0002") and not pending_b.is_set():
             reached_b.wait(timeout=5)
             assert pending_b.wait(5)
         yield observation(request, "SUCCEEDED")
@@ -694,7 +694,7 @@ def test_wider_window_detaches_with_an_active_read_and_resumes_same_trials(tmp_p
         def read(op, connection, **kwargs):
             nonlocal original_read
             request = requests[op]
-            if request.preparation.run_name == "trial-0001" and attachment_id == op:
+            if request.preparation.run_name.endswith("-trial-0001") and attachment_id == op:
                 original_read = True
                 entered.set()
                 assert allow.wait(6)

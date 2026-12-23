@@ -95,6 +95,7 @@ def test_collect_sweep_results_turns_malformed_artifacts_into_diagnostics() -> N
 def _plan():
     return plan_sweep(
         ManualSweepSpec(
+            schema_version=1,
             sweep_id="collect",
             run_uri_root="file:///tmp/collect",
             trials=(

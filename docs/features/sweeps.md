@@ -12,7 +12,7 @@ A manual specification preserves authored trial order:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "mode": "manual",
   "sweep_id": "comparison",
   "run_uri_root": "file:///absolute/protected/runs",
@@ -30,6 +30,20 @@ order; the rightmost axis varies fastest. Canonical trial IDs are `trial-0001`,
 Provider trial IDs, override expressions and trial metadata remain in the plan;
 no metric ranking or automatic scientific selection is performed.
 
+New specifications default to version 2. A sweep ID identifies one execution
+in a protected run store. Use a fresh ID for an independent experiment and
+`sweep_name` for a reusable description. The generated spec includes
+`axis_order` for grids and `override_order` for each manual trial. Loom checks
+the ordered overrides against the proposal before execution. Use the same
+order for overrides of a parent and its child.
+
+Logical IDs stay local to a sweep. Physical run names in version 2 use
+`s-<SHA-256 of the UTF-8 sweep ID>-<trial ID>` beneath the protected
+root. Version 1 preserves the recorded bare trial names for replay. Give
+legacy sweeps separate roots. For a version 1 spec previously sorted on
+write, use the original authored ordering and verify against both
+manifests before replay.
+
 ## Run and inspect
 
 ```sh
@@ -45,7 +59,7 @@ source, whose closure must include them. Preparation uses the exact selected
 source and preparation profile, including an explicitly configured local policy;
 portable preparation remains the default. Stages must be importable project
 objects and parameters must be serializable. Each planned trial URI must equal
-the selected protected run-store root plus its trial ID. Conflicting roots fail
+the selected protected run-store root plus its planned run name. Conflicting roots fail
 preparation; the adapter never silently relocates existing experiments.
 
 The run CLI supports ordered `--overlay` and `--set` inputs, then applies the
