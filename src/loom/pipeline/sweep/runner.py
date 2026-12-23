@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import fcntl
 import sys
+import os
 from hashlib import sha256
 from contextlib import contextmanager
 from collections.abc import Mapping
@@ -23,6 +24,7 @@ from loom.serialization import (
     stable_json_dumps,
 )
 
+from . import _state
 from .errors import (
     SweepManifestCompatibilityDiagnostic,
     SweepManifestError,
@@ -174,11 +176,14 @@ def plan_sweep(
     manifest_metadata: dict[str, PlainData] = {
         "mode": parsed_spec.mode.value,
         "run_uri_root": root,
-        "plan_fingerprint": _plan_fingerprint(trials),
+        "plan_fingerprint": _plan_fingerprint(
+            trials, legacy=parsed_spec.schema_version == 1
+        ),
     }
     if parsed_spec.metadata:
         manifest_metadata["spec_metadata"] = dict(parsed_spec.metadata)
     sweep_manifest = SweepManifest(
+        schema_version=parsed_spec.schema_version,
         sweep_id=parsed_spec.sweep_id,
         sweep_name=parsed_spec.sweep_name,
         provider=provider.identity,
@@ -255,6 +260,10 @@ def _write_sweep_plan(
     """Write generated manifests and a copied/normalized authored spec payload."""
 
     root = Path(sweep_dir)
+    # A killed writer may leave a hot rollback journal. A read-only connection
+    # cannot recover it. Only the dispatch/write path is allowed to do so.
+    if (root / (_state.FILE + "-journal")).exists() and (root / _state.FILE).is_file():
+        _state.recover(root, plan.sweep_manifest)
     compatibility = check_existing_sweep_plan(root, expected_plan=plan)
     if compatibility.diagnostics:
         codes = ", ".join(diagnostic.code for diagnostic in compatibility.diagnostics)
@@ -264,15 +273,53 @@ def _write_sweep_plan(
     trials_manifest_path = root / TRIALS_MANIFEST_FILE_NAME
     authored_spec_path = root / authored_spec_name
 
+    if (
+        Path(authored_spec_name).name != authored_spec_name
+        or authored_spec_name
+        in {
+            "",
+            ".",
+            "..",
+            SWEEP_MANIFEST_FILE_NAME,
+            TRIALS_MANIFEST_FILE_NAME,
+            _state.FILE,
+            ".sweep.lock",
+            ".sweep-header",
+        }
+        or authored_spec_name.startswith(_state.FILE + "-")
+    ):
+        raise SweepManifestError("Invalid authored sweep spec filename")
     if compatibility.sweep_manifest is None:
-        write_sweep_manifest(plan.sweep_manifest, sweep_manifest_path)
-    write_trials_manifest(plan.trials_manifest, trials_manifest_path)
-    payload = (
-        authored_spec_payload
-        if authored_spec_payload is not None
-        else plan.authored_spec
-    )
-    _write_plain_json(authored_spec_path, payload)
+        if plan.sweep_manifest.schema_version == 2:
+            _state.initialize(root, plan.sweep_manifest, plan.trials)
+        payload = (
+            authored_spec_payload
+            if authored_spec_payload is not None
+            else plan.authored_spec
+        )
+        if plan.sweep_manifest.schema_version == 2:
+            # Preserve placement even when the caller supplied run_uri_root
+            # separately from the spec. Execution uses the normalized order.
+            payload = {
+                **payload,
+                **plan.authored_spec,
+                "run_uri_root": plan.sweep_manifest.metadata["run_uri_root"],
+            }
+        _write_plain_json(authored_spec_path, payload)
+        write_trials_manifest(plan.trials_manifest, trials_manifest_path)
+        # Publish the header last. An interrupted initialization is incomplete,
+        # never an empty sweep that can be dispatched again.
+        temporary = root / ".sweep-header"
+        write_sweep_manifest(plan.sweep_manifest, temporary)
+        for path in (temporary, trials_manifest_path, authored_spec_path):
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+        os.replace(temporary, sweep_manifest_path)
+        directory = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     return SweepPlanPaths(
         sweep_manifest_path=sweep_manifest_path,
@@ -298,6 +345,21 @@ def check_existing_sweep_plan(
     sweep_path = root / SWEEP_MANIFEST_FILE_NAME
     trials_path = root / TRIALS_MANIFEST_FILE_NAME
     if not sweep_path.exists() and not trials_path.exists():
+        if (root / _state.FILE).exists() or (
+            root / AUTHORED_SWEEP_SPEC_FILE_NAME
+        ).exists():
+            return SweepPlanCompatibilityResult(
+                None,
+                None,
+                (
+                    _diagnostic(
+                        root,
+                        _state.FILE,
+                        "missing_plan",
+                        "Existing sweep evidence without a complete plan",
+                    ),
+                ),
+            )
         return SweepPlanCompatibilityResult(None, None, ())
 
     diagnostics: list[SweepManifestCompatibilityDiagnostic] = []
@@ -359,6 +421,25 @@ def check_existing_sweep_plan(
                 ),
             )
         diagnostics.extend(trials_diagnostics)
+
+    if sweep_manifest is not None and trials_manifest is not None and not diagnostics:
+        try:
+            if sweep_manifest.schema_version == 2:
+                if sweep_manifest.metadata.get("plan_fingerprint") != _plan_fingerprint(
+                    trials_manifest.trials
+                ):
+                    raise SweepManifestError(
+                        "Trial data differs from the recorded plan"
+                    )
+                sweep_manifest = _state.snapshot(root, sweep_manifest)
+            elif (root / _state.FILE).exists():
+                raise SweepManifestError(
+                    "Legacy manifest conflicts with retained SQLite state"
+                )
+        except SweepManifestError as exc:
+            diagnostics.append(
+                _diagnostic(root, _state.FILE, "inconsistent_sweep_state", str(exc))
+            )
 
     if expected_plan is not None and not diagnostics:
         diagnostics.extend(
@@ -497,8 +578,16 @@ def _plan_match_diagnostics(
     return tuple(diagnostics)
 
 
-def _plan_fingerprint(trials: tuple[SweepTrialRecord, ...]) -> str:
-    return stable_json_dumps([trial.to_dict() for trial in trials])
+def _plan_fingerprint(
+    trials: tuple[SweepTrialRecord, ...], *, legacy: bool = False
+) -> str:
+    if legacy:
+        return stable_json_dumps([trial.to_dict() for trial in trials])
+    digest = sha256()
+    for trial in trials:
+        digest.update(stable_json_dumps(trial.to_dict()).encode())
+        digest.update(b"\n")
+    return "sha256-v1:" + digest.hexdigest()
 
 
 def _enforce_trial_guard(count: int, limit: int | None) -> None:

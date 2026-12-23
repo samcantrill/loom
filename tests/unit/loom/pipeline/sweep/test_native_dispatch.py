@@ -1,7 +1,7 @@
 """Request-before-send persistence, exact replay and observer-only controls."""
 
 from dataclasses import replace
-import json
+from loom.serialization import thaw_plain_data
 from typing import Any, cast
 from types import SimpleNamespace
 
@@ -78,9 +78,8 @@ def test_persist_before_lost_response_and_replay_preserves_intent(
     sent = []
 
     def run(request, **kwargs):
-        manifest = json.loads((tmp_path / "sweep.json").read_text())
-        record = manifest["metadata"]["native_runs"][request.preparation.run_name.split("-", 2)[2]]
-        assert record["request"] == request.to_dict()
+        record = _records(tmp_path)[request.preparation.run_name.split("-", 2)[2]]
+        assert thaw_plain_data(record["request"]) == request.to_dict()
         sent.append(request)
         if len(sent) == 1:
             raise ConnectionError("accepted response lost")
@@ -434,11 +433,8 @@ def test_observe_interruption_before_send_leaves_saved_intent_untouched(
     from tests.unit.loom.test_coordinator import _peer
 
     def interrupt(request, **kwargs):
-        saved = json.loads((tmp_path / "sweep.json").read_text())
-        assert (
-            saved["metadata"]["native_runs"]["trial-0001"]["request"]
-            == request.to_dict()
-        )
+        saved = _records(tmp_path)
+        assert thaw_plain_data(saved["trial-0001"]["request"]) == request.to_dict()
         raise KeyboardInterrupt
 
     monkeypatch.setattr(loom, "run", interrupt)

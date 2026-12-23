@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from loom.serialization import thaw_plain_data
 
+from . import _state
 from .dispatch import (
+    _update_legacy,
     _accepted,
     _observed_owner,
     _occupies_slot,
@@ -92,13 +94,16 @@ def run_waiting_window(
     active: dict[str, _Trial] = {}
     cleaning: dict[str, tuple[_Trial, RunObservation, float]] = {}
     trials = {trial.trial_id: trial for trial in plan.trials}
-    records = read_sweep_manifest(root / SWEEP_MANIFEST_FILE_NAME).metadata.get(
-        "native_runs", {}
-    )
+    manifest = read_sweep_manifest(root / SWEEP_MANIFEST_FILE_NAME)
+    records = manifest.metadata.get("native_runs", {})
     # Validate even completed rows on resume; a changed template must never be
     # silently combined with already selected trials.
     for trial_id, record in cast(dict[str, Any], thaw_plain_data(records)).items():
         _retain_trial({trial_id: record}, trials[trial_id], template, deployment)
+
+    def retain(runs, trial_id):
+        request = _reserve_trial(runs, trials[trial_id], template, deployment)
+        return trial_id, request, runs[trial_id]
 
     def reserve(runs):
         outstanding = {key for key, row in runs.items() if _occupies_slot(row)}
@@ -129,8 +134,7 @@ def run_waiting_window(
             )
         if trial_id is None:
             return None
-        request = _reserve_trial(runs, trials[trial_id], template, deployment)
-        return trial_id, request, runs[trial_id]
+        return retain(runs, trial_id)
 
     def expired():
         return deadline is not None and monotonic() >= deadline
@@ -162,7 +166,7 @@ def run_waiting_window(
                     )
                 runs[trial_id]["coordinator_id"] = available.connection_id
 
-            _update_state(root, bind)
+            _update_state(root, trial_id, bind)
             if not _accepted(record):
                 observed = _start_exact(
                     available,
@@ -176,6 +180,7 @@ def run_waiting_window(
                 last = observed.to_dict()
                 _update_state(
                     root,
+                    trial_id,
                     lambda runs: _record_observation(
                         runs[trial_id], last, outcome.cleanup
                     ),
@@ -191,17 +196,25 @@ def run_waiting_window(
         observed = None
         try:
             for observed in trial.available.client._run_observation_steps(
-                trial.request.preparation.operation_id, trial.available.description, deadline=deadline,
+                trial.request.preparation.operation_id,
+                trial.available.description,
+                deadline=deadline,
             ):
                 pass
         except CoordinatorClientError as exc:
-            if exc.code not in {"unavailable", "deadline_exceeded"} or expired() or detached.is_set():
+            if (
+                exc.code not in {"unavailable", "deadline_exceeded"}
+                or expired()
+                or detached.is_set()
+            ):
                 raise
             previous = trial.available
             trial.release(deadline)
             trial.available = ensure_available(
-                selection, attachment_id="observe-" + uuid4().hex,
-                expected_coordinator_id=previous.connection_id, deadline=deadline,
+                selection,
+                attachment_id="observe-" + uuid4().hex,
+                expected_coordinator_id=previous.connection_id,
+                deadline=deadline,
             )
             trial.attachment_released = False
             previous.client.close()
@@ -223,14 +236,22 @@ def run_waiting_window(
         finally:
             trial.available.client.close()
 
-    readers = ThreadPoolExecutor(max_workers=min(limit, 8), thread_name_prefix="sweep-read")
-    cleaners = ThreadPoolExecutor(max_workers=min(limit, 2), thread_name_prefix="sweep-cleanup")
+    readers = ThreadPoolExecutor(
+        max_workers=min(limit, 8), thread_name_prefix="sweep-read"
+    )
+    cleaners = ThreadPoolExecutor(
+        max_workers=min(limit, 2), thread_name_prefix="sweep-cleanup"
+    )
     reads: dict[str, Future[RunObservation | None]] = {}
     cleanup_steps: dict[str, Future] = {}
     try:
         while not expired():
             while len(active) < limit and not expired():
-                reservation = _update_state(root, reserve, skip_none=True)
+                reservation = (
+                    _state.update(root, manifest, (limit, tried), retain)
+                    if manifest.schema_version == 2
+                    else _update_legacy(root, reserve, skip_none=True)
+                )
                 if reservation is None:
                     break
                 trial_id, request, record = reservation
@@ -240,6 +261,7 @@ def run_waiting_window(
                 except (OSError, QueueError) as error:
                     _update_state(
                         root,
+                        trial_id,
                         lambda runs, exc=error: _record_failure(runs[trial_id], exc),
                     )
             if active and not observing:
@@ -272,15 +294,31 @@ def run_waiting_window(
                     continue
                 row = cast(dict[str, Any], observed.to_dict())
                 if row != trial.last:
-                    _update_state(root, lambda runs: _record_observation(runs[trial_id], row))
+                    _update_state(
+                        root,
+                        trial_id,
+                        lambda runs: _record_observation(runs[trial_id], row),
+                    )
                     trial.last = row
                 if (row.get("admission") or {}).get("state") == "BLOCKED":
-                    outcome = _run_outcome(trial.available, observed, wait=False, deadline=deadline)
-                    _update_state(root, lambda runs: _record_observation(runs[trial_id], row, outcome.cleanup))
+                    outcome = _run_outcome(
+                        trial.available, observed, wait=False, deadline=deadline
+                    )
+                    _update_state(
+                        root,
+                        trial_id,
+                        lambda runs: _record_observation(
+                            runs[trial_id], row, outcome.cleanup
+                        ),
+                    )
                     return
                 if _terminal(row):
                     end = monotonic() + selection.startup_seconds
-                    cleaning[trial_id] = trial, observed, min(end, deadline) if deadline is not None else end
+                    cleaning[trial_id] = (
+                        trial,
+                        observed,
+                        min(end, deadline) if deadline is not None else end,
+                    )
                     del active[trial_id]
                     completed = True
             # A newly free slot goes to the next trial before terminal cleanup.
@@ -288,7 +326,9 @@ def run_waiting_window(
                 continue
             for trial_id, (finished, observed, end) in tuple(cleaning.items()):
                 if trial_id not in cleanup_steps:
-                    cleanup_steps[trial_id] = cleaners.submit(cleanup_step, finished, observed, end)
+                    cleanup_steps[trial_id] = cleaners.submit(
+                        cleanup_step, finished, observed, end
+                    )
                 if not cleanup_steps[trial_id].done():
                     continue
                 cleanup = cleanup_steps.pop(trial_id).result()
@@ -296,6 +336,7 @@ def run_waiting_window(
                     outcome = _role_outcome(finished.available, observed, cleanup)
                     _update_state(
                         root,
+                        trial_id,
                         lambda runs: _record_observation(
                             runs[trial_id], finished.last, outcome.cleanup
                         ),

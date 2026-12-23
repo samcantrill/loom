@@ -24,7 +24,7 @@ from .errors import (
 from .providers import SweepProviderIdentity
 from .trials import SweepTrialRecord
 
-SWEEP_MANIFEST_SCHEMA_VERSION = 1
+SWEEP_MANIFEST_SCHEMA_VERSION = 2
 TRIALS_MANIFEST_SCHEMA_VERSION = 1
 SWEEP_MANIFEST_FILE_NAME = "sweep.json"
 TRIALS_MANIFEST_FILE_NAME = "trials.json"
@@ -107,11 +107,13 @@ class SweepManifest:
     metadata: Mapping[str, PlainData] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        require_schema_version(
-            self.schema_version,
-            current=SWEEP_MANIFEST_SCHEMA_VERSION,
-            error_type=SweepManifestError,
-        )
+        if _schema_version(self.schema_version, object_name="SweepManifest") not in (
+            1,
+            SWEEP_MANIFEST_SCHEMA_VERSION,
+        ):
+            raise SweepManifestError(
+                f"unsupported SweepManifest schema_version {self.schema_version}"
+            )
         object.__setattr__(self, "sweep_id", _non_empty_text(self.sweep_id, "sweep_id"))
         object.__setattr__(
             self, "created_at", _non_empty_text(self.created_at, "created_at")
@@ -164,7 +166,7 @@ class SweepManifest:
         schema = _schema_version(
             _required(data, "schema_version"), object_name="SweepManifest"
         )
-        if schema != SWEEP_MANIFEST_SCHEMA_VERSION:
+        if schema not in (1, SWEEP_MANIFEST_SCHEMA_VERSION):
             raise SweepManifestError(
                 f"unsupported SweepManifest schema_version {schema}"
             )
@@ -356,7 +358,7 @@ def _check_schema_version(
                 sweep_id=sweep_id,
             ),
         )
-    if version != expected:
+    if version not in (1, expected):
         return version, (
             _compatibility_detail(
                 sweep_dir,
@@ -460,6 +462,12 @@ def check_trials_manifest_payload(
 
 
 def read_sweep_manifest(path: str | Path) -> SweepManifest:
+    from ._state import snapshot
+
+    return snapshot(Path(path).parent, _read_header(path))
+
+
+def _read_header(path: str | Path) -> SweepManifest:
     payload = _read_json_payload(path)
     manifest, diagnostics = check_sweep_manifest_payload(
         payload, sweep_dir=str(Path(path).parent)
@@ -488,6 +496,10 @@ def read_trials_manifest(
 
 
 def write_sweep_manifest(manifest: SweepManifest, path: str | Path) -> None:
+    if manifest.schema_version == 2 and "native_runs" in manifest.metadata:
+        raise SweepManifestError(
+            "A projected dispatch history cannot replace the plan header"
+        )
     _write_json_payload(path, manifest.to_dict())
 
 

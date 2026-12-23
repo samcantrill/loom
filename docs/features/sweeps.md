@@ -123,8 +123,24 @@ before sweep state is written or work is sent because they derive their target
 instead of using the sweep's planned trial URI. Their retry policy is never
 silently replaced. Template operation, admission and run-name identifiers are
 replaced per trial.
-The exact resulting native request is stored under the existing sweep manifest's
-`metadata.native_runs` before transmission, with the deployment reference.
+The exact native request and deployment reference are committed before transmission.
+New v2 plans use `dispatch.sqlite` alongside immutable `sweep.json` and `trials.json`.
+SQLite updates one trial at a time and indexes outstanding slots. The coordinator
+remains authoritative for execution. `read_sweep_plan` and `read_sweep_manifest`
+project these records into `metadata.native_runs` for existing consumers.
+V1 plans retain inline JSON and their original run names.
+
+Use a local filesystem supporting durable SQLite transactions and file locks for
+the sweep directory. Keep the directory together and stop writers before copying.
+Missing, mismatched or damaged state blocks dispatch. Restore the full directory
+and reconcile with the coordinator before resuming. A fresh directory loses the
+retained operation IDs. Scientific artifact storage can be remote.
+
+`run_sweep(..., stop_on_failure=True)` stops issuing work after an unsuccessful
+trial. This requires `wait=True` and `max_in_flight=1`. The default continues
+independent trials. Run `uv run python -m tools.benchmark_sweep 32 64 128` from
+a development checkout to compare persistence with immediate simulated replies.
+The reported size is the final footprint, excluding transient journals.
 Responses retain operation/admission references and separate cleanup evidence.
 Replaying the same sweep reuses the exact IDs even if the acceptance response
 was lost. Changed invocation intent conflicts; a failed admission is observed

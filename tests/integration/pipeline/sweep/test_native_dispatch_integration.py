@@ -48,9 +48,7 @@ def test_native_trials_continue_with_preserved_outcomes(
     )
     assert [trial.outcome.value for trial in result.trials] == [expected, "succeeded"]
     assert result.status.value == ("failed" if expected == "failed" else "succeeded")
-    retained = json.loads((tmp_path / "sweep" / "sweep.json").read_text())["metadata"][
-        "native_runs"
-    ]
+    retained = _records(tmp_path / "sweep")
     assert all(r["observation"]["admission"]["admission_id"] for r in retained.values())
     assert all(
         r["cleanup"]["coordinator"]["state"] == "stopped" for r in retained.values()
@@ -262,7 +260,7 @@ def _records(root) -> dict[str, Any]:
 
     manifest = read_sweep_plan(root).sweep_manifest
     assert manifest is not None
-    return cast(dict[str, Any], manifest.metadata["native_runs"])
+    return cast(dict[str, Any], manifest.metadata.get("native_runs", {}))
 
 
 def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypatch):
@@ -330,7 +328,7 @@ def test_waiting_window_refills_while_first_trial_is_running(tmp_path, monkeypat
             end = time.monotonic() + 65
             while not future.done() and time.monotonic() < end:
                 if (root / "sweep.json").is_file():
-                    rows = json.loads((root / "sweep.json").read_text())["metadata"].get("native_runs", {})
+                    rows = _records(root)
                     if (rows.get("trial-0003", {}).get("observation", {}).get("admission") or {}).get("state") == "SUCCEEDED":
                         break
                 time.sleep(0.05)
