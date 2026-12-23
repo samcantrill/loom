@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import fcntl
+import sys
 from hashlib import sha256
 from contextlib import contextmanager
 from collections.abc import Mapping
@@ -142,11 +143,17 @@ def plan_sweep(
         sweep_name=parsed_spec.sweep_name,
         metadata={"mode": parsed_spec.mode.value},
     )
-    expected_count = provider_trial_count(provider)
+    expected_count = (
+        provider._count
+        if isinstance(provider, GridSweepProposalProvider)
+        else provider_trial_count(provider)
+    )
     if expected_count is None:
         raise SweepProtocolError("built-in sweep planning requires a finite provider")
     _enforce_trial_guard(expected_count, parsed_spec.max_generated_trials)
 
+    if expected_count > sys.maxsize:
+        raise SweepProtocolError("Grid is too large for a materialized sweep")
     proposals = tuple(provider.proposals(context))
     if len(proposals) != expected_count:
         raise SweepProtocolError(

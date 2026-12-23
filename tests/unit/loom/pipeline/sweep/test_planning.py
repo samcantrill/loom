@@ -279,3 +279,60 @@ def test_physical_placement_and_legacy_replay():
     assert one.run_uri != two.run_uri
     assert one.run_uri == first("first", 2).run_uri
     assert first("first", 1).run_uri == "file:///runs/trial-0001"
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"stop": True},
+        {"stop": 1.5},
+        {"start": 1},
+        {"stop": 0},
+        {"stop": 4, "step": -1},
+        {"stop": 4, "step": 0},
+        {"stop": 2, "extra": 1},
+        {"stop": "10"},
+    ],
+)
+def test_strict_ranges(bounds):
+    with pytest.raises(SweepProtocolError):
+        plan_sweep(
+            {"mode": "grid", "sweep_id": "range", "grid": {"seed": {"range": bounds}}}
+        )
+
+
+def test_cardinality_guard_before_allocation():
+    with pytest.raises(SweepProtocolError, match="exceeds max_generated_trials"):
+        plan_sweep(
+            {
+                "mode": "grid",
+                "sweep_id": "large",
+                "grid": {
+                    "a": {"range": {"stop": 10**24}},
+                    "b": {"range": {"stop": 10**24}},
+                },
+            }
+        )
+
+
+def test_ranges_equivalent_to_explicit_lists(tmp_path):
+    from loom.pipeline.sweep import plan_sweep_from_file
+
+    def make(seeds):
+        return plan_sweep(
+            {
+                "mode": "grid",
+                "sweep_id": "mixed",
+                "grid": {"seed": seeds, "axis": ["001", None, {"x": True}]},
+            }
+        )
+
+    declared = {"range": {"start": 9, "stop": 0, "step": -2}}
+    compact = make(declared)
+    assert compact.trials == make([9, 7, 5, 3, 1]).trials
+    paths = write_sweep_plan(compact, tmp_path)
+    assert plan_sweep_from_file(paths.authored_spec_path).trials == compact.trials
+    assert compact.authored_spec["grid"] == {
+        "seed": declared,
+        "axis": ("001", None, {"x": True}),
+    }

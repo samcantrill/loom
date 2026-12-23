@@ -120,20 +120,47 @@ def _ordered[T](items: Mapping[str, T], spec: Mapping, key: str) -> Mapping[str,
     return {name: items[name] for name in order}
 
 
-def _grid_axes(value: object) -> Mapping[str, Sequence[PlainData]]:
+type GridAxis = Sequence[PlainData] | Mapping[str, PlainData]
+
+
+def _integer_range(axis: Mapping, name: str) -> tuple[range, int]:
+    spec = axis.get("range")
+    if set(axis) != {"range"} or not isinstance(spec, Mapping):
+        raise SweepProtocolError(f"{name} must be a sequence or a range declaration")
+    _reject_unknown(spec, {"start", "stop", "step"}, object_name=name)
+    start, stop, step = spec.get("start", 0), spec.get("stop"), spec.get("step", 1)
+    if (
+        not isinstance(start, int)
+        or not isinstance(stop, int)
+        or not isinstance(step, int)
+        or any(isinstance(v, bool) for v in (start, stop, step))
+        or step == 0
+    ):
+        raise SweepProtocolError(
+            f"{name} requires integer bounds and a nonzero integer step"
+        )
+    span = stop - start if step > 0 else start - stop
+    if span <= 0:
+        raise SweepProtocolError(f"{name} range must be non-empty")
+    # Python's len(range(...)) overflows before the trial guard for huge bounds.
+    return range(start, stop, step), 1 + (span - 1) // abs(step)
+
+
+def _grid_axes(value: object) -> Mapping[str, GridAxis]:
     if not isinstance(value, Mapping):
         raise SweepProtocolError("grid must be a mapping of axis names to values")
     if not value:
         raise SweepProtocolError("grid must define at least one axis")
-    axes: dict[str, tuple[PlainData, ...]] = {}
+    axes: dict[str, GridAxis] = {}
     for raw_name, raw_values in value.items():
-        axis_name = _non_empty_text(raw_name, "grid axis name")
-        axes[axis_name] = _axis_values(raw_values, f"grid.{axis_name}")
-    _validate_override_paths({name: values[0] for name, values in axes.items()})
-    frozen = freeze_plain_data(axes, path="grid")
-    if not isinstance(frozen, Mapping):
-        raise SweepProtocolError("grid must be a mapping")
-    return cast(Mapping[str, Sequence[PlainData]], frozen)
+        name = _non_empty_text(raw_name, "grid axis name")
+        if isinstance(raw_values, Mapping):
+            _integer_range(raw_values, f"grid.{name}")
+            axes[name] = raw_values
+        else:
+            axes[name] = _axis_values(raw_values, f"grid.{name}")
+    _validate_override_paths(dict.fromkeys(axes))
+    return cast(Mapping[str, GridAxis], freeze_plain_data(axes, path="grid"))
 
 
 def _manual_trials(value: object) -> tuple["ManualTrialSpec", ...]:
@@ -231,7 +258,7 @@ class GridSweepSpec:
     """Trusted first-party grid sweep spec."""
 
     sweep_id: str
-    grid: Mapping[str, Sequence[PlainData]]
+    grid: Mapping[str, GridAxis]
     schema_version: int = SWEEP_SPEC_SCHEMA_VERSION
     sweep_name: str | None = None
     run_uri_root: str | None = None
@@ -253,6 +280,10 @@ class GridSweepSpec:
             _positive_or_unlimited(self.max_generated_trials, "max_generated_trials"),
         )
         object.__setattr__(self, "grid", _grid_axes(self.grid))
+        if self.schema_version == 1 and any(
+            isinstance(v, Mapping) for v in self.grid.values()
+        ):
+            raise SweepProtocolError("Range axes require sweep spec version 2")
         object.__setattr__(self, "metadata", _plain_mapping(self.metadata, "metadata"))
 
     @property

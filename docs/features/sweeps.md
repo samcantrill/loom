@@ -157,3 +157,16 @@ uv run --extra config python examples/experiments/deterministic-sweep/run_sweep.
 
 Bayesian optimization, domain-specific metrics and a separate sweep scheduler
 are outside this module's scope.
+
+### Integer ranges
+
+A v2 grid axis accepts a nonempty list or a compact integer range. For
+example, `{"seed":{"range":{"start":0,"stop":100,"step":2}}}` proposes
+the 50 even integers from 0 to 98. Only `stop` is required. `start` defaults
+to 0 and `step` to 1. Descending ranges require a negative step. Booleans,
+floats, empty ranges, unknown fields and zero steps are invalid.
+
+The Cartesian product size is checked against `max_generated_trials`
+(default 100) before expansion. The authored representation stays compact.
+The resulting ordered trial manifest still materializes all admitted trials.
+A list of objects such as different shard revisions remains an explicit list.

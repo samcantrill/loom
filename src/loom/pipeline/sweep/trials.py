@@ -104,7 +104,7 @@ class SweepTrialRecord:
                 or set(expressions) != set(expected)
             ):
                 raise SweepProtocolError("Conflicting trial override expressions")
-            paths = [expected[item] for item in expressions]
+            paths = [expected[str(item)] for item in expressions]
             if self.metadata.get("mode") == "grid" and tuple(
                 paths
             ) != self.metadata.get("axis_order"):
